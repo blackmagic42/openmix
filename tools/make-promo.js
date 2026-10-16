@@ -21,7 +21,7 @@ const PHONE = '📱';
 const BUBBLE = '💬';
 
 const T = EN ? {
-  subtitle: 'Free DJ software — 4 decks, DDJ, gamepads, phone',
+  subtitle: 'Free DJ software — 4 decks, Pioneer DJ DDJ controllers, gamepads, phone',
   badge: 'FREE · OPEN SOURCE',
   args: [
     [GAMEPAD, 'Up to 4 players on gamepads'],
@@ -30,7 +30,7 @@ const T = EN ? {
     [BUBBLE, 'Crowd requests via QR code']
   ]
 } : {
-  subtitle: 'Logiciel DJ libre — 4 platines, DDJ, manettes, téléphone',
+  subtitle: 'Logiciel DJ libre — 4 platines, contrôleurs Pioneer DJ DDJ, manettes, téléphone',
   badge: 'GRATUIT · OPEN SOURCE',
   args: [
     [GAMEPAD, 'Jusqu’à 4 joueurs à la manette'],

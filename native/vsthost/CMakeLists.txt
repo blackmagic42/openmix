@@ -6,7 +6,12 @@ project(openmix_vsthost CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+# Static C runtime (/MT) for this module AND the SDK libraries below, so the
+# .node needs no Visual C++ redistributable on the user's PC. Both settings
+# must agree, or the link fails (LNK2038 RuntimeLibrary mismatch). Nothing
+# owned by the C runtime crosses a module boundary: N-API is a C ABI and
+# VST3 interfaces are reference-counted COM-style objects.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(VST3_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../vst3sdk" CACHE PATH "VST3 SDK")
 
@@ -16,7 +21,7 @@ set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
 set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
 set(SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
-set(SMTG_USE_STATIC_CRT OFF CACHE BOOL "" FORCE)
+set(SMTG_USE_STATIC_CRT ON CACHE BOOL "" FORCE)
 add_subdirectory(${VST3_SDK_ROOT} ${CMAKE_BINARY_DIR}/vst3sdk EXCLUDE_FROM_ALL)
 
 execute_process(COMMAND node -p "require('node-addon-api').include"
@@ -25,11 +30,13 @@ execute_process(COMMAND node -p "require('node-addon-api').include"
 string(REPLACE "\"" "" NODE_ADDON_API_DIR ${NODE_ADDON_API_DIR})
 
 # (the SDK's sdk_hosting library leaves the platform module loader, the plug
-# provider and the memory stream to each host — as its own hosting samples do)
+# provider, the memory stream and the moduleinfo.json parser to each host —
+# as its own hosting samples do)
 add_library(${PROJECT_NAME} SHARED
   src/vsthost.cpp
   ${VST3_SDK_ROOT}/public.sdk/source/vst/hosting/module_win32.cpp
   ${VST3_SDK_ROOT}/public.sdk/source/vst/hosting/plugprovider.cpp
+  ${VST3_SDK_ROOT}/public.sdk/source/vst/moduleinfo/moduleinfoparser.cpp
   ${VST3_SDK_ROOT}/public.sdk/source/common/memorystream.cpp
   ${CMAKE_JS_SRC})
 set_target_properties(${PROJECT_NAME} PROPERTIES PREFIX "" SUFFIX ".node")

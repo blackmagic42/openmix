@@ -15,8 +15,10 @@ const SEMIS = 60;        // 5 octaves: C2 → B6
 const SUB = 3;           // 3 sub-bins per semitone (tuning to ±1/3)
 const NB = SEMIS * SUB;
 
-// KeyFinder key profiles (Ibrahim Sha'ath — the ones used by Mixxx and
-// most DJ software), with a slight MINOR BIAS: electronic
+// Key profiles: an approximation of the libKeyFinder v2.1 tone profiles
+// by Ibrahim Sha'ath (2015; libKeyFinder is GPL-3.0 and also used by
+// Mixxx). Only these numeric weights are reused, no KeyFinder code; see
+// "Credits" in README.md. With a slight MINOR BIAS: electronic
 // music is overwhelmingly in minor keys. Settings chosen on a
 // test bench against rekordbox analyses of real tracks (16/28
 // identical, 19/28 harmonically compatible — versus 4/28 before).

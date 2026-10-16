@@ -656,8 +656,17 @@ async function fetchLib(force) {
     (l.items || []).forEach((it, idx) => {
       const r = document.createElement('div');
       r.className = 'lrow' + (it.pl ? ' pl' : '');
-      r.innerHTML = `<span class="n">${idx + 1}</span><span class="t"></span><span class="b">${it.bpm ?? ''}</span>`;
-      r.querySelector('.t').textContent = (it.pl ? '📂 ' : '') + it.name;
+      // Text nodes only: nothing from the list is ever parsed as HTML
+      const nEl = document.createElement('span');
+      nEl.className = 'n';
+      nEl.textContent = String(idx + 1);
+      const tEl = document.createElement('span');
+      tEl.className = 't';
+      tEl.textContent = (it.pl ? '📂 ' : '') + it.name;
+      const bEl = document.createElement('span');
+      bEl.className = 'b';
+      bEl.textContent = it.bpm ?? '';
+      r.append(nEl, tEl, bEl);
       if (!it.pl) {
         r.addEventListener('click', () => {
           if (libTarget != null) {

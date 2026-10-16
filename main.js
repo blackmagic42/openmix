@@ -1,6 +1,8 @@
-const { app, BrowserWindow, ipcMain, dialog, session, Menu } = require('electron');
+const electron = require('electron');
+const { app, BrowserWindow, dialog, session, Menu, shell } = electron;
 const path = require('path');
 const fsp = require('fs').promises;
+const { fileURLToPath } = require('url');
 
 const AUDIO_EXT = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.opus', '.webm']);
 
@@ -11,18 +13,120 @@ let win = null;
 // the cues or the SoundCloud session)
 app.setPath('userData', path.join(app.getPath('appData'), 'Turbo Mix'));
 
-// VST3 inserts (src/js/vst.js): the audio is exchanged with the native
-// plugin host through SharedArrayBuffers, which Chromium only enables for
-// cross-origin-isolated pages — or with this switch (local app pages only)
-app.commandLine.appendSwitch('enable-features', 'SharedArrayBuffer');
+// --- OpenMix's own page ---
+// The only page that gets window.api: src/index.html in the main window.
+// Compared as a file path, case-insensitively (Chromium upper-cases the
+// drive letter). Query and hash are ignored: the language-switch reload
+// stays the same page.
+const APP_PAGE = path.join(__dirname, 'src', 'index.html').toLowerCase();
+function isAppPage(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.protocol === 'file:' && fileURLToPath(u).toLowerCase() === APP_PAGE;
+  } catch {
+    return false;
+  }
+}
+const isMainWindow = (wc) => !!(wc && win && !win.isDestroyed() && wc.id === win.webContents.id);
 
-// Allows Web MIDI **with SysEx** (required for the Pioneer keep-alive
-// that unlocks the controllers' LEDs) — local app, no remote page
-app.whenReady().then(() => {
-  const { session: sess } = require('electron');
-  sess.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(true));
-  sess.defaultSession.setPermissionCheckHandler(() => true);
+// IPC: every channel answers the app page of the main window and nothing
+// else (another page, a frame inside it). main.js registers ALL its
+// channels through this wrapper (handle and on), never through
+// electron.ipcMain directly.
+function fromAppPage(e) {
+  const f = e && e.senderFrame;
+  return !!(f && !f.parent && isMainWindow(e.sender) && isAppPage(f.url));
+}
+const ipcMain = {
+  // invoke(): any other caller gets null
+  handle(channel, fn) {
+    electron.ipcMain.handle(channel, (e, ...args) => (fromAppPage(e) ? fn(e, ...args) : null));
+  },
+  // send(): any other message is dropped without a word (throwing here
+  // would show Electron's error box over the decks). A sendSync caller
+  // (channels named *-sync) still gets an answer, so it never hangs.
+  on(channel, fn) {
+    electron.ipcMain.on(channel, (e, ...args) => {
+      if (fromAppPage(e)) fn(e, ...args);
+      else if (channel.endsWith('-sync')) e.returnValue = null;
+    });
+  }
+};
+
+// DevTools (F12, Ctrl+Shift+I): in development (npm start) only. An
+// installed OpenMix opens them only when started with --devtools or with
+// OPENMIX_DEVTOOLS=1, to look into a bug.
+const devtoolsAllowed = !app.isPackaged || process.env.OPENMIX_DEVTOOLS === '1' || process.argv.includes('--devtools');
+
+// --- VST3 mode (⚙ VST3 plugins, off by default) ---
+// Plugins run inside OpenMix: a Web Worker with Node loads the native host
+// (src/js/vst-worker.js), and the audio goes through SharedArrayBuffers,
+// which Chromium only enables for cross-origin-isolated pages or with the
+// switch below (for every window of the app, sign-in windows included).
+// So only users who turn VST3 on give up the window's Chromium sandbox
+// and get that switch; everyone else keeps both. Read once, here: both
+// only apply at launch.
+function vstEnabledAtLaunch() {
+  if (process.platform !== 'win32') return false; // the native host is Windows-only
+  try {
+    return JSON.parse(require('fs').readFileSync(settingsPath(), 'utf8')).vstEnabled === true;
+  } catch {
+    return false;
+  }
+}
+const vstMode = vstEnabledAtLaunch();
+if (vstMode) app.commandLine.appendSwitch('enable-features', 'SharedArrayBuffer');
+
+// --- Permissions ---
+// The main window gets only what OpenMix uses, for its own page: Web MIDI
+// with SysEx (the Pioneer keep-alive that unlocks the controllers' LEDs),
+// the clipboard (copy the guest link, paste a copied link) and the names
+// of the audio devices (output and headphone pickers, setSinkId: the
+// 'media' check). The microphone is never opened: no 'media' request is
+// granted. Everything else (camera, location, notifications…) is refused.
+const APP_REQUESTS = new Set(['midi', 'midiSysex', 'clipboard-read', 'clipboard-sanitized-write']);
+const APP_CHECKS = new Set([...APP_REQUESTS, 'media']);
+function setupPermissions() {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((wc, permission, cb, details) => {
+    const ok = APP_REQUESTS.has(permission) && isMainWindow(wc)
+      && isAppPage((details && details.requestingUrl) || wc.getURL());
+    if (!ok && !app.isPackaged) console.log(`[permissions] refused: ${permission}`);
+    cb(ok);
+  });
+  ses.setPermissionCheckHandler((wc, permission, _origin, details) => {
+    if (!APP_CHECKS.has(permission) || !isMainWindow(wc)) return false;
+    if (permission === 'media' && details && details.mediaType === 'video') return false;
+    return isAppPage((details && details.requestingUrl) || wc.getURL());
+  });
+}
+app.whenReady().then(setupPermissions);
+
+// Sign-in windows (Google, SoundCloud) and their pop-ups: no permission at
+// all. Without a handler, Electron would grant them everything.
+function denyAllPermissions(ses) {
+  ses.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
+  ses.setPermissionCheckHandler(() => false);
+}
+
+// No <webview> in any window (the tag is off anyway)
+app.on('web-contents-created', (_e, wc) => {
+  wc.on('will-attach-webview', (ev) => ev.preventDefault());
 });
+
+// Opens an http(s) link in the default browser, and nothing else (no
+// local file, no protocol that would start another program)
+function openWebLink(raw) {
+  let u;
+  try {
+    u = new URL(String(raw || ''));
+  } catch {
+    return false;
+  }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.href.length > 2048) return false;
+  shell.openExternal(u.href).catch(() => {});
+  return true;
+}
 
 function createWindow() {
   win = new BrowserWindow({
@@ -41,11 +145,12 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      // Node only in Web Workers: the VST3 host worker loads the native
-      // module. The page itself still has no Node, and its CSP
-      // (default-src 'self') only allows the app's own worker scripts.
-      nodeIntegrationInWorker: true,
-      sandbox: false,
+      // Chromium's sandbox, except in VST3 mode: there the VST3 host worker
+      // needs Node in Web Workers. The page itself never has Node, and its
+      // CSP (default-src 'self') only allows the app's own worker scripts.
+      sandbox: !vstMode,
+      nodeIntegrationInWorker: vstMode,
+      webviewTag: false,
       backgroundThrottling: false
     }
   });
@@ -71,8 +176,17 @@ function createWindow() {
   win.webContents.on('did-finish-load', () => win.webContents.setZoomFactor(1.0));
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown') return;
-    if (input.key === 'F12') {
-      win.webContents.toggleDevTools();
+    const key = String(input.key || '').toLowerCase();
+    const ctrl = input.control || input.meta;
+    // DevTools (see devtoolsAllowed). The installed app swallows these keys,
+    // and Ctrl+R (reload) too. F5 stays a pad key: it never reloads.
+    if (key === 'f12' || (ctrl && input.shift && key === 'i')) {
+      if (devtoolsAllowed) win.webContents.toggleDevTools();
+      else e.preventDefault();
+      return;
+    }
+    if (ctrl && key === 'r' && !devtoolsAllowed) {
+      e.preventDefault();
       return;
     }
     if (input.control && ['+', '-', '=', '0'].includes(input.key)) {
@@ -81,18 +195,39 @@ function createWindow() {
     }
   });
 
+  // The window only ever shows the app page: no link, form, redirect or
+  // injected markup can load another page into it (that page would get
+  // window.api). Reloading the app page (language switch) is allowed.
+  const stayOnAppPage = (e, url) => {
+    if (!isAppPage(e.url || url)) e.preventDefault();
+  };
+  win.webContents.on('will-navigate', stayOnAppPage);
+  win.webContents.on('will-redirect', stayOnAppPage);
+  // No pop-up windows: an http(s) link meant for a new window opens in the
+  // browser instead
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    openWebLink(url);
+    return { action: 'deny' };
+  });
+
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
 }
 
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null); // also removes the default menu's zoom shortcuts
   await loadSettings();
+  // One-time cleanup (see purgeLegacySession), before the page asks for the
+  // SoundCloud accounts. The window never waits more than 5 s for it.
+  await Promise.race([purgeLegacySession(), new Promise((resolve) => setTimeout(resolve, 5000))]);
   createWindow();
 });
 app.on('window-all-closed', () => app.quit());
 
 // --- Persistent main-side settings (SoundCloud token, client_id) ---
-const settingsPath = () => path.join(app.getPath('userData'), 'turbo-settings.json');
+// (a function declaration: vstEnabledAtLaunch, at the top, reads it too)
+function settingsPath() {
+  return path.join(app.getPath('userData'), 'turbo-settings.json');
+}
 let settings = {};
 async function loadSettings() {
   try {
@@ -149,14 +284,17 @@ ipcMain.handle('pick-folder', async () => {
   return r.filePaths[0];
 });
 
-// Rekordbox import: pick the collection's XML export
+// Rekordbox import: pick the collection's XML export (the only .xml file
+// read-file then accepts)
+let pickedXml = null;
 ipcMain.handle('pick-xml', async () => {
   const r = await dialog.showOpenDialog(win, {
     title: 'Choose the Rekordbox XML export',
     properties: ['openFile'],
     filters: [{ name: 'Rekordbox XML', extensions: ['xml'] }]
   });
-  return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+  pickedXml = r.canceled || !r.filePaths.length ? null : path.resolve(r.filePaths[0]);
+  return pickedXml;
 });
 
 // SAMPLER: pick one or more audio files to put on the pads
@@ -223,24 +361,82 @@ ipcMain.handle('scan-folder', async (_e, dir) => {
   return out;
 });
 
+// --- What the page may read from disk (read-file, read-cover) ---
+// Audio, wherever the user keeps music, plus the video containers yt-dlp
+// falls back to on sites without an audio-only stream (TikTok, X…) and
+// that Rekordbox collections can point to. Never the settings, the cookies
+// or anything else in the data folder: there, only the audio caches listed
+// below may be read (a new audio cache in the data folder goes in the list).
+const READABLE_EXT = new Set([...AUDIO_EXT, '.aif', '.aiff', '.mp4', '.m4v', '.mov', '.mkv', '.mka']);
+const READABLE_DATA_DIRS = ['sc-cache', 'stems'];
+
+// p is dir itself or inside it (path.relative ignores case on Windows)
+function isInside(dir, p) {
+  const rel = path.relative(dir, p);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+// Resolved path of a file the page may read, or null. Network shares
+// (\\NAS\music) are fine; \\.\ and \\?\ device paths are not.
+function readablePath(p) {
+  if (typeof p !== 'string' || !p || p.length > 4096 || !path.isAbsolute(p)) return null;
+  if (/^[\\/]{2}[.?][\\/]/.test(p)) return null;
+  const file = path.resolve(p);
+  const ext = path.extname(file).toLowerCase();
+  if (ext === '.xml') return pickedXml && pickedXml.toLowerCase() === file.toLowerCase() ? file : null;
+  if (!READABLE_EXT.has(ext)) return null;
+  const data = app.getPath('userData');
+  if (isInside(data, file) && !insideDlRoot(file)
+    && !READABLE_DATA_DIRS.some((d) => isInside(path.join(data, d), file))) return null;
+  return file;
+}
+
 ipcMain.handle('read-file', async (_e, p) => {
-  if (!p || typeof p !== 'string') return null; // missing path: no crash
-  return fsp.readFile(p);
+  const file = readablePath(p);
+  if (!file) return null; // missing path, or a file the page has no business reading
+  return fsp.readFile(file);
 });
+
+// Remote artwork: https only, from SoundCloud's or YouTube's image servers
+// (the hosts the page's CSP allows, checked again after redirects), images
+// only, 5 MB and 15 s at most
+const COVER_MAX = 5 * 1024 * 1024;
+const coverHostOk = (u) => u.protocol === 'https:'
+  && (u.hostname === 'sndcdn.com' || u.hostname.endsWith('.sndcdn.com') || u.hostname === 'i.ytimg.com');
+async function fetchCover(src) {
+  let u;
+  try {
+    u = new URL(src);
+  } catch {
+    return null;
+  }
+  if (!coverHostOk(u)) return null;
+  const r = await fetch(u.href, { signal: AbortSignal.timeout(15000) });
+  const type = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!r.ok || !coverHostOk(new URL(r.url)) || !/^image\/[a-z0-9.+-]+$/.test(type)
+    || Number(r.headers.get('content-length')) > COVER_MAX) {
+    if (r.body) r.body.cancel().catch(() => {});
+    return null;
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of r.body) {
+    size += chunk.length;
+    if (size > COVER_MAX) return null; // leaving the loop cancels the download
+    chunks.push(chunk);
+  }
+  return { data: Buffer.concat(chunks).toString('base64'), format: type };
+}
 
 // Track COVER ART: tags of the local file (ID3/FLAC/MP4 via
 // music-metadata) or download of a remote artwork (SoundCloud).
 // Returns { data: base64, format: mime } or null.
 ipcMain.handle('read-cover', async (_e, src) => {
   try {
-    if (/^https?:\/\//i.test(src)) {
-      const r = await fetch(src);
-      if (!r.ok) return null;
-      const buf = Buffer.from(await r.arrayBuffer());
-      return { data: buf.toString('base64'), format: r.headers.get('content-type') || 'image/jpeg' };
-    }
+    if (/^https?:/i.test(String(src || ''))) return await fetchCover(String(src));
+    const file = readablePath(src);
+    if (!file) return null;
     const mm = await import('music-metadata'); // ESM package: dynamic import
-    const meta = await mm.parseFile(src, { duration: false });
+    const meta = await mm.parseFile(file, { duration: false });
     const pic = meta.common.picture && meta.common.picture[0];
     if (!pic) return null;
     return { data: Buffer.from(pic.data).toString('base64'), format: pic.format || 'image/jpeg' };
@@ -356,8 +552,18 @@ ipcMain.handle('rb-grids', async () => {
 });
 
 // --- Phone remote: small HTTP server on the local network ---
+// The phone console (/), the guest page (/guest) and the HTTP API start
+// with the app and need no pairing: a phone or the Android app only needs
+// the PC's address. The protections below stay invisible to them: Host
+// and Origin checks (DNS rebinding, requests sent by other web sites),
+// size and rate limits, guests' messages kept for the DJ only.
 const REMOTE_PORT = 8722;
+const CMD_BODY_MAX = 64 * 1024;  // /cmd: room for the raw MIDI diagnostics
+const VOTE_BODY_MAX = 16 * 1024; // /vote: a real vote is well under 2 KB
 let remoteServer = null;
+let remoteListening = false;     // the port is bound
+let remoteError = null;          // code of the last bind failure (EADDRINUSE…)
+let remoteReady = null;          // settles to true / false once listen() is done
 let remoteState = { decks: [], xf: 0.5 };
 
 ipcMain.on('remote-state', (_e, s) => { remoteState = s; });
@@ -365,19 +571,38 @@ ipcMain.on('remote-state', (_e, s) => { remoteState = s; });
 // Compact waveforms + library pushed by the renderer for the console
 const remoteWaves = [null, null, null, null];
 let remoteLibData = { stamp: 0, items: [] };
+// Guests get a trimmed copy: playable tracks only (no folder, account or
+// playlist rows, no view title), and never the DJ's play history
+let remoteGuestLib = { stamp: 0, items: [] };
 ipcMain.on('remote-wave', (_e, i, payload) => {
   if (i >= 0 && i < 4) remoteWaves[i] = payload;
 });
-ipcMain.on('remote-lib', (_e, d) => { remoteLibData = d; });
+ipcMain.on('remote-lib', (_e, d) => {
+  remoteLibData = d;
+  if (d && d.mode !== 'hist' && Array.isArray(d.items)) {
+    remoteGuestLib = {
+      stamp: d.stamp,
+      items: d.items.filter((it) => it && !it.pl).map((it) => ({ name: it.name, bpm: it.bpm ?? null }))
+    };
+  }
+});
 
-// --- 📨 CROWD REQUESTS (100% local, no account or third-party service):
-// guests vote for tracks / send messages from /guest ---
-const guestVotes = new Map(); // track name -> { name, bpm, votes }
+// --- 📨 CROWD REQUESTS: guests vote for tracks / send messages from
+// /guest. No account and no third-party service (only the ☁ SoundCloud
+// tab asks SoundCloud, anonymously). Everything stays in memory and is
+// erased by "Clear" or when OpenMix closes ---
+const GUEST_MSG_MAX = 25;   // messages kept = messages the DJ panel shows
+const GUEST_VOTE_MAX = 500; // distinct requested tracks
+const guestVotes = new Map(); // track name -> { name, bpm, votes, url?, art? }
 let guestMsgs = [];
+// New id at launch and on "Clear": the guest page then forgets which
+// tracks this phone already voted for
+const newGuestParty = () => require('crypto').randomBytes(6).toString('hex');
+let guestParty = newGuestParty();
 function guestSnapshot() {
   return {
     votes: [...guestVotes.values()].sort((a, b) => b.votes - a.votes).slice(0, 60),
-    msgs: guestMsgs.slice(-25)
+    msgs: guestMsgs.slice(-GUEST_MSG_MAX)
   };
 }
 ipcMain.handle('guest-get', () => guestSnapshot());
@@ -396,153 +621,568 @@ ipcMain.handle('guest-qr', async (_e, url) => {
     return null;
   }
 });
+
+// The DJ's panel gets the new snapshot at most 4 times a second, the last
+// one always arrives: a burst of votes no longer re-renders it each time
+let guestPushTimer = null;
+let guestPushedAt = 0;
+function guestPush() {
+  if (guestPushTimer) return;
+  guestPushTimer = setTimeout(() => {
+    guestPushTimer = null;
+    guestPushedAt = Date.now();
+    try {
+      if (win && !win.isDestroyed()) win.webContents.send('guest-req', guestSnapshot());
+    } catch { /* window closed */ }
+  }, Math.max(0, guestPushedAt + 250 - Date.now()));
+}
+
+// What a guest may send: plain text, a SoundCloud track link and its
+// SoundCloud artwork. Nothing else reaches the DJ's window.
+const SC_PAGE_RE = /^https:\/\/(www\.|m\.|on\.)?soundcloud\.com\/[^\s"'<>\\\u0000-\u001f\u007f]*$/i;
+const SC_ART_RE = /^https:\/\/([a-z0-9-]+\.)*sndcdn\.com\/[^\s"'<>\\\u0000-\u001f\u007f]+$/i;
+function guestLink(raw, re) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  return s.length <= 400 && re.test(s) ? s : null;
+}
+// A number (README API: {"name": "title", "bpm": 128}) — null otherwise
+function guestBpm(raw) {
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
+  const b = Number(raw);
+  return Number.isFinite(b) && b > 0 && b < 1000 ? Math.round(b * 10) / 10 : null;
+}
+
+// Per-address token buckets, in memory only (never logged nor saved): the
+// burst absorbs a guest's quick taps, only floods are refused. Idle
+// addresses are forgotten once their bucket is full again (sweep below).
+function makeLimiter(burst, refillMs) {
+  const buckets = new Map(); // address -> { tokens, at }
+  return {
+    sweep(now) {
+      for (const [k, b] of buckets) if (now - b.at > burst * refillMs) buckets.delete(k);
+    },
+    take(key) {
+      const now = Date.now();
+      let b = buckets.get(key);
+      if (!b) {
+        if (buckets.size >= 5000) buckets.delete(buckets.keys().next().value);
+        b = { tokens: burst, at: now };
+        buckets.set(key, b);
+      } else {
+        b.tokens = Math.min(burst, b.tokens + (now - b.at) / refillMs);
+        b.at = now;
+      }
+      if (b.tokens < 1) return false;
+      b.tokens -= 1;
+      return true;
+    }
+  };
+}
+const voteLimiter = makeLimiter(10, 1000); // per phone: 10 at once, then 1 per second
+
+// One counted vote per track and per phone every 10 minutes: replaying
+// POST /vote no longer inflates a request. Memory only, emptied by "Clear".
+const GUEST_REVOTE_MS = 10 * 60000;
+const guestVoteSeen = new Map(); // "address\ntrack" -> time of the counted vote
+function guestVoteIsNew(addr, key) {
+  const now = Date.now();
+  const k = `${addr}\n${key}`;
+  const at = guestVoteSeen.get(k);
+  if (at && now - at < GUEST_REVOTE_MS) return false;
+  guestVoteSeen.delete(k); // re-added at the end: the Map stays in age order
+  guestVoteSeen.set(k, now);
+  for (const [old, t] of guestVoteSeen) {
+    if (now - t < GUEST_REVOTE_MS && guestVoteSeen.size <= 5000) break;
+    guestVoteSeen.delete(old);
+  }
+  return true;
+}
+
+// Full list: the least-voted request goes (the oldest among equals) —
+// a flood of one-off names never pushes the popular requests out
+function guestEvictOne() {
+  let victim = null;
+  for (const e of guestVotes.values()) {
+    if (!victim || e.votes < victim.votes) victim = e;
+    if (e.votes <= 1) break;
+  }
+  if (victim) guestVotes.delete(victim.name);
+}
+
+// Records a POST /vote body. Returns true when the DJ's panel must update.
+function guestRecord(v, addr, local) {
+  if (!v || typeof v !== 'object') return false;
+  if (v.msg && String(v.msg).trim()) {
+    guestMsgs.push({ msg: String(v.msg).trim().slice(0, 140), at: Date.now() });
+    if (guestMsgs.length > GUEST_MSG_MAX) guestMsgs.splice(0, guestMsgs.length - GUEST_MSG_MAX);
+    return true;
+  }
+  if (!v.name) return false;
+  const key = String(v.name).trim().slice(0, 200);
+  if (!key) return false;
+  // Scripts on this PC (bots relaying many people) are not deduplicated
+  if (!local && !guestVoteIsNew(addr, key)) return false;
+  let cur = guestVotes.get(key);
+  if (!cur) {
+    if (guestVotes.size >= GUEST_VOTE_MAX) guestEvictOne();
+    cur = { name: key, bpm: guestBpm(v.bpm), votes: 0 };
+    guestVotes.set(key, cur);
+  }
+  cur.votes++;
+  // Request coming from the SOUNDCLOUD SEARCH: keep the link and
+  // the cover art — the DJ loads the track in one click even if
+  // it isn't in their library
+  const url = guestLink(v.url, SC_PAGE_RE);
+  const art = guestLink(v.art, SC_ART_RE);
+  if (url) cur.url = url;
+  if (art) cur.art = art;
+  return true;
+}
+
+// --- SoundCloud search for guests: anonymous (never the DJ's or a
+// friend's account, only the public client_id like a logged-out visitor),
+// cached 60 s, limited per phone and overall ---
+const scGuestCache = new Map();   // lower-cased query -> { at, body }
+const scGuestPending = new Map(); // lower-cased query -> promise of the body
+const scGuestLimiter = makeLimiter(6, 2000);  // per phone: 6 at once, then 1 every 2 s
+const scGuestGlobal = makeLimiter(20, 1500);  // all guests together: ~40 per minute
+const SC_GUEST_INFLIGHT_MAX = 3;
+let scGuestInflight = 0;
+// Never the raw error to a guest: it can name an account
+const SC_GUEST_DOWN = { ok: false, code: 'unavailable', error: 'SoundCloud search unavailable', tracks: [] };
+const SC_GUEST_SLOW = { ok: false, code: 'rate', error: 'Too many searches, wait a few seconds', tracks: [] };
+async function guestScSearch(raw, addr) {
+  const q = String(raw || '').trim().slice(0, 100);
+  if (q.length < 2) return { body: { ok: true, tracks: [] } };
+  const key = q.toLowerCase();
+  const now = Date.now();
+  for (const [k, c] of scGuestCache) {
+    if (now - c.at < 60000) break;
+    scGuestCache.delete(k);
+  }
+  const hit = scGuestCache.get(key);
+  if (hit) return { body: hit.body };
+  // Same search already running (the page sends Enter + its own timer)
+  if (scGuestPending.has(key)) return { body: await scGuestPending.get(key) };
+  if (!scGuestLimiter.take(addr) || !scGuestGlobal.take('*') || scGuestInflight >= SC_GUEST_INFLIGHT_MAX) {
+    return { status: 429, body: SC_GUEST_SLOW };
+  }
+  scGuestInflight++;
+  const job = scSearchTracks(q, null, { anonymous: true }).then((r) => {
+    if (!r.ok) return SC_GUEST_DOWN;
+    // DRM-protected tracks are NOT offered to guests: they couldn't be
+    // loaded, so there's no point letting them vote for them
+    const tracks = r.tracks.filter((t) => !t.drm).slice(0, 40).map((t) => ({
+      name: t.name,
+      url: t.permalink,
+      artist: t.artist,
+      artistUrl: t.artistUrl,
+      art: t.artwork || null,
+      // In ms for the page. A SNIP track's duration is its 30 s preview
+      dur: Math.round((t.fullDuration || t.duration || 0) * 1000)
+    }));
+    return { ok: true, tracks };
+  }).finally(() => {
+    scGuestInflight--;
+    scGuestPending.delete(key);
+  });
+  scGuestPending.set(key, job);
+  const body = await job;
+  if (body.ok) {
+    scGuestCache.set(key, { at: Date.now(), body });
+    if (scGuestCache.size > 200) scGuestCache.delete(scGuestCache.keys().next().value);
+  }
+  return { body };
+}
+
 ipcMain.handle('guest-clear', () => {
   guestVotes.clear();
   guestMsgs = [];
+  guestVoteSeen.clear();
+  scGuestCache.clear();
+  guestParty = newGuestParty();
   return guestSnapshot();
 });
 
-function lanIp() {
-  const nets = require('os').networkInterfaces();
-  for (const k of Object.keys(nets)) {
-    for (const n of nets[k]) {
-      if (n.family === 'IPv4' && !n.internal) return n.address;
+// Phones' addresses and guests' searches are forgotten on time, even when
+// nobody sends anything more (what the guest page's notice promises)
+setInterval(() => {
+  const now = Date.now();
+  voteLimiter.sweep(now);
+  scGuestLimiter.sweep(now);
+  scGuestGlobal.sweep(now);
+  for (const [k, t] of guestVoteSeen) {
+    if (now - t < GUEST_REVOTE_MS) break; // age order: the rest is recent
+    guestVoteSeen.delete(k);
+  }
+  for (const [k, c] of scGuestCache) {
+    if (now - c.at < 60000) break;
+    scGuestCache.delete(k);
+  }
+}, 60000).unref();
+
+// Address of the device on the other end, IPv4 form ("::ffff:" removed)
+const remotePeer = (req) => String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/i, '');
+const isLoopback = (addr) => addr === '::1' || /^127\./.test(addr);
+
+// DNS REBINDING: a web page served under its own domain name and pointed
+// at this PC sends that name in Host. Accepted: any IP address (what
+// phones, the Android app, the guest QR code and local scripts use; a page
+// loaded from a raw IP cannot be rebound), localhost and this PC's name.
+function remoteHostOk(hostHeader, local) {
+  if (!hostHeader) return local; // HTTP/1.0 scripts on this PC only
+  const h = String(hostHeader).trim().toLowerCase();
+  let name;
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    if (end < 0 || !/^(:\d+)?$/.test(h.slice(end + 1))) return false;
+    name = h.slice(1, end);
+  } else {
+    const m = /^([^:]+)(:\d+)?$/.exec(h);
+    if (!m) return false;
+    name = m[1];
+  }
+  name = name.replace(/\.$/, '');
+  if (require('net').isIP(name)) return true;
+  const me = require('os').hostname().toLowerCase();
+  return name === 'localhost' || name === me || name === `${me}.local`;
+}
+
+// CROSS-SITE REQUESTS: a browser stamps every POST (and every cross-site
+// fetch) with the page's Origin. Our own pages call back their own
+// address; curl and scripts send no Origin at all.
+function remoteOriginOk(req) {
+  const o = req.headers.origin;
+  if (o === undefined) return true;
+  return String(o).toLowerCase() === `http://${String(req.headers.host || '').toLowerCase()}`;
+}
+
+function remoteJson(res, status, obj, extra) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extra
+  });
+  res.end(JSON.stringify(obj));
+}
+function remoteDeny(res, status) {
+  res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+  res.end();
+}
+
+// JSON request body, refused beyond `max` bytes (413): no device can make
+// the main process buffer megabytes. onJson(undefined) = not JSON.
+function readJsonBody(req, res, max, onJson) {
+  const tooLarge = () => {
+    remoteDeny(res, 413);
+    req.destroy();
+  };
+  if (Number(req.headers['content-length']) > max) {
+    tooLarge();
+    return;
+  }
+  const chunks = [];
+  let size = 0;
+  let refused = false;
+  req.on('data', (d) => {
+    if (refused) return;
+    size += d.length;
+    if (size > max) {
+      refused = true;
+      chunks.length = 0;
+      tooLarge();
+      return;
+    }
+    chunks.push(d);
+  });
+  req.on('end', () => {
+    if (refused) return;
+    let v;
+    try { v = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { v = undefined; }
+    try {
+      onJson(v);
+    } catch (err) {
+      console.error('[remote] request failed:', err && err.message);
+      if (!res.headersSent) res.writeHead(500);
+      if (!res.writableEnded) res.end();
+    }
+  });
+}
+
+// The pages live in src/ and are re-read on every request (reloading the
+// phone = latest version, no rebuild). A failure stays in this PC's
+// console: a phone never sees a path or a stack.
+function serveHtml(res, file) {
+  let html;
+  try {
+    html = require('fs').readFileSync(path.join(__dirname, 'src', file), 'utf8');
+  } catch (err) {
+    console.error(`[remote] cannot read ${file}:`, err && err.code);
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('OpenMix: page unavailable');
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',        // no other site can frame the console
+    'Referrer-Policy': 'no-referrer'  // cover images don't learn the PC's address
+  });
+  res.end(html);
+}
+
+function remoteRoute(req, res) {
+  const addr = remotePeer(req);
+  const local = isLoopback(addr);
+  if (!remoteHostOk(req.headers.host, local) || !remoteOriginOk(req)) {
+    remoteDeny(res, 403);
+    return;
+  }
+  // Path and query parsed by hand: URLSearchParams never throws on a
+  // malformed escape (decodeURIComponent did, in the main process)
+  const raw = String(req.url || '/');
+  const qi = raw.indexOf('?');
+  const route = qi < 0 ? raw : raw.slice(0, qi);
+  const query = new URLSearchParams(qi < 0 ? '' : raw.slice(qi + 1));
+
+  if (req.method === 'POST' && route === '/cmd') {
+    readJsonBody(req, res, CMD_BODY_MAX, (c) => {
+      // Only a command object goes to the window, never a bare value
+      if (c && typeof c === 'object' && !Array.isArray(c) && win && !win.isDestroyed()) {
+        win.webContents.send('remote-cmd', c);
+      }
+      res.writeHead(204);
+      res.end();
+    });
+    return;
+  }
+  if (route === '/state') {
+    remoteJson(res, 200, remoteState);
+    return;
+  }
+  if (route === '/shot') {
+    // Screenshot of the OpenMix window (documentation/README) — ONLY
+    // from this PC: never exposed to the network
+    if (!local || !win || win.isDestroyed()) {
+      remoteDeny(res, 403);
+      return;
+    }
+    win.webContents.capturePage().then((img) => {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(img.toPNG());
+    }).catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      if (!res.writableEnded) res.end();
+    });
+    return;
+  }
+  if (route === '/wave') {
+    const m = /^\d$/.exec(query.get('d') || '');
+    const w = m ? remoteWaves[Number(m[0])] : null;
+    remoteJson(res, 200, w || { stamp: 0 });
+    return;
+  }
+  if (route === '/lib') {
+    remoteJson(res, 200, remoteLibData);
+    return;
+  }
+  // --- GUEST pages and API (track votes, messages) ---
+  if (route === '/guest/lib') {
+    remoteJson(res, 200, remoteGuestLib);
+    return;
+  }
+  // SOUNDCLOUD SEARCH FOR GUESTS: they search the WHOLE catalog from
+  // their phone, not just your library
+  if (route === '/scsearch') {
+    guestScSearch(query.get('q'), addr)
+      .catch(() => ({ body: SC_GUEST_DOWN }))
+      .then((out) => {
+        try { remoteJson(res, out.status || 200, out.body); } catch { /* connection gone */ }
+      });
+    return;
+  }
+  if (route === '/guest') {
+    serveHtml(res, 'guest.html');
+    return;
+  }
+  if (route === '/requests') {
+    const s = guestSnapshot();
+    // Messages are for the DJ: only this PC gets them. Guests' phones poll
+    // this route for the vote counts and the party id.
+    remoteJson(res, 200, local
+      ? { ...s, party: guestParty }
+      : { votes: s.votes, msgs: [], party: guestParty });
+    return;
+  }
+  if (req.method === 'POST' && route === '/vote') {
+    if (!local && !voteLimiter.take(addr)) {
+      remoteJson(res, 429, { ok: false, code: 'rate' }, { 'Retry-After': '2' });
+      return;
+    }
+    readJsonBody(req, res, VOTE_BODY_MAX, (v) => {
+      if (guestRecord(v, addr, local)) guestPush();
+      res.writeHead(204);
+      res.end();
+    });
+    return;
+  }
+  // The phone console lives in src/remote.html
+  serveHtml(res, 'remote.html');
+}
+
+// Nothing a phone sends may throw out of the request listener: the main
+// process would show its error dialog over the DJ's screen
+function remoteHandle(req, res) {
+  try {
+    remoteRoute(req, res);
+  } catch (err) {
+    console.error('[remote] request failed:', err && err.message);
+    try {
+      if (!res.headersSent) res.writeHead(500);
+      if (!res.writableEnded) res.end();
+    } catch { /* connection gone */ }
+  }
+}
+
+// Addresses of this PC a phone could reach, best first. Virtual adapters
+// (VPN, WSL/Hyper-V, VirtualBox…) are ranked down, never dropped: a DJ may
+// really use Tailscale, and a Hyper-V external switch carries the real
+// LAN. Names only lower a score (they are localized or renamed); the
+// address used by the default route is the strongest hint.
+const VIRTUAL_NIC_RE = /vEthernet|WSL|Hyper-V|Default Switch|VirtualBox|VMware|VMnet|Tailscale|ZeroTier|Hamachi|Radmin|NordLynx|WireGuard|OpenVPN|TAP-Windows|Wintun|Docker|Npcap|Bluetooth|^(utun|tun|tap|wg|zt|docker|br-|veth|virbr|vboxnet|vmnet|bridge)/i;
+function nicScore(name, address, routeIp) {
+  const [a, b] = address.split('.').map(Number);
+  const privateNet = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  const virtual = VIRTUAL_NIC_RE.test(name);
+  let s = 0;
+  if (privateNet) s += 20;
+  if (a === 100 && b >= 64 && b <= 127) s -= 40; // carrier-grade NAT: Tailscale & co
+  if (a === 169 && b === 254) s -= 100;           // link-local: nobody can reach it
+  if (virtual) s -= 50;
+  if (address === routeIp && privateNet && !virtual) s += 40;
+  return s;
+}
+// Local address the default route would use. A UDP connect() sends NO
+// packet: it only asks the system for its route. null when offline.
+function defaultRouteIp() {
+  return new Promise((resolve) => {
+    let sock = null;
+    let done = false;
+    const finish = (ip) => {
+      if (done) return;
+      done = true;
+      try { sock.close(); } catch { /* already closed */ }
+      resolve(ip);
+    };
+    try {
+      sock = require('dgram').createSocket('udp4');
+      sock.on('error', () => finish(null));
+      sock.connect(9, '192.0.2.1', (err) => {
+        let ip = null;
+        if (!err) {
+          try { ip = sock.address().address; } catch { /* no route */ }
+        }
+        finish(ip);
+      });
+      setTimeout(() => finish(null), 500).unref();
+    } catch {
+      finish(null);
+    }
+  });
+}
+async function lanCandidates() {
+  let nets = {};
+  try { nets = require('os').networkInterfaces(); } catch { /* no network info */ }
+  const routeIp = await defaultRouteIp();
+  const list = [];
+  for (const [name, addrs] of Object.entries(nets)) {
+    for (const n of addrs || []) {
+      if ((n.family === 'IPv4' || n.family === 4) && !n.internal) {
+        list.push({ name, address: n.address, score: nicScore(name, n.address, routeIp) });
+      }
     }
   }
-  return 'localhost';
+  // Stable sort: equal scores keep the system order (interface metric on Windows)
+  return list.sort((x, y) => y.score - x.score);
+}
+// What the app shows: the URL for phones (chosen network, otherwise the
+// best one) and every candidate. IPC only, never served over HTTP.
+async function remoteInfo() {
+  const cands = await lanCandidates();
+  const chosen = cands.find((c) => c.name === settings.remoteIface);
+  const pick = chosen || cands[0];
+  return {
+    ok: remoteListening && !!remoteServer,
+    error: remoteError,
+    url: `http://${pick ? pick.address : 'localhost'}:${REMOTE_PORT}`,
+    iface: chosen ? chosen.name : null, // null = automatic choice
+    candidates: cands.map((c) => ({ name: c.name, address: c.address }))
+  };
 }
 
 function startRemoteServer() {
-  if (remoteServer) return;
+  if (remoteServer) return remoteReady;
   const http = require('http');
-  remoteServer = http.createServer((req, res) => {
-    if (req.method === 'POST' && req.url === '/cmd') {
-      let body = '';
-      req.on('data', (d) => { body += d; });
-      req.on('end', () => {
-        try { win.webContents.send('remote-cmd', JSON.parse(body)); } catch { /* ignored */ }
-        res.writeHead(204);
-        res.end();
-      });
-      return;
-    }
-    if (req.url === '/state') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(remoteState));
-      return;
-    }
-    if (req.url === '/shot') {
-      // Screenshot of the OpenMix window (documentation/README) — ONLY
-      // from this PC: never exposed to the network
-      const ip = req.socket.remoteAddress || '';
-      if (ip !== '127.0.0.1' && ip !== '::1' && ip !== '::ffff:127.0.0.1') {
-        res.writeHead(403);
-        res.end();
+  const server = http.createServer(remoteHandle);
+  // A request must arrive within 15 s (party Wi-Fi retransmits): nobody
+  // can hold connections open for minutes. Polling is not affected.
+  server.requestTimeout = 15000;
+  server.headersTimeout = 15000;
+  remoteServer = server;
+  remoteListening = false;
+  remoteReady = new Promise((resolve) => {
+    let tries = 0;
+    server.on('listening', () => {
+      remoteListening = true;
+      remoteError = null;
+      resolve(true);
+    });
+    server.on('error', (err) => {
+      const code = (err && err.code) || 'ERROR';
+      if (remoteListening) {
+        console.error('[remote] server error:', code);
         return;
       }
-      win.webContents.capturePage().then((img) => {
-        res.writeHead(200, { 'Content-Type': 'image/png' });
-        res.end(img.toPNG());
-      }).catch(() => {
-        res.writeHead(500);
-        res.end();
-      });
-      return;
-    }
-    if (req.url.startsWith('/wave')) {
-      const m = /d=(\d)/.exec(req.url);
-      const w = m ? remoteWaves[Number(m[1])] : null;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(w || { stamp: 0 }));
-      return;
-    }
-    if (req.url === '/lib') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(remoteLibData));
-      return;
-    }
-    // SOUNDCLOUD SEARCH FOR GUESTS: they search the WHOLE catalog from
-    // their phone, not just your library
-    if (req.url.startsWith('/scsearch')) {
-      const q = decodeURIComponent((/[?&]q=([^&]*)/.exec(req.url) || [, ''])[1] || '');
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      scSearchTracks(q).then((r) => {
-        // DRM-protected tracks are NOT offered to guests: they couldn't be
-        // loaded, so there's no point letting them vote for them
-        const tracks = (r.ok ? r.tracks : []).filter((t) => !t.drm).slice(0, 40).map((t) => ({
-          name: t.name,
-          url: t.permalink,
-          art: t.artwork || null,
-          dur: t.duration || 0
-        }));
-        res.end(JSON.stringify({ ok: !!r.ok, error: r.error || null, tracks }));
-      }).catch((err) => {
-        res.end(JSON.stringify({ ok: false, error: String(err.message || err), tracks: [] }));
-      });
-      return;
-    }
-    // --- GUEST pages and API (track votes, messages) ---
-    if (req.url === '/guest' || req.url.startsWith('/guest?')) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      try {
-        res.end(require('fs').readFileSync(
-          require('path').join(__dirname, 'src', 'guest.html'), 'utf8'));
-      } catch (err) {
-        res.end(`<h1>guest.html not found</h1><pre>${err}</pre>`);
+      // The port can stay busy for a moment when OpenMix restarts itself
+      if (code === 'EADDRINUSE' && ++tries < 3) {
+        setTimeout(() => {
+          server.close();
+          server.listen(REMOTE_PORT, '0.0.0.0');
+        }, 1500);
+        return;
       }
-      return;
-    }
-    if (req.url === '/requests') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(guestSnapshot()));
-      return;
-    }
-    if (req.method === 'POST' && req.url === '/vote') {
-      let body = '';
-      req.on('data', (d) => { body += d; });
-      req.on('end', () => {
-        try {
-          const v = JSON.parse(body);
-          if (v.msg && String(v.msg).trim()) {
-            guestMsgs.push({ msg: String(v.msg).trim().slice(0, 140), at: Date.now() });
-          } else if (v.name) {
-            const key = String(v.name).slice(0, 200);
-            const cur = guestVotes.get(key) || { name: key, bpm: v.bpm || null, votes: 0 };
-            cur.votes++;
-            // Request coming from the SOUNDCLOUD SEARCH: keep the link and
-            // the cover art — the DJ loads the track in one click even if
-            // it isn't in their library
-            if (v.url) cur.url = String(v.url).slice(0, 400);
-            if (v.art) cur.art = String(v.art).slice(0, 400);
-            guestVotes.set(key, cur);
-          }
-          try { win.webContents.send('guest-req', guestSnapshot()); } catch { /* window closed */ }
-        } catch { /* invalid body: ignored */ }
-        res.writeHead(204);
-        res.end();
-      });
-      return;
-    }
-    // The phone console lives in src/remote.html (re-read on every
-    // request: reloading the phone = latest version, no rebuild)
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    try {
-      res.end(require('fs').readFileSync(
-        require('path').join(__dirname, 'src', 'remote.html'), 'utf8'));
-    } catch (err) {
-      res.end(`<h1>remote.html not found</h1><pre>${err}</pre>`);
-    }
+      // Port taken by another program, OpenMix opened twice…: the app
+      // stays alive, the DJ is told (remote-start), Settings can retry
+      console.error(`[remote] cannot listen on port ${REMOTE_PORT}:`, code);
+      remoteError = code;
+      remoteServer = null;
+      resolve(false);
+    });
   });
-  remoteServer.on('error', () => { /* port taken: keep the app alive */ });
-  remoteServer.listen(REMOTE_PORT);
+  // IPv4 only: phones and the Android app use the IPv4 address shown in
+  // the app, and the console stays off the PC's public IPv6 addresses
+  server.listen(REMOTE_PORT, '0.0.0.0');
+  return remoteReady;
 }
 
 // The phone console is ALWAYS ready: server started at launch
 app.whenReady().then(() => startRemoteServer());
 
+// Starts the server if needed (retries after a failed bind) and returns
+// { ok, error, url, iface, candidates }
 ipcMain.handle('remote-start', async () => {
-  startRemoteServer();
-  return { url: `http://${lanIp()}:${REMOTE_PORT}` };
+  await startRemoteServer();
+  return remoteInfo();
+});
+// Network the phone URL and the guest QR code point to, remembered by
+// adapter NAME (its address changes with every Wi-Fi). null = automatic.
+ipcMain.handle('remote-set-iface', async (_e, name) => {
+  if (typeof name === 'string' && name) settings.remoteIface = name.slice(0, 200);
+  else delete settings.remoteIface;
+  await saveSettings();
+  return remoteInfo();
 });
 
 // --- Stems: vocals/drums/bass/instrumental separation via Demucs (local AI) ---
@@ -892,10 +1532,18 @@ ipcMain.handle('dl-choose-root', async () => {
 // wherever it comes from — never a copy, never a duplicate (David's request:
 // "we don't do copy-paste"). Same file already at the destination (same name,
 // same size): the original goes to the RECYCLE BIN instead of creating "(2)".
-ipcMain.handle('dl-place', async (_e, file, destDir) => {
+// Only audio files are filed, and never one from OpenMix's data folder
+// (settings, cookies, caches) unless the music folder itself was put there.
+ipcMain.handle('dl-place', async (_e, src, destDir) => {
   let target = null;
   let copied = false;
   try {
+    if (typeof src !== 'string' || typeof destDir !== 'string' || !path.isAbsolute(src)) {
+      return { ok: false, error: 'outside' };
+    }
+    const file = path.resolve(src);
+    if (!AUDIO_EXT.has(path.extname(file).toLowerCase())) return { ok: false, error: 'not an audio file' };
+    if (isInside(app.getPath('userData'), file) && !insideDlRoot(file)) return { ok: false, error: 'outside' };
     if (!insideDlRoot(destDir) && !isDlRoot(destDir)) return { ok: false, error: 'outside' };
     await fsp.mkdir(destDir, { recursive: true });
     if (path.resolve(path.dirname(file)) === path.resolve(destDir)) return { ok: false, error: 'same folder' };
@@ -987,15 +1635,50 @@ function vstFolders() {
 
 ipcMain.handle('vst-info', async () => {
   if (process.platform !== 'win32') return { available: false, reason: 'Windows only for now' };
+  // VST3 mode off (see vstMode): no worker, no plugin scan
+  if (!vstMode) return { available: false, reason: 'disabled' };
   const modulePath = vstModulePath();
   try {
     await fsp.access(modulePath);
   } catch {
-    return { available: false, reason: 'native host not built (npm run build:vst)' };
+    return {
+      available: false,
+      reason: app.isPackaged ? 'not included in this build' : 'native host not built (npm run build:vst)'
+    };
   }
   let owner = null;
   try { owner = win.getNativeWindowHandle().readBigUInt64LE(0).toString(); } catch { /* no owner */ }
   return { available: true, modulePath, owner, folders: vstFolders() };
+});
+
+// The ⚙ switch: `enabled` is the saved choice, `active` the mode this
+// launch runs in (they differ until OpenMix restarts)
+const vstModeInfo = () => ({
+  supported: process.platform === 'win32',
+  enabled: settings.vstEnabled === true,
+  active: vstMode
+});
+ipcMain.handle('vst-mode', () => vstModeInfo());
+ipcMain.handle('vst-set-enabled', async (_e, on) => {
+  if (process.platform === 'win32') {
+    settings.vstEnabled = on === true;
+    await saveSettings();
+  }
+  return vstModeInfo();
+});
+
+// Restart asked by the page (VST3 mode switched in ⚙), once it has saved
+// its state: the decks come back paused where they were (restore-once)
+ipcMain.handle('app-restart', async () => {
+  try {
+    await fsp.writeFile(path.join(app.getPath('userData'), 'restore-once'), '');
+  } catch { /* the decks start empty */ }
+  try { session.defaultSession.flushStorageData(); } catch { /* nothing to write */ }
+  setTimeout(() => {
+    app.relaunch();
+    app.exit(0);
+  }, 300);
+  return true;
 });
 
 // Every *.vst3 (bundle folder or single file) under the VST3 folders
@@ -1284,6 +1967,7 @@ function defaultBrowser() {
 function ytLoginWindow() {
   return new Promise((resolve) => {
     const ses = session.fromPartition(YT_PARTITION);
+    denyAllPermissions(ses);
     ses.setUserAgent(chromeUA());
     const lw = new BrowserWindow({
       width: 520,
@@ -1561,6 +2245,9 @@ async function scGetJson(url, acct = null, opts = {}) {
 
 // Gets a client_id: environment variable, saved settings, otherwise
 // automatic discovery in the SoundCloud website's scripts.
+// One discovery at a time: parallel 401s (several guests searching at
+// once) share it instead of each re-reading soundcloud.com.
+let scClientIdScrape = null;
 async function scEnsureClientId(force = false) {
   if (!force) {
     if (scClientId) return scClientId;
@@ -1573,6 +2260,12 @@ async function scEnsureClientId(force = false) {
       return scClientId;
     }
   }
+  if (!scClientIdScrape) {
+    scClientIdScrape = scScrapeClientId().finally(() => { scClientIdScrape = null; });
+  }
+  return scClientIdScrape;
+}
+async function scScrapeClientId() {
   const html = await (await fetch('https://soundcloud.com')).text();
   const scripts = [...html.matchAll(/<script[^>]+src="([^"]+sndcdn\.com[^"]+\.js)"/g)].map(m => m[1]);
   for (const u of scripts.reverse()) {
@@ -1625,24 +2318,59 @@ async function scAdoptCookieToken() {
   await saveSettings();
 }
 
+// ONE-TIME CLEANUP of the window's own browser session. OpenMix 0.1.0
+// signed in to SoundCloud there: the SoundCloud session cookies, the ad
+// and tracking cookies of the sign-in page, its site storage and the HTTP
+// cache stayed on disk. The app page needs none of it (a local file; the
+// requests are made by the main process). The SoundCloud account is
+// adopted first, then all cookies, the cache and those sites' storage are
+// cleared. The app's own Local Storage (session, MIDI maps, playlist sort,
+// settings…) belongs to the file:// page and is never touched. Retried at
+// the next launch until it succeeds.
+const LEGACY_ORIGINS = [
+  'https://soundcloud.com', 'https://secure.soundcloud.com', 'https://api-auth.soundcloud.com',
+  'https://m.soundcloud.com', 'https://accounts.google.com', 'https://www.facebook.com',
+  'https://appleid.apple.com'
+];
+async function purgeLegacySession() {
+  if (settings.legacySessionPurged) return;
+  try {
+    await scAdoptCookieToken();
+    const ses = session.defaultSession;
+    await ses.clearData({ dataTypes: ['cookies'] });
+    await ses.clearData({
+      dataTypes: ['localStorage', 'indexedDB', 'serviceWorkers', 'fileSystems'],
+      origins: LEGACY_ORIGINS
+    });
+    await ses.clearCache();
+    await ses.cookies.flushStore();
+    settings.legacySessionPurged = true;
+    await saveSettings();
+  } catch (err) {
+    console.error('[startup] old browser data not cleared yet:', err && err.message);
+  }
+}
+
 // Official SoundCloud login window; the session token (oauth_token
 // cookie) is retrieved once the user is logged in.
 function scLoginWindow() {
   return new Promise((resolve) => {
+    // EPHEMERAL partition (no "persist:" prefix = in-memory session,
+    // discarded on close): every login starts from a BLANK page.
+    // Without it, the 2nd account landed on the 1st one's logged-in session
+    // (impossible to add the buddy's account without logging out your own).
+    const ses = session.fromPartition(`sc-login-${Date.now()}`);
+    denyAllPermissions(ses);
     const lw = new BrowserWindow({
       width: 540,
       height: 760,
       parent: win,
       title: 'SoundCloud login',
       autoHideMenuBar: true,
-      // EPHEMERAL partition (no "persist:" prefix = in-memory session,
-      // discarded on close): every login starts from a BLANK page.
-      // Without it, the 2nd account landed on the 1st one's logged-in session
-      // (impossible to add the buddy's account without logging out your own).
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
-        partition: `sc-login-${Date.now()}`
+        session: ses
       }
     });
     lw.loadURL('https://soundcloud.com/signin');
@@ -1838,6 +2566,12 @@ function scSimplifyTrack(t) {
     scId: t.id,
     name: `${(t.user && t.user.username) || '?'} - ${t.title || t.id}`,
     duration: t.duration ? t.duration / 1000 : null,
+    // Real length: without a Go+ session a SNIP track reports its 30 s
+    // preview in duration
+    fullDuration: t.full_duration ? t.full_duration / 1000 : null,
+    // Credit: the uploader and their SoundCloud page
+    artist: (t.user && t.user.username) || null,
+    artistUrl: (t.user && t.user.permalink_url) || null,
     // TRACK LINK — without it, crowd requests coming from the SoundCloud
     // search arrived without an address and were ALL rejected
     permalink: t.permalink_url || null,
@@ -1937,11 +2671,13 @@ ipcMain.handle('sc-resolve', async (_e, url, accountIdx) => {
 // Search the WHOLE SoundCloud catalog (not just playlists).
 // Shared function: used by the app (IPC) AND by the guest page
 // (/scsearch) — guests search from their phone.
-async function scSearchTracks(query, accountIdx) {
+// opts.anonymous (guests): never the DJ's or a friend's account, only the
+// public client_id, like a logged-out visitor — and no fallback to a token.
+async function scSearchTracks(query, accountIdx, opts = {}) {
   try {
     const q = String(query || '').trim();
     if (!q) return { ok: false, error: 'Empty search' };
-    const acct = scAcctOrDefault(accountIdx);
+    const acct = opts.anonymous ? null : scAcctOrDefault(accountIdx);
     return await scTry(async () => {
       const cid = await scEnsureClientId();
       const res = await scGetJson(
@@ -1963,16 +2699,7 @@ async function scSearchTracks(query, accountIdx) {
 ipcMain.handle('sc-search', (_e, query, accountIdx) => scSearchTracks(query, accountIdx));
 
 // Opens a link in the system BROWSER (clickable guest page)
-ipcMain.handle('open-external', (_e, url) => {
-  try {
-    const u = String(url || '');
-    if (!/^https?:\/\//i.test(u)) return false;
-    require('electron').shell.openExternal(u);
-    return true;
-  } catch {
-    return false;
-  }
-});
+ipcMain.handle('open-external', (_e, url) => openWebLink(url));
 
 // Downloads a SoundCloud track's audio stream to a file.
 // The account (acct) opens access to private/Go+ tracks; the raw stream

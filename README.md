@@ -6,15 +6,18 @@
 
 🇫🇷 Version française : [README.fr.md](README.fr.md)
 
-**Free and open-source DJ software — 4 decks, DDJ controllers and any USB-MIDI
-DJ gear, gamepads, phones.**
+**Free and open-source DJ software — 4 decks, Pioneer DJ DDJ controllers and
+any USB-MIDI DJ gear, gamepads, phones.**
 
 ![OpenMix — 4 decks, 3-band waveforms, 4-channel mixer, library](docs/screenshot-main.png)
 
 OpenMix is complete DJ software, free and open source: BPM detection and
-accurate beat grids, 4-deck mixing, and an idea no one else has had: **up to
-4 players mixing together on gamepads**, plus a touch console on your phone
-and an audience request system — all 100% local, no cloud, no subscription.
+accurate beat grids, 4-deck mixing, **up to 4 players mixing together on
+gamepads**, a touch console on your phone and an audience request system.
+It runs on your PC: no OpenMix account, no subscription, no telemetry —
+nothing is ever sent to the author. Online services (SoundCloud, YouTube
+through yt-dlp, GitHub) are contacted only when you use the features that
+need them: see [Privacy & your data](#privacy--your-data).
 
 The interface is in English by default (French is available in ⚙ Settings).
 Bugs and ideas are welcome in the [Issues](https://github.com/blackmagic42/openmix/issues).
@@ -29,18 +32,22 @@ Bugs and ideas are welcome in the [Issues](https://github.com/blackmagic42/openm
 - **Multiplayer on gamepads** (PS/Xbox): navigable control grid,
   JUMP/LOOP/CUE/KEY modes per player, per-player selections with personal FX,
   exclusive bass switching, mix reset on R1
-- **STEMS**: vocals/drums/bass/instrumental separation (Demucs, local) with
-  per-group mute
-- **SoundCloud**: connect your account, playlists, and search the ENTIRE
-  catalog (Enter in the search bar)
-- **Phone console** (web page or the provided Android APK): 2 landscape
-  decks, jog wheels, pads, EQ, faders, library — controls the PC over WiFi
-- **Audience requests**: your guests scan a URL, vote for tracks and send you
-  messages — no app to install, no account, all local
+- **STEMS**: vocals/drums/bass/instrumental separation with Demucs, running on
+  your PC, with per-group mute (optional: needs Python and Demucs, see
+  [Installation](#installation-pc))
+- **SoundCloud**: connect your account (and a friend's for a back-to-back
+  set), playlists, and search the ENTIRE catalog (Enter in the search bar) —
+  see [SoundCloud](#soundcloud)
+- **Phone console** (in the phone's browser): 2 landscape decks, jog wheels,
+  pads, EQ, faders, library — controls the PC over Wi-Fi
+- **Audience requests**: your guests scan a QR code, vote for tracks and send
+  you messages — no app to install, no account; votes and messages stay in
+  your PC's memory
 - **Grid import**: reads the analysis files (ANLZ) already on your drive so
-  you can reuse your existing grids without re-analyzing everything
-- **DJ decks & controllers**: works with Pioneer DDJ controllers and any
-  USB-MIDI DJ gear — every button can be mapped (see below)
+  you can reuse your existing grids without re-analyzing everything (import
+  button in ⚙ Settings)
+- **DJ decks & controllers**: built-in preset for the Pioneer DJ DDJ-FLX6,
+  and any USB-MIDI DJ gear — every button can be mapped (see below)
 - **Keys** detected from the audio (Camelot notation), one-press KEY SYNC,
   key shift with keylock
 - **Tempo range** ±6 / ±16 / WIDE per deck (click the range on the jog
@@ -51,7 +58,9 @@ Bugs and ideas are welcome in the [Issues](https://github.com/blackmagic42/openm
 - **Library**: waveform previews without loading, sort by BPM / key /
   duration, tracks already played during the night shown in green,
   drag-and-drop organizing into "My OpenMix music"
-- **Download by link** (yt-dlp) for what you are allowed to download
+- **VST®3 plugins** as channel inserts (Windows)
+- **Download by link** (yt-dlp) — optional and off by default, for what you
+  are allowed to download: see [Downloads by link](#downloads-by-link-optional)
 - Mix recording, 2- or 4-deck mode
 
 ## DJ decks & controllers (MIDI)
@@ -59,44 +68,66 @@ Bugs and ideas are welcome in the [Issues](https://github.com/blackmagic42/openm
 OpenMix works with **any USB-MIDI DJ controller** — no driver to install,
 just plug it in and play:
 
-- **Pioneer DDJ recognized automatically**: full 4-channel preset, mapped on
-  a real DDJ-FLX6 — two-surface jogs (top = scratch, side = fine nudge),
-  volumes, trim, 3-band EQ, filters, tempo, play/cue/sync, IN/OUT/reloop
-  loops, performance pads, FX section, channel select, crossfader, and full
-  library navigation with the encoder (enter/leave folders and playlists,
-  VIEW button)
-- **Any other hardware** (Numark, Hercules, Traktor, Denon, MIDI keyboards…):
-  **every button, fader, knob or jog can be mapped by MIDI learn** — open
-  ⚙ Settings, click the action you want, touch the physical control, and it's
-  linked. The mapping is saved PER device and survives restarts
+- **Pioneer DJ DDJ-FLX6: built-in 4-deck preset**, mapped on a real
+  DDJ-FLX6 — two-surface jogs (top = scratch, side = fine nudge), volumes,
+  trim, 3-band EQ, filters, tempo, play/cue/sync, IN/OUT/reloop loops,
+  performance pads, FX section, channel select, crossfader, and full library
+  navigation with the encoder (enter/leave folders and playlists, VIEW
+  button). Other Pioneer DJ DDJ models are detected and start from this
+  preset: remap anything that differs with MIDI learn (below)
+- **Any other hardware** (Numark, Hercules, Native Instruments Traktor
+  Kontrol, Denon DJ, MIDI keyboards…): **every button, fader, knob or jog can
+  be mapped by MIDI learn** — open ⚙ Settings, click the action you want,
+  touch the physical control, and it's linked. The mapping is saved PER device
+  and survives restarts
 - Notes, CC (absolute and relative) and 14-bit pitch bend are supported —
   high-resolution tempo faders work too
 
 ## Installation (PC)
 
-### Easiest: the Windows installer — **no prerequisites**
+### Easiest: the Windows installer
 
 1. Go to the [Releases](https://github.com/blackmagic42/openmix/releases) page
 2. Download **`OpenMix-Setup-x.y.z.exe`**
 3. Double-click it: OpenMix installs and starts on its own (a shortcut is created)
 
-> **Nothing else to install.** No Node.js, no npm, no Python: the installer
-> already contains everything the software needs (~96 MB). Download,
-> double-click, mix. Uninstalling works the usual way from Windows "Apps",
-> and your settings are kept.
+> **Everything you need to mix is included** (~96 MB): no Node.js, no npm and
+> no Python to install. Two optional extras are installed only if you want
+> them:
+> - **Downloads by link**: off by default. Turning them on in ⚙ Settings
+>   first shows what you may download; OpenMix then fetches the yt-dlp tool
+>   (about 18 MB) from its official GitHub page, after asking you.
+> - **Stems**: install [Python](https://www.python.org) 3.10 or newer, then
+>   run `py -m pip install demucs` (OpenMix shows this command when Demucs is
+>   missing). The first separation downloads Demucs's model from Meta's
+>   servers. Separation runs in the background, at low priority.
 
-> Windows SmartScreen may show a warning (unsigned app — certificates are
-> expensive, and OpenMix is free): click "More info" → "Run anyway".
+> **Windows SmartScreen** may say "Windows protected your PC": OpenMix isn't
+> code-signed yet ([docs/SIGNING.md](docs/SIGNING.md) explains why and the
+> plan). Before clicking "More info" → "Run anyway", check that the file
+> comes from [github.com/blackmagic42/openmix/releases](https://github.com/blackmagic42/openmix/releases)
+> and that its SHA-256 matches the one GitHub shows next to it — in
+> PowerShell: `Get-FileHash .\OpenMix-Setup-x.y.z.exe`. If it doesn't match,
+> don't run it. On PCs where Smart App Control is on, Windows blocks unsigned
+> apps with no way around it, so OpenMix can't run there until releases are
+> signed.
+
+> **Uninstalling** works the usual way from Windows "Apps". The uninstaller
+> asks whether to also delete your OpenMix data (sign-ins, playlists, cues,
+> history, caches): answer No to keep it for a later reinstall. It never
+> touches your music files, downloads or recordings.
 
 ### From source (developers, macOS)
 
-Prerequisite: [Node.js](https://nodejs.org) 20+. There is no macOS installer
-yet: Mac users can run OpenMix from source with the commands below.
+Prerequisites: [Node.js](https://nodejs.org) 22.12 or newer (the current LTS
+version is fine) and git. There is no macOS installer yet: Mac users can run
+OpenMix from source with the commands below (VST®3 plugins are
+Windows-only).
 
 ```bash
 git clone https://github.com/blackmagic42/openmix.git
 cd openmix
-npm install
+npm ci
 npm start
 ```
 
@@ -104,22 +135,25 @@ npm start
 
 ```bash
 cd openmix
-npm install
-npm run icon          # (optional) regenerates build/icon.ico from build/logo.png
-npm run dist          # → dist/OpenMix-Setup-x.y.z.exe (NSIS installer)
-npm run dist:portable # → portable version, no installation needed
+npm ci                 # exact dependency versions from package-lock.json
+npm run icon           # (optional) regenerates build/icon.ico from build/logo.png
+npm run dist           # → dist/OpenMix-Setup-x.y.z.exe (NSIS installer)
+npm run dist:portable  # → portable version, no installation needed
 ```
+
+Before packaging, `npm run dist` builds the VST3 host (`npm run build:vst`,
+see below) and regenerates [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
+(`npm run notices`); it stops if a bundled package's licence isn't on the
+allowlist in `tools/gen-notices.js`.
 
 > ⚠️ If the window doesn't open: make sure the `ELECTRON_RUN_AS_NODE`
 > environment variable isn't set in your terminal.
 
-Optional:
-- **STEMS**: `pip install demucs` (Python 3.10+). Separation runs in the
-  background, at low priority, never during playback.
-- **Grid import**: if an analysis folder exists on the same PC, there is an
-  import button in ⚙ Settings.
+## VST®3 plugins (Windows)
 
-## VST3 plugins (Windows)
+<!-- Steinberg's official "VST Compatible" logo goes here once the file is in
+     src/img/ (unaltered, at least 76 px wide): see the VST usage guidelines
+     shipped with the SDK (VST3_Usage_Guidelines.pdf, sections 1-4 and 14). -->
 
 Every mixer channel has a **VST** button under its fader: pick an installed
 VST3 effect and it is inserted on that deck, after the EQ and the filter (the
@@ -136,22 +170,79 @@ per deck and come back at the next launch.
   it, and a plugin that crashed OpenMix is not reloaded automatically.
 
 Building the native host from source: `npm run build:vst` (Visual Studio 2022
-with the C++ workload, CMake and git; the Steinberg VST3 SDK, MIT license, is
+with the C++ workload, CMake and git; Steinberg's VST 3 SDK, MIT license, is
 downloaded the first time). `OPENMIX_VST_PATH` adds plugin folders (separated
 by `;`) for testing.
 
+VST is a registered trademark of Steinberg Media Technologies GmbH.
+
+## SoundCloud
+
+- Connect your account from the library's SoundCloud tab ("Log in") — and a
+  friend's for a back-to-back set: each account plays with its own
+  subscription. Remove a friend's account at the end of the set: the
+  SoundCloud tab lists the accounts once two are connected, right-click the
+  friend's → "Remove this account"; see [PRIVACY.md](PRIVACY.md).
+- Tracks are streamed. So that a track reloads instantly, OpenMix keeps a
+  temporary cache that empties itself (limited in size and age, least
+  recently used first); subscription-only (Go+) tracks are never kept after
+  the session. SoundCloud tracks can't be exported to USB.
+- SoundCloud tracks are credited to SoundCloud, with links to the track's
+  page and to the artist.
+- Streams that SoundCloud delivers encrypted (DRM) are flagged 🔒 and are
+  neither played nor downloaded.
+- This integration is unofficial: OpenMix talks to SoundCloud through the
+  same web interface as the soundcloud.com website, not through a registered
+  SoundCloud API application. It is not endorsed by SoundCloud and may stop
+  working if SoundCloud changes its site.
+
+## Downloads by link (optional)
+
+Off by default. When you turn them on in ⚙ Settings, OpenMix first explains
+what you may download, then installs [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+(a separate open-source tool) from its official GitHub page when you confirm.
+Downloaded files go to `Music\OpenMix` (changeable in ⚙ Settings).
+
+- **Only download what you have the right to download**: your own uploads,
+  tracks the artist offers as free downloads, Creative Commons music… Whether
+  you may download something depends on the site's terms and on your local
+  law: YouTube's terms, for example, don't allow downloading except where
+  YouTube offers it.
+- For YouTube, yt-dlp needs a JavaScript runtime, which OpenMix doesn't
+  provide: if you install [Deno](https://deno.com), yt-dlp finds it on its
+  own (restart OpenMix after installing it).
+- Age-restricted videos need a YouTube sign-in: either sign in to Google in an
+  OpenMix window, or let yt-dlp use your default browser's YouTube session.
+  Each route asks for your consent the first time, and your choice can be
+  changed in ⚙ Settings. Only YouTube cookies are kept, encrypted. The OpenMix
+  window presents itself to Google as the Chrome browser, because Google
+  refuses sign-ins from embedded browsers; a secondary Google account is a
+  good idea. Details in [PRIVACY.md](PRIVACY.md).
+
 ## Phone console
 
-The server starts automatically with the app (port **8722**).
+The server starts automatically with the app (port **8722**), so phones and
+guests connect with no pairing: **every device on the same network can open
+the console and the guest page.** Use it on a network you trust (your own
+router or phone hotspot). On first launch, Windows Firewall may ask: allow
+private networks.
 
-- **Browser**: open `http://PC_IP:8722` on the phone (same WiFi)
-- **Android APK**: download `OpenMix.apk` from the [Releases](https://github.com/blackmagic42/openmix/releases) — fullscreen
-  landscape; the IP is asked for on first launch, then remembered
-- **Guests / requests**: have your guests scan `http://PC_IP:8722/guest` —
-  votes and messages arrive under the REQUESTS button in the top bar
+- **Browser**: open `http://PC_IP:8722` on the phone (same Wi-Fi)
+- **Android app**: a fullscreen landscape WebView; it asks for the PC's IP on
+  first launch, then remembers it. Its source is in `android-app/`; it isn't
+  attached to the Releases yet — the browser gives you the same console
+- **Guests / requests**: have your guests scan `http://PC_IP:8722/guest` (QR
+  code under the REQUESTS button in the top bar) — votes and messages arrive
+  there. Messages are shown only to you; votes are visible to all guests.
+  Guests see the playable tracks of the library view you have open (names
+  and BPM), never your folders, playlists or history. On the guest page's
+  ☁ SOUNDCLOUD tab, guests' searches are sent to SoundCloud from your PC,
+  anonymously (never with your account), and cover images come from
+  SoundCloud
 
-The phone interface is served from `src/remote.html`: it is re-read on every
-load, so you can change it without reinstalling the APK.
+The phone interface is served from `src/remote.html` and re-read on every
+load: phones and the Android app get a change on their next reload, with
+nothing to reinstall on the phone (edit it when running OpenMix from source).
 
 ## Gamepad
 
@@ -223,9 +314,17 @@ your own remotes, bots or integrations:
 | `/state` | GET | Full mix state (JSON, ~400 ms freshness): decks (title, BPM, position, tempo, volume, filter, EQ, loop, cues, master, sync), crossfader, master BPM, master volume |
 | `/wave?d=N` | GET | Compact waveform of deck N (24 pts/s, 3 bands 0-255) |
 | `/lib` | GET | Current library (names + BPM) |
-| `/requests` | GET | Guest votes and messages (JSON) |
+| `/guest/lib` | GET | What guests see of the library: playable tracks only (names + BPM) |
+| `/requests` | GET | Guest votes (JSON); guests' messages are only included for requests made from the PC itself |
 | `/cmd` | POST | JSON command — see below |
 | `/vote` | POST | `{"name": "title", "bpm": 128}` to vote, `{"msg": "text"}` for a message |
+
+Address the server by IP (`http://192.168.x.y:8722`), as `localhost` or by
+the PC's name. Requests sent by web pages from other sites are refused,
+request bodies are size-limited, and guests' votes and searches are
+rate-limited (a phone's vote for a track counts once every 10 minutes):
+scripts and apps that send no `Origin` header (curl, Python, Node…) work
+normally, and scripts on the PC itself aren't de-duplicated.
 
 ### `/cmd` commands
 
@@ -255,7 +354,7 @@ your own remotes, bots or integrations:
 ```
 openmix/
 ├── main.js            Electron main process: window, HTTP server
-│                      (console/guests), SoundCloud, Demucs, Rekordbox grids
+│                      (console/guests), SoundCloud, Demucs, rekordbox grids
 ├── preload.js         Secure renderer ↔ main bridge
 ├── src/
 │   ├── index.html     Main interface
@@ -266,36 +365,122 @@ openmix/
 │       ├── app.js     UI, decks, mixer, multiplayer gamepads, FX
 │       ├── engine.js  Web Audio engine: decks, sync/PLL, FX, stems
 │       ├── bpm.js     BPM/grid analysis v13
+│       ├── key.js     Key detection, Camelot wheel
 │       ├── library.js Library, cache, SoundCloud, queued analysis
 │       ├── gamepad.js Gamepad mapping (up to 4 players)
 │       ├── waveform.js Waveform rendering (zoom + minimap)
-│       └── midi.js    MIDI learn mapping
-└── android-app/       APK source (fullscreen WebView, built without Gradle)
+│       ├── midi.js    MIDI learn mapping
+│       ├── vst*.js    VST3 inserts (worker + audio worklet)
+│       └── i18n.js    English / French texts
+├── native/vsthost/    Native VST3 host (C++, Steinberg VST 3 SDK)
+├── tools/             Build helpers (VST3 host, icon, promo, notices)
+├── docs/SIGNING.md    Code signing plan (Windows installer, Android app)
+└── android-app/       Android app source (fullscreen WebView, built without Gradle)
 ```
 
-## Rebuilding the APK
+## Rebuilding the Android app
 
-Requires the Android SDK (build-tools 34+, platform android-34) and a JDK:
+Requires the Android SDK (build-tools 34+, platform android-34) and a JDK.
+There is no build script in the repository yet: the app is two files
+(`AndroidManifest.xml`, `MainActivity.java`) built by hand with the SDK's
+command-line tools:
 
 ```
-javac → jar → d8 (build-tools 36) → aapt package → zipalign → apksigner
+javac → jar → d8 → aapt package → zipalign → apksigner
 ```
 
-The exact commands are in `android-app/` — the APK only changes if the
+Sign it with your own release key, kept outside the repository — never with
+the Android debug key, and never commit a keystore: see
+[docs/SIGNING.md](docs/SIGNING.md#android-app). The app only changes if its
 native code changes; the interface itself lives on the PC.
+
+## Privacy & your data
+
+OpenMix has no account, no online server and no telemetry: the author
+receives nothing. What it stores stays on your PC, in `%APPDATA%\Turbo Mix`
+(the project's former name; on a Mac, `~/Library/Application Support/Turbo Mix`):
+
+- your library data (analyses, cues, playlists, the last 300 tracks played)
+  and your settings;
+- the SoundCloud accounts you connect — yours, and a friend's for a
+  back-to-back set — and, if you sign in for age-restricted videos, your
+  YouTube cookies. These sign-ins are encrypted with Windows' per-user
+  protection (DPAPI; the Keychain on a Mac);
+- caches: SoundCloud audio (temporary, it empties itself), stems, and
+  yt-dlp if you use downloads.
+
+Guests' votes and messages stay in your PC's memory: they disappear when you
+clear them or close OpenMix.
+
+**To erase**: ⚙ Settings → Privacy & data (history, caches, sign out of all
+accounts, delete everything), or let the uninstaller delete your data.
+Removing a friend's SoundCloud account deletes it from this PC; it doesn't
+sign them out at SoundCloud.
+
+All the details — what is stored where, which services are contacted and
+when, guests, GDPR: **[PRIVACY.md](PRIVACY.md)**.
+
+## Responsible use
+
+- OpenMix never decrypts DRM: SoundCloud streams delivered encrypted are
+  flagged 🔒 and are neither played nor downloaded. No audio samples, presets
+  or files from any commercial software are distributed with OpenMix.
+- Downloads by link use yt-dlp, a separate tool installed only at your
+  request, and are off by default. Download only what you have the right to
+  download; whether you may depends on the site's terms and your local law.
+- Playing music in public (bars, clubs, events, live streams) requires the
+  appropriate licences (in France, SACEM) — the organizer's or yours. Mix
+  recordings contain other people's music: check the rights before
+  publishing them.
+
+## Credits
+
+OpenMix stands on the shoulders of others — thank you:
+
+- [Electron](https://www.electronjs.org), [music-metadata](https://github.com/Borewit/music-metadata)
+  and [qrcode](https://github.com/soldair/node-qrcode) (MIT) with their
+  dependencies — licences in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
+- [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk) (MIT) —
+  hosts VST®3 plugins
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) — downloads by
+  link; installed separately, at your request
+- [Demucs](https://github.com/facebookresearch/demucs) by Alexandre Défossez
+  and Meta AI (MIT) — stem separation; installed separately with pip
+- [KeyFinder](https://github.com/ibsh/libKeyFinder) key profiles by Ibrahim
+  Sha'ath (libKeyFinder, GPL-3.0) — the key detection uses an approximation of
+  its v2.1 tone-profile values (numbers only, no code)
+- Pioneer DJ's published DDJ-FLX6 MIDI Message List and the
+  [Mixxx](https://mixxx.org) project's DDJ-FLX6 mapping — references for the
+  MIDI numbers of the DDJ-FLX6 preset, checked on a real device
+- [crate-digger](https://github.com/Deep-Symmetry/crate-digger) by Deep
+  Symmetry — documentation of the ANLZ analysis-file format used by the grid
+  import
+- Contributors: Johannes Eckert (English translation and language switcher,
+  bar-aligned seeking, macOS and 2-deck fixes), and everyone who reports bugs
 
 ## License
 
-MIT — free to use, modify and share.
+MIT — free to use, modify and share (see [LICENSE](LICENSE)). Third-party
+components keep their own licences: see
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The MIT license covers
+OpenMix's code only: it grants no rights to the trademarks and logos below
+(including Steinberg's VST Compatible logo).
 **OpenMix: free the mix.**
 
 ## Trademarks
 
-Pioneer DJ, DDJ, rekordbox, SoundCloud, PlayStation and Xbox are trademarks
-of their respective owners. OpenMix is an independent project: it is not
-affiliated with, approved by or endorsed by these companies. These names are
-mentioned only to indicate which hardware or services OpenMix works with.
+- Pioneer DJ is a trademark of Pioneer Corporation, used under license by
+  AlphaTheta Corporation. rekordbox is a trademark or registered trademark of
+  AlphaTheta Corporation.
+- YouTube, Google and Android are trademarks of Google LLC.
+- PlayStation and PS are registered trademarks or trademarks of Sony
+  Interactive Entertainment Inc.
+- Xbox and Windows are trademarks of the Microsoft group of companies.
+- VST is a registered trademark of Steinberg Media Technologies GmbH.
+- SoundCloud, DDJ, CDJ, Serato, Traktor, Numark, Denon DJ, Hercules, macOS,
+  Python, Deno and all other product and company names mentioned are
+  trademarks or registered trademarks of their respective owners.
 
-OpenMix does not bypass any protection: DRM-protected tracks cannot be
-played, and the software says so clearly. No audio samples, presets or files
-from any commercial software are distributed with OpenMix.
+OpenMix is an independent project: it is not affiliated with, sponsored,
+approved or endorsed by any of these companies. Their names are used only
+to say which hardware, software or services OpenMix works with.

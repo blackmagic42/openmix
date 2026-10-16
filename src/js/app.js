@@ -3063,10 +3063,12 @@ function renderLibrary() {
     rowByTrack.set(track, tr);
   });
   // The phone console receives the current list (names + BPM) — it can
-  // load any track onto any deck remotely
+  // load any track onto any deck remotely. The mode lets the main process
+  // keep the History view out of what guests see.
   if (window.api.remoteLib) {
     window.api.remoteLib({
       stamp: libRenderStamp,
+      mode: library.mode,
       title: library.mode === 'sc' ? (library.scTitle || 'SoundCloud') : t('library_label'),
       items: library.filtered.slice(0, 400).map((t) => ({
         name: t.name,
@@ -6116,7 +6118,6 @@ const btnDeckCount = document.getElementById('btn-deckcount');
 // --- 📨 AUDIENCE REQUESTS: guests vote
 // from http://IP:8722/guest — the DJ sees everything here and loads in one click ---
 let guestData = { votes: [], msgs: [] };
-let guestSeen = 0;
 const btnGuests = document.createElement('button');
 btnGuests.id = 'btn-guests';
 btnGuests.innerHTML = `${t('guest_button_label')} <b id="guest-count">0</b>`;
@@ -6127,8 +6128,62 @@ guestPanel.id = 'guest-panel';
 guestPanel.className = 'hidden';
 document.body.appendChild(guestPanel);
 
+// Everything in a request comes from a phone on the network: shown as
+// text only, and the link / cover art are used only when they really
+// point to SoundCloud (same checks as the server)
+const GUEST_SC_URL_RE = /^https:\/\/(www\.|m\.|on\.)?soundcloud\.com\/[^\s"'<>\\\u0000-\u001f\u007f]*$/i;
+const GUEST_ART_RE = /^https:\/\/([a-z0-9-]+\.)*sndcdn\.com\/[^\s"'<>\\\u0000-\u001f\u007f]+$/i;
+const guestScUrl = (v) => (typeof v.url === 'string' && GUEST_SC_URL_RE.test(v.url) ? v.url : null);
+const guestArt = (v) => (typeof v.art === 'string' && GUEST_ART_RE.test(v.art) ? v.art : null);
+function guestBpmText(raw) {
+  const b = Number(raw);
+  return raw != null && raw !== '' && Number.isFinite(b) && b > 0 ? String(Math.round(b * 10) / 10) : '';
+}
+
+// Phone / guest server: address, networks, startup error (remote-start).
+// Asked when the panel opens or the network changes — never on each vote.
+let guestNet = null;
+let guestQrUrl = '';    // URL encoded in guestQrData
+let guestQrData = null;
+function remoteErrorText(code) {
+  return code === 'EADDRINUSE' ? t('remote_err_inuse') : t('remote_err_other', { code: code || '?' });
+}
+function noteRemoteStatus(r) {
+  guestNet = r;
+  const down = !!(r && !r.ok);
+  btnGuests.classList.toggle('down', down);
+  btnGuests.title = down ? remoteErrorText(r.error) : t('guest_requests_title');
+}
+// Network chooser, offered when this PC has several addresses (Wi-Fi +
+// Ethernet, VPN, hotspot…): the QR code must point to the guests' Wi-Fi
+function remoteNetSelect(info, onChange) {
+  const sel = document.createElement('select');
+  sel.title = t('remote_net_title');
+  const cands = info.candidates || [];
+  sel.add(new Option(t('remote_net_auto', { name: cands.length ? cands[0].name : '—' }), ''));
+  cands.forEach((c) => sel.add(new Option(`${c.name} — ${c.address}`, c.name)));
+  sel.value = info.iface || '';
+  sel.addEventListener('change', async () => {
+    const r = await window.api.remoteSetIface(sel.value || null).catch(() => null);
+    if (r) onChange(r);
+  });
+  return sel;
+}
+async function refreshGuestNet(info) {
+  const r = info || await window.api.remoteStart().catch(() => null);
+  noteRemoteStatus(r);
+  const url = r && r.ok ? `${r.url}/guest` : '';
+  if (url && url !== guestQrUrl) {
+    const qr = await window.api.guestQr(url);
+    if (guestNet !== r) return; // a newer answer arrived meanwhile
+    guestQrUrl = url;
+    guestQrData = qr;
+  }
+  renderGuestPanel();
+}
+
 function guestCount() {
-  return guestData.votes.reduce((s, v) => s + v.votes, 0) + guestData.msgs.length;
+  return guestData.votes.reduce((s, v) => s + (Number(v.votes) || 0), 0) + guestData.msgs.length;
 }
 function renderGuestPanel() {
   const cnt = document.getElementById('guest-count');
@@ -6137,7 +6192,36 @@ function renderGuestPanel() {
   guestPanel.textContent = '';
   const head = document.createElement('div');
   head.className = 'gp-head';
-  head.innerHTML = `<b>${t('guest_panel_title')}</b><a id="gp-url" href="#" title="${t('guest_link_title')}"></a>`;
+  const title = document.createElement('b');
+  title.textContent = t('guest_panel_title');
+  head.appendChild(title);
+  const guestUrl = guestNet && guestNet.ok ? `${guestNet.url}/guest` : '';
+  if (guestUrl) {
+    // CLICKABLE LINK: opens the guest page in the browser (to test
+    // or send it), right-click = copy to the clipboard
+    const u = document.createElement('a');
+    u.id = 'gp-url';
+    u.href = '#';
+    u.title = t('guest_link_title');
+    u.textContent = `🔗 ${guestUrl}`;
+    u.addEventListener('click', (e) => {
+      e.preventDefault();
+      window.api.openExternal(guestUrl);
+      flashStatus(t('guest_page_opened', { url: guestUrl }));
+    });
+    u.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      navigator.clipboard.writeText(guestUrl)
+        .then(() => flashStatus(t('guest_link_copied')))
+        .catch(() => flashStatus(guestUrl));
+    });
+    head.appendChild(u);
+    if (guestNet.candidates && guestNet.candidates.length > 1) {
+      const sel = remoteNetSelect(guestNet, (r) => refreshGuestNet(r));
+      sel.className = 'gp-net';
+      head.appendChild(sel);
+    }
+  }
   const bClear = document.createElement('button');
   bClear.textContent = t('guest_clear_label');
   bClear.addEventListener('click', async () => {
@@ -6152,32 +6236,24 @@ function renderGuestPanel() {
   // QR CODE: guests scan the screen and land straight on /guest
   const qrWrap = document.createElement('div');
   qrWrap.className = 'gp-qr';
-  guestPanel.appendChild(qrWrap);
-  window.api.remoteStart().then(async (r) => {
-    const guestUrl = `${r.url}/guest`;
-    const u = document.getElementById('gp-url');
-    if (u) {
-      // CLICKABLE LINK: opens the guest page in the browser (to test
-      // or send it), right-click = copy to the clipboard
-      u.textContent = `🔗 ${guestUrl}`;
-      u.addEventListener('click', (e) => {
-        e.preventDefault();
-        window.api.openExternal(guestUrl);
-        flashStatus(t('guest_page_opened', { url: guestUrl }));
-      });
-      u.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        navigator.clipboard.writeText(guestUrl)
-          .then(() => flashStatus(t('guest_link_copied')))
-          .catch(() => flashStatus(guestUrl));
-      });
-    }
-    const qr = await window.api.guestQr(guestUrl);
-    if (qr) {
-      qrWrap.innerHTML = `<img src="${qr}" alt="${t('guest_qr_alt')}">
-        <span>${t('guest_scan_prompt')}</span>`;
-    }
-  });
+  if (guestNet && !guestNet.ok) {
+    // The server could not start: say why instead of a QR code leading nowhere
+    qrWrap.classList.add('gp-qr-err');
+    const msg = document.createElement('span');
+    msg.textContent = remoteErrorText(guestNet.error);
+    const retry = document.createElement('button');
+    retry.textContent = t('remote_retry');
+    retry.addEventListener('click', () => refreshGuestNet());
+    qrWrap.append(msg, retry);
+  } else if (guestQrData && guestQrUrl === guestUrl) {
+    const img = document.createElement('img');
+    img.src = guestQrData;
+    img.alt = t('guest_qr_alt');
+    const span = document.createElement('span');
+    span.textContent = t('guest_scan_prompt');
+    qrWrap.append(img, span);
+  }
+  if (qrWrap.childNodes.length) guestPanel.appendChild(qrWrap);
   if (!guestData.votes.length && !guestData.msgs.length) {
     const e = document.createElement('div');
     e.className = 'gp-empty';
@@ -6195,15 +6271,38 @@ function renderGuestPanel() {
     gpSection(t('guest_requests_section', { n: guestData.votes.length }));
   }
   guestData.votes.forEach((v) => {
+    const scUrl = guestScUrl(v);
+    const art = guestArt(v);
+    const name = String(v.name ?? '');
     const row = document.createElement('div');
     row.className = 'gp-row';
-    row.innerHTML = `<span class="gp-votes">${v.votes} ▲</span>`
-      + (v.art ? `<img class="gp-art" src="${v.art}" alt="">` : '')
-      + '<span class="gp-name"></span>'
-      + (v.url ? '<span class="gp-sc">SC</span>' : '')
-      + `<span class="gp-bpm">${v.bpm ?? ''}</span>`;
-    row.querySelector('.gp-name').textContent = v.name;
-    row.title = v.url
+    const votesEl = document.createElement('span');
+    votesEl.className = 'gp-votes';
+    votesEl.textContent = `${Number(v.votes) || 0} ▲`;
+    row.appendChild(votesEl);
+    if (art) {
+      const img = document.createElement('img');
+      img.className = 'gp-art';
+      img.alt = '';
+      img.src = art;
+      row.appendChild(img);
+    }
+    const nameEl = document.createElement('span');
+    nameEl.className = 'gp-name';
+    nameEl.textContent = name;
+    row.appendChild(nameEl);
+    if (scUrl) {
+      const sc = document.createElement('span');
+      sc.className = 'gp-sc';
+      sc.textContent = 'SC';
+      row.appendChild(sc);
+    }
+    // Always present: markFailed puts its ⚠ in front of it
+    const bpmEl = document.createElement('span');
+    bpmEl.className = 'gp-bpm';
+    bpmEl.textContent = guestBpmText(v.bpm);
+    row.appendChild(bpmEl);
+    row.title = scUrl
       ? t('guest_sc_request_title')
       : t('guest_click_load_title');
     row.addEventListener('click', async () => {
@@ -6221,9 +6320,9 @@ function renderGuestPanel() {
         row.title = reason;
         flashStatus(reason);
       };
-      if (v.url) {
-        flashStatus(t('guest_loading_sc', { name: v.name }));
-        const ok = await library.loadScUrl(v.url);
+      if (scUrl) {
+        flashStatus(t('guest_loading_sc', { name }));
+        const ok = await library.loadScUrl(scUrl);
         if (ok !== false && library.scTracks && library.scTracks.length) {
           const t0 = library.scTracks.find((track) => !track.scPlaylist && !track.scAccountRow);
           if (t0) {
@@ -6232,16 +6331,16 @@ function renderGuestPanel() {
             return;
           }
         }
-        markFailed(t('guest_sc_load_failed', { name: v.name }));
+        markFailed(t('guest_sc_load_failed', { name }));
         return;
       }
       const tr = [...library.tracks, ...library.scTracks].find(
-        (track) => !track.scPlaylist && !track.scAccountRow && track.name === v.name);
+        (track) => !track.scPlaylist && !track.scAccountRow && track.name === name);
       if (tr) {
         loadTrackToDeck(activeDeck, tr);
         guestPanel.classList.add('hidden');
       } else {
-        markFailed(t('guest_track_not_found', { name: v.name }));
+        markFailed(t('guest_track_not_found', { name }));
       }
     });
     guestPanel.appendChild(row);
@@ -6250,13 +6349,15 @@ function renderGuestPanel() {
   guestData.msgs.slice().reverse().forEach((m) => {
     const row = document.createElement('div');
     row.className = 'gp-msg';
-    row.textContent = m.msg;
+    row.textContent = String(m.msg ?? '');
     guestPanel.appendChild(row);
   });
 }
 btnGuests.addEventListener('click', () => {
   guestPanel.classList.toggle('hidden');
   renderGuestPanel();
+  // Fresh address and QR code each time it opens (the Wi-Fi may have changed)
+  if (!guestPanel.classList.contains('hidden')) refreshGuestNet();
 });
 window.api.onGuestReq((d) => {
   const before = guestCount();
@@ -6274,6 +6375,12 @@ window.api.guestGet().then((d) => {
   guestData = d;
   renderGuestPanel();
 });
+// The phone / guest server starts with the app: if it could not (port
+// taken by another program, OpenMix opened twice), say so right away
+window.api.remoteStart().then((r) => {
+  noteRemoteStatus(r);
+  if (r && !r.ok) flashStatus(remoteErrorText(r.error));
+}).catch(() => {});
 
 function applyDeckCount(n, silent) {
   deckCount = n;
@@ -6464,7 +6571,7 @@ document.getElementById('btn-folder').addEventListener('click', () => library.ch
 document.getElementById('btn-help').addEventListener('click', toggleHelp);
 document.getElementById('btn-close-help').addEventListener('click', toggleHelp);
 
-// --- Settings: palette, audio output, mics, remote ---
+// --- Settings: palette, audio outputs, remote ---
 const settingsOverlay = document.getElementById('settings-overlay');
 
 // --- Language ---
@@ -6576,8 +6683,8 @@ document.getElementById('set-palette').addEventListener('change', (e) => {
 
 async function refreshDevices() {
   try {
-    // Ask for mic permission once to reveal the device names
-    await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(t => t.stop())).catch(() => {});
+    // The device names come with the audio-device permission main.js gives
+    // the app page: the microphone is never opened
     const devices = await navigator.mediaDevices.enumerateDevices();
     const outSel = document.getElementById('set-output');
     const current = localStorage.getItem('audioOutput') || '';
@@ -6608,12 +6715,8 @@ async function refreshDevices() {
       devices.filter(d => d.kind === 'audiooutput' && d.deviceId !== 'default' && d.deviceId !== 'communications')
         .forEach(d => add(d.deviceId, d.label || t('output_label', { id: d.deviceId.slice(0, 6) })));
     }
-    const mics = devices.filter(d => d.kind === 'audioinput');
-    document.getElementById('set-mics').textContent = mics.length
-      ? mics.map(m => m.label || t('no_mic_named')).join(' · ')
-      : t('no_mic_detected');
-  } catch (err) {
-    document.getElementById('set-mics').textContent = t('mics_unavailable');
+  } catch {
+    /* devices unavailable: the pickers keep their current entries */
   }
 }
 
@@ -6732,15 +6835,34 @@ function renderMidiTable() {
 }
 document.getElementById('midi-deck-sel').addEventListener('change', renderMidiTable);
 
-document.getElementById('set-remote').addEventListener('click', async () => {
-  const r = await window.api.remoteStart();
-  document.getElementById('set-remote-url').textContent = t('remote_url_label', { url: r.url });
-});
+// ⚙ Phone remote: the address to open on a phone or type in the Android
+// app. The server runs from launch: this shows where to reach it, lets
+// the DJ pick the network, and retries if it could not start.
+async function refreshRemoteSettings(info) {
+  const r = info || await window.api.remoteStart().catch(() => null);
+  if (!r) return;
+  noteRemoteStatus(r);
+  const urlEl = document.getElementById('set-remote-url');
+  urlEl.textContent = r.ok ? t('remote_url_label', { url: r.url }) : remoteErrorText(r.error);
+  urlEl.classList.toggle('set-warn', !r.ok);
+  document.getElementById('set-remote').textContent = r.ok ? t('remote_refresh') : t('remote_retry');
+  const netEl = document.getElementById('set-remote-net');
+  netEl.textContent = '';
+  if (r.ok && r.candidates && r.candidates.length > 1) {
+    netEl.appendChild(remoteNetSelect(r, (r2) => {
+      refreshRemoteSettings(r2);
+      if (!guestPanel.classList.contains('hidden')) refreshGuestNet(r2);
+    }));
+  }
+  netEl.classList.toggle('hidden', !netEl.childNodes.length);
+}
+document.getElementById('set-remote').addEventListener('click', () => refreshRemoteSettings());
 
 document.getElementById('btn-settings').addEventListener('click', () => {
   settingsOverlay.classList.remove('hidden');
   refreshDevices();
   renderMidiTable();
+  refreshRemoteSettings();
 });
 document.getElementById('btn-close-settings').addEventListener('click', () => {
   midi.cancelLearn();
@@ -6758,73 +6880,81 @@ if (localStorage.getItem('audioOutput')) {
 }
 
 // --- Phone console: runs the commands received from the phone ---
+// Commands come from any device on the network: an existing deck, a
+// finite number where a value is expected — anything else is ignored
+const REMOTE_VALUE_ACTIONS = new Set(['vol', 'filter', 'jump', 'hotcue', 'pad', 'tempo', 'trim', 'eq', 'load', 'mbpm', 'mvol', 'xf']);
 window.api.onRemoteCmd((c) => {
-  const d = engine.decks[c.deck ?? 0];
+  if (!c || typeof c !== 'object') return;
+  const di = c.deck == null ? 0 : Number(c.deck);
+  const d = Number.isInteger(di) ? engine.decks[di] : null;
   if (!d) return;
+  const val = Number(c.value);
+  if (REMOTE_VALUE_ACTIONS.has(c.action) && (c.value == null || c.value === '' || !Number.isFinite(val))) return;
+  if (c.action === 'eq' && !['high', 'mid', 'low'].includes(c.band)) return;
   engine.resume();
   switch (c.action) {
-    case 'play': playDeck(c.deck ?? 0); break;
+    case 'play': playDeck(di); break;
     case 'cue': d.cue(); break;
     case 'sync':
       if (d.synced) {
         d.synced = false;
-        flashStatus(t('deck_sync_off_flash', { n: (c.deck ?? 0) + 1 }));
+        flashStatus(t('deck_sync_off_flash', { n: di + 1 }));
       } else {
-        syncDeck(c.deck);
+        syncDeck(di);
       }
       break;
     case 'vol':
-      d.setVolume(c.value);
-      stripUI[c.deck].fader.update();
+      d.setVolume(val);
+      stripUI[di].fader.update();
       break;
     case 'filter':
-      engine.setDeckColor(c.deck, Math.max(-1, Math.min(1, c.value)));
-      stripUI[c.deck].kFilt.update();
+      engine.setDeckColor(di, Math.max(-1, Math.min(1, val)));
+      stripUI[di].kFilt.update();
       break;
     case 'bass':
       // same rule as the logo / R1: the bass goes to THIS deck
-      gpBassTo(c.deck);
-      flashStatus(t('bass_routed_remote', { n: c.deck + 1 }));
+      gpBassTo(di);
+      flashStatus(t('bass_routed_remote', { n: di + 1 }));
       break;
-    case 'jump': doBeatJump(c.deck, c.value); break;
-    case 'hotcue': padPress(c.deck, c.value, 'hotcue', null); break;
+    case 'jump': doBeatJump(di, val); break;
+    case 'hotcue': padPress(di, val, 'hotcue', null); break;
     case 'pad':
       // generic pad: same engine as the PC pads (hotcue/loop/jump)
-      padPress(c.deck, c.value, c.mode || 'hotcue', null);
+      padPress(di, val, c.mode || 'hotcue', null);
       break;
-    case 'loopin': loopIn(c.deck); break;
-    case 'loopout': loopOut(c.deck); break;
+    case 'loopin': loopIn(di); break;
+    case 'loopout': loopOut(di); break;
     case 'tempo':
-      d.setTempo(Math.max(0.5, Math.min(1.6, c.value)));
+      d.setTempo(Math.max(0.5, Math.min(1.6, val)));
       d.synced = false;
-      updateTempoLabel(c.deck);
+      updateTempoLabel(di);
       break;
     case 'trim':
-      d.setTrim(Math.max(-1, Math.min(1, c.value)));
-      stripUI[c.deck].kTrim.update();
+      d.setTrim(Math.max(-1, Math.min(1, val)));
+      stripUI[di].kTrim.update();
       break;
     case 'eq': {
-      d.setEq(c.band, Math.max(-1, Math.min(1, c.value)));
+      d.setEq(c.band, Math.max(-1, Math.min(1, val)));
       const kn = c.band === 'high' ? 'kHigh' : c.band === 'mid' ? 'kMid' : 'kLow';
-      stripUI[c.deck][kn].update();
+      stripUI[di][kn].update();
       break;
     }
     case 'load': {
-      const tr = library.filtered[c.value];
+      const tr = library.filtered[val];
       // Only REAL tracks (path or scId) load from the phone —
       // never a navigation row (playlist, 👤 account…)
       if (tr && !tr.scPlaylist && !tr.scAccountRow && tr.name && (tr.path || tr.scId)) {
-        loadTrackToDeck(c.deck, tr);
+        loadTrackToDeck(di, tr);
       }
       break;
     }
-    case 'mbpm': masterBpmNudge(c.value); break;
+    case 'mbpm': masterBpmNudge(val); break;
     case 'mvol':
-      engine.setMasterVolume(c.value);
+      engine.setMasterVolume(val);
       uiRefs.master.volKnob.update();
       break;
     case 'xf':
-      engine.setCrossfader(c.value);
+      engine.setCrossfader(val);
       xfFader.update();
       break;
     case 'led':
@@ -8305,6 +8435,17 @@ function vstShortName(name) {
   return n.length > 9 ? `${n.slice(0, 8)}…` : n;
 }
 
+// Why the VST3 inserts can't be used. 'disabled' = VST3 mode is off (⚙)
+function vstUnavailableText(inSettings) {
+  if (vstHost.error === 'disabled') return t(inSettings ? 'vst_off_status' : 'vst_off_hint');
+  return t('vst_unavailable', { reason: vstHost.error || '…' });
+}
+
+// VST3 mode as main.js reports it: { supported, enabled (saved choice),
+// active (this launch) }. A choice not applied yet waits for a restart.
+let vstModeState = null;
+const vstRestartPending = () => !!vstModeState && !!vstModeState.enabled !== !!vstModeState.active;
+
 function updateVstButtons() {
   stripUI.forEach((s, i) => {
     const b = s.vstBtn;
@@ -8314,14 +8455,20 @@ function updateVstButtons() {
     b.classList.toggle('on', !!slot && slot.mix > 0);
     b.classList.toggle('bypass', !!slot && slot.mix === 0);
     b.title = !vstHost.available
-      ? t('vst_unavailable', { reason: vstHost.error || '…' })
+      ? vstUnavailableText()
       : slot ? t('vst_btn_loaded_title', { name: slot.plugin.name }) : t('vst_btn_title');
   });
   const st = document.getElementById('set-vst-status');
   if (st) {
-    st.textContent = vstHost.available
-      ? t('vst_settings_status', { n: vstHost.plugins.length })
-      : t('vst_unavailable', { reason: vstHost.error || '…' });
+    st.textContent = vstRestartPending()
+      ? t('vst_restart_pending')
+      : vstHost.available ? t('vst_settings_status', { n: vstHost.plugins.length }) : vstUnavailableText(true);
+    st.classList.toggle('set-warn', vstRestartPending());
+  }
+  // scanning and adding folders only mean something while the host runs
+  for (const id of ['set-vst-scan', 'set-vst-folder']) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = !vstHost.available;
   }
 }
 
@@ -8352,7 +8499,7 @@ function showVstMenu(e, i) {
     ctxMenu.appendChild(d);
   };
   if (!vstHost.available) {
-    addItem(t('vst_unavailable', { reason: vstHost.error || '…' }), null, 'ctx-info');
+    addItem(vstUnavailableText(), null, 'ctx-info');
   } else {
     const slot = vstHost.slots[i];
     if (slot) {
@@ -8390,6 +8537,48 @@ document.getElementById('set-vst-folder')?.addEventListener('click', async () =>
   const r = await window.api.vstAddFolder();
   if (r.ok) vstScan();
 });
+
+// ⚙ VST3 MODE, off by default: plugins run inside OpenMix, so only those
+// who turn it on give up the window's Chromium sandbox (see main.js). The
+// choice applies at the next start, which is offered right away.
+const setVstEnabled = document.getElementById('set-vst-enabled');
+const setVstRestart = document.getElementById('set-vst-restart');
+function renderVstMode(m) {
+  if (m) vstModeState = m;
+  if (setVstEnabled && vstModeState) {
+    setVstEnabled.checked = !!vstModeState.enabled;
+    setVstEnabled.disabled = !vstModeState.supported;
+  }
+  setVstRestart?.classList.toggle('hidden', !vstRestartPending());
+  updateVstButtons();
+}
+window.api.vstMode?.().then(renderVstMode).catch(() => {});
+setVstEnabled?.addEventListener('change', async () => {
+  let m = null;
+  try { m = await window.api.vstSetEnabled(setVstEnabled.checked); } catch { /* not saved */ }
+  renderVstMode(m);
+  if (!m) {
+    const st = document.getElementById('set-vst-status');
+    if (st) st.textContent = t('vst_enable_failed');
+  }
+});
+setVstRestart?.addEventListener('click', () => restartOpenMix());
+
+// Restarts OpenMix (VST3 mode switched in ⚙): the decks come back paused
+// where they were. Never while a deck plays or the mix is being recorded.
+async function restartOpenMix() {
+  if (engine.decks.some((d) => d.playing) || recorder) {
+    const st = document.getElementById('set-vst-status');
+    if (st) st.textContent = t('restart_wait');
+    flashStatus(t('restart_wait'));
+    return;
+  }
+  saveSession();
+  library.flushSave();
+  // the plugins' own settings are saved, then the plugins unloaded cleanly
+  try { await vstHost.shutdown?.(); } catch { /* host already gone */ }
+  window.api.appRestart?.();
+}
 
 vstHost.init().then(async (ok) => {
   updateVstButtons();

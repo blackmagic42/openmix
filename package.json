@@ -8,8 +8,11 @@
     "start": "electron .",
     "icon": "electron tools/make-icon.js",
     "build:vst": "node tools/build-vst.js",
-    "dist": "electron-builder --win",
-    "dist:portable": "electron-builder --win portable"
+    "notices": "node tools/gen-notices.js",
+    "predist": "npm run build:vst && node tools/gen-notices.js --check",
+    "dist": "electron-builder --win --publish never",
+    "predist:portable": "npm run build:vst && node tools/gen-notices.js --check",
+    "dist:portable": "electron-builder --win portable --publish never"
   },
   "author": "David (blackmagic42)",
   "license": "MIT",
@@ -22,6 +25,7 @@
   "build": {
     "appId": "org.openmix.app",
     "productName": "OpenMix",
+    "copyright": "Copyright © 2026 blackmagic42 and OpenMix contributors",
     "directories": {
       "output": "dist"
     },
@@ -35,6 +39,38 @@
     "asarUnpack": [
       "native/vsthost/build/Release/openmix_vsthost.node"
     ],
+    "extraResources": [
+      {
+        "from": "LICENSE",
+        "to": "LICENSE.txt"
+      },
+      {
+        "from": "THIRD_PARTY_NOTICES.txt",
+        "to": "THIRD_PARTY_NOTICES.txt"
+      },
+      {
+        "from": "PRIVACY.md",
+        "to": "PRIVACY.md"
+      },
+      {
+        "from": "PRIVACY.fr.md",
+        "to": "PRIVACY.fr.md"
+      }
+    ],
+    "electronLanguages": [
+      "en-US",
+      "fr"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": true
+    },
+    "afterPack": "./build/afterPack.js",
     "win": {
       "target": [
         {
@@ -50,6 +86,9 @@
       "oneClick": true,
       "perMachine": false,
       "deleteAppDataOnUninstall": false,
+      "include": "build/installer.nsh",
+      "differentialPackage": false,
+      "packElevateHelper": false,
       "artifactName": "OpenMix-Setup-${version}.${ext}"
     }
   },

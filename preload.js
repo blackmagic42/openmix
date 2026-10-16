@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
-contextBridge.exposeInMainWorld('api', {
+// The window is sandboxed (except in VST3 mode): this file only uses
+// contextBridge, ipcRenderer, webUtils and process.platform
+const api = {
   // Used by the renderer for platform-specific adjustments
   // (e.g. leaving room for the native macOS buttons at the top left)
   platform: process.platform,
@@ -23,7 +25,10 @@ contextBridge.exposeInMainWorld('api', {
   scWaveform: (url) => ipcRenderer.invoke('sc-waveform', url),
   scCachedPath: (id) => ipcRenderer.invoke('sc-cached-path', id),
   scCancel: (id) => ipcRenderer.invoke('sc-cancel', id),
+  // { ok, error, url, iface, candidates } — starts the server if needed
   remoteStart: () => ipcRenderer.invoke('remote-start'),
+  // network the phone URL / guest QR code use (adapter name, null = automatic)
+  remoteSetIface: (name) => ipcRenderer.invoke('remote-set-iface', name),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   remoteState: (s) => ipcRenderer.send('remote-state', s),
   onRemoteCmd: (cb) => ipcRenderer.on('remote-cmd', (_e, d) => cb(d)),
@@ -53,6 +58,11 @@ contextBridge.exposeInMainWorld('api', {
   vstInfo: () => ipcRenderer.invoke('vst-info'),
   vstListFiles: () => ipcRenderer.invoke('vst-list-files'),
   vstAddFolder: () => ipcRenderer.invoke('vst-add-folder'),
+  // VST3 mode (⚙): { supported, enabled (saved choice), active (this launch) }
+  vstMode: () => ipcRenderer.invoke('vst-mode'),
+  vstSetEnabled: (on) => ipcRenderer.invoke('vst-set-enabled', on),
+  // restarts OpenMix (the page saves its state first); the decks come back
+  appRestart: () => ipcRenderer.invoke('app-restart'),
   ytLogout: () => ipcRenderer.invoke('yt-logout'),
   ytAccount: () => ipcRenderer.invoke('yt-account'),
   dlInfo: () => ipcRenderer.invoke('dl-info'),
@@ -65,4 +75,8 @@ contextBridge.exposeInMainWorld('api', {
   dlChooseRoot: () => ipcRenderer.invoke('dl-choose-root'),
   dlPlace: (file, destDir) => ipcRenderer.invoke('dl-place', file, destDir),
   onYtdlpProgress: (cb) => ipcRenderer.on('ytdlp-progress', (_e, d) => cb(d))
-});
+};
+
+// Only OpenMix's own page, a local file, gets the bridge. The window can't
+// navigate anywhere else, and main.js answers no other page anyway.
+if (location.protocol === 'file:') contextBridge.exposeInMainWorld('api', api);

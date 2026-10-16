@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0d12">
+<meta name="referrer" content="no-referrer">
 <title>OpenMix — Request a track</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -15,6 +16,12 @@ header{padding:14px 16px 10px;background:linear-gradient(180deg,#12161f,#0a0c11)
 h1{font-size:15px;font-weight:900;letter-spacing:3px}
 h1 b{color:#39c2ff;font-weight:900}
 .sub{font-size:11px;color:#7d879e;margin-top:3px;letter-spacing:.2px}
+
+/* --- privacy notice, folded under the header --- */
+#privacy{margin-top:6px;font-size:11px;color:#7d879e}
+#privacy summary{display:inline-block;cursor:pointer;color:#8a94ae;list-style:none;padding:2px 0}
+#privacy summary::-webkit-details-marker{display:none}
+#privacy p{margin-top:6px;line-height:1.55;max-height:32vh;overflow-y:auto}
 
 /* --- source tabs --- */
 #tabs{display:flex;gap:6px;padding:10px 12px 8px}
@@ -38,7 +45,9 @@ h1 b{color:#39c2ff;font-weight:900}
 .row img{width:42px;height:42px;border-radius:5px;object-fit:cover;background:#171b24;flex-shrink:0}
 .row .meta{flex:1;min-width:0}
 .row .t{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.row .s{font-size:10.5px;color:#6f7a92;margin-top:2px;font-variant-numeric:tabular-nums}
+.row .s{font-size:10.5px;color:#6f7a92;margin-top:2px;font-variant-numeric:tabular-nums;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .s a{color:#58cbff;text-decoration:none}
 .row .v{font-size:12px;font-weight:900;color:#ffd24a;flex-shrink:0;font-variant-numeric:tabular-nums}
 .row button{padding:10px 15px;font-size:11px;font-weight:900;background:#212632;border:1px solid #2f3648;
   color:#e6eaf2;border-radius:7px;flex-shrink:0}
@@ -56,12 +65,14 @@ h1 b{color:#39c2ff;font-weight:900}
   font-weight:900;font-size:13px;padding:11px 20px;border-radius:8px;opacity:0;transition:opacity .2s;
   pointer-events:none;box-shadow:0 6px 24px rgba(0,0,0,.6);z-index:9}
 #toast.show{opacity:1}
+#toast.err{background:#ff8a5c}
 </style>
 </head>
 <body>
 <header>
   <h1>OPEN<b>MIX</b></h1>
   <div class="sub">Request a track — the DJ sees it live on their deck 🎧</div>
+  <details id="privacy"><summary>ⓘ Privacy</summary><p></p></details>
 </header>
 
 <div id="tabs">
@@ -108,7 +119,12 @@ const STR = {
     sc_none: 'No results',
     sc_unavailable: 'Search unavailable (connection?)',
     search_sc: 'Search all of SoundCloud…',
-    search_lib: 'Search their tracks…'
+    search_lib: 'Search their tracks…',
+    slow_down: 'Easy! Try again in a few seconds',
+    not_sent: 'Not sent — check the WiFi',
+    open_sc: 'SoundCloud ↗',
+    privacy: 'ⓘ Privacy',
+    privacy_text: 'Your requests and messages only go to the DJ’s computer. They stay in its memory, never saved to disk, and are erased when the DJ clears the list or closes OpenMix. Other guests see which tracks are requested (not by whom), never the messages. Your phone’s address on this WiFi is kept for about ten minutes to block spam, then forgotten. The ☁ SOUNDCLOUD tab sends your search to SoundCloud through the DJ’s computer, and its covers load straight from SoundCloud. This page remembers your votes on this phone for 12 hours.'
   },
   fr: {
     title: 'OpenMix — Demande un son',
@@ -132,13 +148,20 @@ const STR = {
     sc_none: 'Aucun résultat',
     sc_unavailable: 'Recherche indisponible (connexion ?)',
     search_sc: 'Chercher dans tout SoundCloud…',
-    search_lib: 'Chercher dans ses sons…'
+    search_lib: 'Chercher dans ses sons…',
+    slow_down: 'Doucement ! Réessaie dans quelques secondes',
+    not_sent: 'Pas envoyé — vérifie le WiFi',
+    open_sc: 'SoundCloud ↗',
+    privacy: 'ⓘ Confidentialité',
+    privacy_text: 'Tes demandes et tes messages vont uniquement sur l’ordinateur du DJ. Ils restent dans sa mémoire, jamais enregistrés sur le disque, et sont effacés quand le DJ vide la liste ou ferme OpenMix. Les autres invités voient quels sons sont demandés (pas par qui), jamais les messages. L’adresse de ton téléphone sur ce WiFi est gardée une dizaine de minutes pour bloquer le spam, puis oubliée. L’onglet ☁ SOUNDCLOUD envoie ta recherche à SoundCloud via l’ordinateur du DJ, et ses pochettes viennent directement de SoundCloud. Cette page retient tes votes sur ce téléphone pendant 12 heures.'
   }
 };
 const T = (k, vars) => (STR[L][k] || STR.en[k] || k).replace(/\{(\w+)\}/g, (m, v) => (vars && vars[v] != null ? vars[v] : m));
 document.documentElement.lang = L;
 document.title = T('title');
 document.querySelector('header .sub').textContent = T('sub');
+document.querySelector('#privacy summary').textContent = T('privacy');
+document.querySelector('#privacy p').textContent = T('privacy_text');
 document.getElementById('tab-lib').textContent = T('tab_lib');
 document.getElementById('search').placeholder = T('search');
 document.getElementById('msg').placeholder = T('msg');
@@ -154,16 +177,53 @@ let items = [];            // the DJ's library
 let scItems = [];          // SoundCloud results
 let scMsg = '';            // SoundCloud search state
 let votes = {};            // current votes (all guests)
-const voted = new Set(JSON.parse(localStorage.getItem('tmVoted') || '[]'));
 
-function toast(t) {
+// Tracks this phone already voted for: kept 12 h at most on the phone,
+// and forgotten as soon as the DJ starts a new list (party id)
+const VOTED_KEY = 'tmVoted';
+const VOTED_TTL = 12 * 3600 * 1000;
+const voted = new Set();
+let votedParty = null;
+let votedAt = 0;
+try {
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem(VOTED_KEY) || 'null'); } catch { s = {}; }
+  if (s && Array.isArray(s.names) && Date.now() - (Number(s.at) || 0) < VOTED_TTL) {
+    s.names.slice(-500).forEach((n) => voted.add(String(n)));
+    votedParty = typeof s.party === 'string' ? s.party : null;
+    votedAt = Number(s.at) || 0;
+  } else if (s) {
+    localStorage.removeItem(VOTED_KEY); // expired, or the old list that never expired
+  }
+} catch { /* storage blocked: votes are only remembered while the page is open */ }
+function saveVoted() {
+  votedAt = Date.now();
+  try {
+    if (voted.size) {
+      localStorage.setItem(VOTED_KEY, JSON.stringify({ party: votedParty, at: votedAt, names: [...voted].slice(-500) }));
+    } else {
+      localStorage.removeItem(VOTED_KEY);
+    }
+  } catch { /* storage blocked */ }
+}
+
+let toastTimer = null;
+function toast(t, err) {
   const el = document.getElementById('toast');
   el.textContent = t;
+  el.classList.toggle('err', !!err);
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 1600);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 1600);
 }
+// 'ok', 'rate' (too many requests from this phone, wait a bit) or 'fail'
 async function post(o) {
-  try { await fetch('/vote', { method: 'POST', body: JSON.stringify(o) }); } catch { /* offline */ }
+  try {
+    const r = await fetch('/vote', { method: 'POST', body: JSON.stringify(o) });
+    return r.ok ? 'ok' : r.status === 429 ? 'rate' : 'fail';
+  } catch {
+    return 'fail';
+  }
 }
 const fmtDur = (ms) => {
   if (!ms) return '';
@@ -171,16 +231,37 @@ const fmtDur = (ms) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
-document.getElementById('send').addEventListener('click', () => {
-  const m = document.getElementById('msg').value.trim();
-  if (!m) return;
-  post({ msg: m });
-  document.getElementById('msg').value = '';
-  toast(T('msg_sent'));
+let sending = false;
+document.getElementById('send').addEventListener('click', async () => {
+  const el = document.getElementById('msg');
+  const m = el.value.trim();
+  if (!m || sending) return;
+  sending = true;
+  const r = await post({ msg: m });
+  sending = false;
+  if (r === 'ok') {
+    el.value = '';
+    toast(T('msg_sent'));
+  } else {
+    toast(T(r === 'rate' ? 'slow_down' : 'not_sent'), true);
+  }
 });
 document.getElementById('msg').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') document.getElementById('send').click();
 });
+
+// SoundCloud results credit the artist and link back to SoundCloud
+function scLink(href, text) {
+  const ok = typeof href === 'string' && /^https:\/\/(www\.|m\.|on\.)?soundcloud\.com\//i.test(href);
+  const el = document.createElement(ok ? 'a' : 'span');
+  el.textContent = text;
+  if (ok) {
+    el.href = href;
+    el.target = '_blank';
+    el.rel = 'noopener noreferrer';
+  }
+  return el;
+}
 
 // A track row (library or SoundCloud)
 function makeRow(it) {
@@ -188,10 +269,12 @@ function makeRow(it) {
   r.className = 'row';
   const n = it.name;
   const v = votes[n] || 0;
-  if (it.art) {
+  if (it.art && /^https:\/\/([a-z0-9-]+\.)*sndcdn\.com\//i.test(it.art)) {
     const img = document.createElement('img');
+    img.referrerPolicy = 'no-referrer';
     img.src = it.art;
     img.loading = 'lazy';
+    img.alt = '';
     r.appendChild(img);
   }
   const meta = document.createElement('div');
@@ -200,11 +283,21 @@ function makeRow(it) {
   t.className = 't';
   t.textContent = n;
   meta.appendChild(t);
-  const sub = [it.bpm ? `${it.bpm} BPM` : '', fmtDur(it.dur)].filter(Boolean).join(' · ');
-  if (sub) {
+  // Details: BPM, length, and for SoundCloud the artist + the track page
+  const parts = [];
+  if (it.bpm) parts.push(`${it.bpm} BPM`);
+  if (it.dur) parts.push(fmtDur(it.dur));
+  if (it.url) {
+    if (it.artist) parts.push(scLink(it.artistUrl, it.artist));
+    parts.push(scLink(it.url, T('open_sc')));
+  }
+  if (parts.length) {
     const s = document.createElement('div');
     s.className = 's';
-    s.textContent = sub;
+    parts.forEach((p, i) => {
+      if (i) s.append(' · ');
+      s.append(p);
+    });
     meta.appendChild(s);
   }
   r.appendChild(meta);
@@ -217,13 +310,18 @@ function makeRow(it) {
   const btn = document.createElement('button');
   btn.textContent = voted.has(n) ? T('voted') : T('vote');
   btn.disabled = voted.has(n);
-  btn.addEventListener('click', () => {
-    post({ name: n, bpm: it.bpm || null, url: it.url || null, art: it.art || null });
-    voted.add(n);
-    localStorage.setItem('tmVoted', JSON.stringify([...voted]));
+  btn.addEventListener('click', async () => {
     btn.disabled = true;
-    btn.textContent = T('voted');
-    toast(T('req_sent'));
+    const res = await post({ name: n, bpm: it.bpm || null, url: it.url || null, art: it.art || null });
+    if (res === 'ok') {
+      voted.add(n);
+      saveVoted();
+      btn.textContent = T('voted');
+      toast(T('req_sent'));
+    } else {
+      btn.disabled = false;
+      toast(T(res === 'rate' ? 'slow_down' : 'not_sent'), true);
+    }
   });
   r.appendChild(btn);
   return r;
@@ -271,7 +369,10 @@ function render() {
 
 // --- SoundCloud search (whole catalog) ---
 let scTimer = null;
+let scSeq = 0;
 async function scSearch() {
+  clearTimeout(scTimer); // Enter / 🔎: no second search from the typing timer
+  const seq = ++scSeq;
   const q = searchEl.value.trim();
   if (q.length < 2) {
     scItems = [];
@@ -282,13 +383,20 @@ async function scSearch() {
   scMsg = T('sc_searching');
   scItems = [];
   render();
+  let msg;
+  let found = [];
   try {
     const r = await (await fetch(`/scsearch?q=${encodeURIComponent(q)}`)).json();
-    scItems = r.tracks || [];
-    scMsg = scItems.length ? '' : (r.error || T('sc_none'));
+    found = r.tracks || [];
+    msg = found.length ? '' : r.ok === false
+      ? T(r.code === 'rate' ? 'slow_down' : 'sc_unavailable')
+      : T('sc_none');
   } catch {
-    scMsg = T('sc_unavailable');
+    msg = T('sc_unavailable');
   }
+  if (seq !== scSeq) return; // an older search answering late
+  scItems = found;
+  scMsg = msg;
   render();
 }
 function setMode(m) {
@@ -313,7 +421,8 @@ searchEl.addEventListener('keydown', (e) => {
 
 async function loadLib() {
   try {
-    const l = await (await fetch('/lib')).json();
+    // Guest feed: the tracks on the DJ's screen, names + BPM only
+    const l = await (await fetch('/guest/lib')).json();
     items = l.items || [];
     if (mode === 'lib') render();
   } catch { /* will retry */ }
@@ -321,9 +430,24 @@ async function loadLib() {
 async function pollVotes() {
   try {
     const r = await (await fetch('/requests')).json();
+    let changed = false;
+    // New list on the DJ's side (or OpenMix restarted): votes can be cast again
+    if (typeof r.party === 'string' && r.party !== votedParty) {
+      if (votedParty && voted.size) {
+        voted.clear();
+        changed = true;
+      }
+      votedParty = r.party;
+      saveVoted();
+    }
+    if (voted.size && Date.now() - votedAt > VOTED_TTL) {
+      voted.clear();
+      saveVoted();
+      changed = true;
+    }
     votes = {};
     (r.votes || []).forEach((v) => { votes[v.name] = v.votes; });
-    if (mode === 'lib') render();
+    if (mode === 'lib' || changed) render();
   } catch { /* offline */ }
   setTimeout(pollVotes, 4000);
 }

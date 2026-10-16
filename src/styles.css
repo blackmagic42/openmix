@@ -1975,6 +1975,8 @@ tr.reorder-target td { border-top: 2px solid var(--accent) !important; }
 .set-row select { width: 100%; padding: 6px 8px; }
 .set-inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .set-info { font-size: 12px; color: var(--text-dim); }
+/* settings that can't be used right now (VST3 mode off, other OS) */
+#settings-panel button:disabled, #settings-panel input:disabled { opacity: 0.4; cursor: default; }
 #btn-close-settings, #btn-close-help { margin-top: 8px; }
 
 #midi-learn-table {
@@ -2738,6 +2740,24 @@ body.two-decks .deck-wheel { width: 104px; height: 104px; }
 /* Request that could NOT be loaded: the row stays, marked */
 .gp-row.gp-fail { border-color: #6b2630; background: #1a1216; }
 .gp-warn { color: #ff8a5c; font-size: 12px; flex-shrink: 0; cursor: help; }
+
+/* Network the guest QR code points to (PC with several addresses) */
+.gp-head .gp-net {
+  flex: 1 0 100%;
+  order: 4;
+  margin-top: 2px;
+  padding: 4px 6px;
+  font-size: 10.5px;
+  background: #0e1219;
+  border: 1px solid #232a3a;
+  color: #b9c2d4;
+}
+/* Phone / guest server down (port taken…): the reason instead of the QR code */
+.gp-qr.gp-qr-err { border-color: #6b2630; background: #1a1216; }
+.gp-qr.gp-qr-err span { color: #ff8a5c; font-size: 11.5px; line-height: 1.5; }
+.gp-qr.gp-qr-err button { flex-shrink: 0; }
+#btn-guests.down { color: #ff8a5c; }
+.set-info.set-warn { color: #ff8a5c; }
 
 /* DRM-protected SoundCloud track: visible BEFORE loading it */
 tr.drm { opacity: 0.55; }

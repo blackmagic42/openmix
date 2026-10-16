@@ -1240,6 +1240,9 @@ export class Library {
     }
     if (onProgress) onProgress(i18n('reading_file'));
     const raw = await window.api.readFile(track.path);
+    // null: no path, or a file OpenMix doesn't read (not audio — e.g. a
+    // Rekordbox entry pointing elsewhere — or OpenMix's own data files)
+    if (!raw) throw new Error(i18n('file_not_readable'));
     stop(); // cancelled while reading the file: don't even decode
     if (onProgress) onProgress(i18n('decoding'));
     const buffer = await this.audioCtx.decodeAudioData(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.sndcdn.com https://i.ytimg.com">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.sndcdn.com https://i.ytimg.com; worker-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
   <title>OpenMix</title>
   <link rel="stylesheet" href="styles.css">
   <script src="js/platform.js"></script>
@@ -161,6 +161,9 @@
         </div>
         <div class="set-row">
           <label data-i18n="vst_settings_label">VST3 plugins (channel effects)</label>
+          <div class="set-inline"><input type="checkbox" id="set-vst-enabled"> <span class="set-info" data-i18n="vst_enable_label">Enable VST3 plugins</span>
+            <button id="set-vst-restart" class="hidden" data-i18n="vst_restart_btn" data-i18n-title="vst_restart_pending">Restart OpenMix</button></div>
+          <div class="set-info" data-i18n="vst_enable_hint" style="margin:4px 0 6px">Plugins run inside OpenMix, with the same access to your PC, and this mode turns off Chromium’s sandbox for the OpenMix window. Only turn it on if you use VST3 effects. It takes effect when OpenMix restarts.</div>
           <div class="set-inline"><span id="set-vst-status" class="set-info">—</span>
             <button id="set-vst-scan" data-i18n="vst_menu_scan">Scan for VST3 plugins</button>
             <button id="set-vst-folder" data-i18n="vst_menu_add_folder">Add a plugin folder…</button></div>
@@ -187,10 +190,6 @@
           <select id="set-phones"><option value="auto" data-i18n="phones_auto">Auto — DJ controller (none detected)</option></select>
         </div>
         <div class="set-row">
-          <label data-i18n="mics_detected">Detected microphones</label>
-          <div id="set-mics" class="set-info">—</div>
-        </div>
-        <div class="set-row">
           <label data-i18n="midi_controller">MIDI controller (DDJ and any USB deck)</label>
           <div id="midi-device" class="set-info" data-i18n="no_midi_device">No controller detected — plug in your deck and it will appear here</div>
           <div class="set-inline" style="margin-top:6px">
@@ -208,9 +207,11 @@
         <div class="set-row">
           <label data-i18n="phone_remote">Phone remote (same WiFi)</label>
           <div class="set-inline">
-            <button id="set-remote" data-i18n="activate">Enable</button>
+            <button id="set-remote" data-i18n="remote_refresh">Refresh</button>
             <span id="set-remote-url" class="set-info"></span>
           </div>
+          <div id="set-remote-net" class="set-inline hidden" style="margin-top:6px"></div>
+          <div class="set-info" data-i18n="remote_hint" style="margin-top:6px">Open to every device on this computer’s WiFi (phone console, guest page, track list on screen), with no password. A phone can’t connect? Check that your firewall allows OpenMix on this network.</div>
         </div>
         <button id="btn-close-settings" data-i18n="close">Close</button>
       </div>
