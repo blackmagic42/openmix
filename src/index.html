@@ -110,6 +110,15 @@
       </div>
     </div>
 
+    <!-- Choice dialog (consents…), filled by askChoice in app.js -->
+    <div id="choice-overlay" class="hidden" role="dialog" aria-modal="true" aria-labelledby="choice-title" aria-describedby="choice-text">
+      <div id="choice-panel">
+        <h3 id="choice-title"></h3>
+        <div id="choice-text"></div>
+        <div id="choice-actions" class="prompt-actions"></div>
+      </div>
+    </div>
+
     <div id="settings-overlay" class="hidden">
       <div id="settings-panel">
         <h2 data-i18n="settings">Settings</h2>
@@ -157,7 +166,8 @@
           <div class="set-inline" style="margin-top:6px"><span class="set-info" data-i18n="yt_account_label">YouTube account (age-restricted videos):</span>
             <span id="set-yt-account" class="set-info">—</span>
             <button id="set-yt-login" data-i18n="yt_login_btn" data-i18n-title="yt_login_title">Sign in…</button>
-            <button id="set-yt-logout" class="hidden" data-i18n="yt_logout_btn">Sign out</button></div>
+            <button id="set-yt-logout" class="hidden" data-i18n="yt_logout_btn" data-i18n-title="yt_logout_title">Sign out</button></div>
+          <div id="set-yt-browser-row" class="set-inline hidden" style="margin-top:6px"><input type="checkbox" id="set-yt-browser"> <label for="set-yt-browser" id="set-yt-browser-label" class="set-info"></label></div>
         </div>
         <div class="set-row">
           <label data-i18n="vst_settings_label">VST3 plugins (channel effects)</label>
@@ -211,7 +221,7 @@
             <span id="set-remote-url" class="set-info"></span>
           </div>
           <div id="set-remote-net" class="set-inline hidden" style="margin-top:6px"></div>
-          <div class="set-info" data-i18n="remote_hint" style="margin-top:6px">Open to every device on this computer’s WiFi (phone console, guest page, track list on screen), with no password. A phone can’t connect? Check that your firewall allows OpenMix on this network.</div>
+          <div class="set-info" data-i18n="remote_hint" style="margin-top:6px">Open to every device on the networks this computer is connected to (WiFi, Ethernet, VPN such as Tailscale), with no password: the phone console, the guest page and the track list on screen. A phone can’t connect? Check that your firewall allows OpenMix on this network.</div>
         </div>
         <button id="btn-close-settings" data-i18n="close">Close</button>
       </div>

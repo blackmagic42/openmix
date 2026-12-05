@@ -2,7 +2,7 @@
 
 🇬🇧 English version: [PRIVACY.md](PRIVACY.md)
 
-_Dernière mise à jour : 16 octobre 2026._
+_Dernière mise à jour : 19 octobre 2026._
 
 > Ce texte explique ce qu'OpenMix fait des données. Il est écrit par le
 > développeur d'un projet libre et gratuit, fait sur son temps libre, pour
@@ -22,8 +22,8 @@ _Dernière mise à jour : 16 octobre 2026._
   par le trousseau macOS au lieu de DPAPI.
 - OpenMix ne contacte des services en ligne que quand tu utilises une
   fonction qui en a besoin : SoundCloud, YouTube via yt-dlp, GitHub. La
-  console téléphone et la page invités sont servies aux appareils de ton
-  réseau local.
+  console téléphone et la page invités sont servies aux appareils des
+  réseaux auxquels ton PC est connecté.
 - Tu peux tout supprimer depuis ⚙ Paramètres → Confidentialité et données, ou
   en désinstallant.
 
@@ -34,15 +34,16 @@ dans la barre d'adresse de l'Explorateur de fichiers pour l'ouvrir).
 
 | Donnée | Où | Durée | Pour supprimer |
 |---|---|---|---|
-| **Bibliothèque** : les dossiers que tu ajoutes, les chemins de tes fichiers audio, leurs analyses (BPM, grilles, tonalités, aperçus de vague, pochettes), tes cues, boucles et playlists | `turbo-mix-cache.json` | Jusqu'à ce que tu la supprimes | ⚙ Paramètres → Confidentialité et données → tout supprimer |
+| **Bibliothèque** : les chemins de tes fichiers audio et leurs analyses (BPM, grilles, tonalités, aperçus de vague, pochettes), tes hot cues, tes corrections de grille et tes playlists, le dernier dossier ouvert et le dernier lien SoundCloud ouvert | `turbo-mix-cache.json` | Jusqu'à ce que tu la supprimes | ⚙ Paramètres → Confidentialité et données → tout supprimer |
 | **Historique de lecture** : les 300 derniers morceaux joués, avec date et heure | `turbo-mix-cache.json` | Les 300 plus récents | ⚙ Paramètres → Confidentialité et données → vider l'historique |
-| **Réglages** : préférences (langue, sorties audio, options des decks), mappings MIDI de chaque contrôleur, pads du sampler, dossiers de plugins VST®3 et réglages du plugin de chaque deck, dossier de téléchargement, le Python trouvé pour Demucs, la dernière séance si « recharger la séance » est activé, et tes réponses aux demandes d'accord d'OpenMix | `turbo-settings.json` et le dossier `Local Storage` | Jusqu'à ce que tu les changes ou les supprimes | ⚙ Paramètres → Confidentialité et données → tout supprimer |
+| **Réglages** : préférences (langue, sorties audio, options des decks), mappings MIDI de chaque contrôleur, pads du sampler, dossiers de plugins VST®3, plugins qui y ont été trouvés et réglages du plugin de chaque deck, dossier de téléchargement, le Python trouvé pour Demucs, la dernière séance (les sons sur les decks et les réglages du mixer, qu'OpenMix recharge au démarrage si tu l'as activé), et tes réponses aux demandes d'accord d'OpenMix | `turbo-settings.json` et le dossier `Local Storage` | Jusqu'à ce que tu les changes ou les supprimes | ⚙ Paramètres → Confidentialité et données → tout supprimer |
 | **Connexions SoundCloud** : pour chaque compte connecté (le tien, et celui d'un pote pour un b2b), le nom d'utilisateur et le jeton de connexion | Dossier de données, **chiffré** (voir plus bas) | Jusqu'à ce que tu retires le compte | Avec deux comptes connectés ou plus, l'onglet SoundCloud les liste : clic droit sur l'un d'eux → « Retirer ce compte ». Quel que soit le nombre de comptes : ⚙ Paramètres → Confidentialité et données → déconnecter tous les comptes |
 | **Connexion YouTube** (optionnelle, pour les vidéos avec limite d'âge) : uniquement les cookies YouTube | Dossier de données, **chiffré** (voir plus bas) | Jusqu'à ce que tu te déconnectes | ⚙ Paramètres → compte YouTube → Se déconnecter |
 | **Cache audio SoundCloud** : les morceaux écoutés en streaming, pour qu'ils se rechargent instantanément | `sc-cache` | Temporaire : limité en taille et en ancienneté, il se vide tout seul (les moins récemment utilisés d'abord). Les morceaux réservés aux abonnés (Go+) ne sont jamais gardés après la séance | ⚙ Paramètres → Confidentialité et données |
-| **Stems** : les voix, la batterie, la basse et le reste séparés des morceaux que tu découpes | `stems` | Jusqu'à suppression (volumineux : souvent des centaines de Mo par morceau) | ⚙ Paramètres → Confidentialité et données |
+| **Stems** : les voix, la batterie, la basse et le reste séparés des morceaux que tu découpes | `stems` | Jusqu'à suppression (volumineux : souvent des centaines de Mo par morceau). Les stems des morceaux SoundCloud réservés aux abonnés (Go+) ne sont jamais gardés après la séance | ⚙ Paramètres → Confidentialité et données |
 | **yt-dlp**, si tu as activé les téléchargements | `bin` | Jusqu'à suppression | ⚙ Paramètres → Confidentialité et données → tout supprimer |
 | **Journaux (logs)** : messages techniques (erreurs, appareils détectés) pour aider à corriger les problèmes ; les jetons de connexion et les cookies en sont retirés | `logs` | Taille limitée, les anciennes lignes partent | Supprime le dossier, ou supprime toutes les données |
+| **Fichiers de travail d'Electron** : les caches du moteur de navigation (pochettes affichées par OpenMix, code compilé, shaders GPU), son état réseau et son propre stockage | `Cache`, `Code Cache`, `GPUCache`, `Network`, `Session Storage`… | Gérés par Electron, recréés au besoin | ⚙ Paramètres → Confidentialité et données → tout supprimer |
 | **Tes propres fichiers** : téléchargements, enregistrements de mix, exports USB | `Musique\OpenMix` ou le dossier choisi ; enregistrements et exports là où tu les enregistres | Ils sont à toi | Supprimer les données d'OpenMix ou le désinstaller n'y touche jamais. OpenMix ne déplace un fichier, ou ne le met à la corbeille, que si tu le lui demandes (voir [Comment supprimer tes données](#comment-supprimer-tes-données)) |
 
 **Le chiffrement des connexions.** Les jetons SoundCloud et les cookies
@@ -101,8 +102,9 @@ traite tes données selon sa propre politique de confidentialité.
 | **GitHub** (github.com et ses serveurs de téléchargement) | Tu installes ou mets à jour yt-dlp (OpenMix te demande d'abord) ; OpenMix vérifie s'il existe une nouvelle version, si cette vérification est activée dans ⚙ Paramètres | Aucun identifiant ni aucune donnée sur toi |
 | **Meta** (dl.fbaipublicfiles.com) | La première fois que Demucs sépare des stems, Demucs (pas OpenMix) télécharge son modèle | Rien d'autre |
 
-**Les plugins VST®3** sont des programmes d'autres éditeurs qui tournent dans
-OpenMix. Certains contactent leur éditeur d'eux-mêmes (vérification de
+**Les plugins VST®3** (désactivés tant que tu ne les actives pas) sont des
+programmes d'autres éditeurs qui tournent dans OpenMix, avec le même accès à
+ton PC. Certains contactent leur éditeur d'eux-mêmes (vérification de
 licence, mises à jour) : OpenMix n'a pas la main là-dessus.
 
 Politiques de confidentialité : [SoundCloud](https://soundcloud.com/pages/privacy) ·
@@ -114,11 +116,14 @@ Politiques de confidentialité : [SoundCloud](https://soundcloud.com/pages/priva
 
 OpenMix démarre un petit serveur web sur le port 8722 dès son ouverture,
 pour que téléphones et invités se connectent instantanément, sans
-appairage. **Tous les appareils du même réseau peuvent donc ouvrir :**
+appairage. **Tous les appareils d'un réseau auquel ton PC est connecté
+(Wi-Fi, Ethernet, un partage de connexion offert par ton PC, un VPN comme
+Tailscale) peuvent donc ouvrir, sauf si un pare-feu les bloque :**
 
 - la console téléphone, qui affiche les decks (titres, BPM, position…) et la
   vue de bibliothèque que tu as ouverte (noms des morceaux, des dossiers et
-  des playlists, BPM), et peut piloter le mix ;
+  des playlists, BPM — y compris ton historique, ou les noms des comptes
+  SoundCloud, quand c'est la vue ouverte), et peut piloter le mix ;
 - la page invités, qui n'affiche que les morceaux jouables de cette vue (noms
   et BPM — jamais tes dossiers, tes playlists ni ton historique) et les
   votes.

@@ -184,6 +184,74 @@ const SORTERS = {
 
 const trackKey = (t) => t.key || (t.sc ? `sc:${t.scId}` : `${t.path}|${t.size}|${Math.round(t.mtime)}`);
 
+// The SoundCloud account a track belongs to, as main.js knows it: its id
+// (rows tag it from main's answers, saved references keep it — null: no
+// account named, the PC owner's is used). A reference saved before
+// accounts had ids named its account by position: 'legacy:<n>', which
+// main maps through the order the accounts had then (an account removed
+// since never shifts it onto someone else's).
+export function scAcctRef(t) {
+  if (!t) return null;
+  if (t.acctId !== undefined) return t.acctId || null;
+  return Number.isInteger(t.acctIdx) ? `legacy:${t.acctIdx}` : null;
+}
+// What a saved reference keeps of it (see scAcctRef)
+function scAcctFields(t) {
+  if (t.acctId !== undefined) return { acctId: t.acctId || null };
+  return Number.isInteger(t.acctIdx) ? { acctIdx: t.acctIdx } : {};
+}
+// A copy in OpenMix's SoundCloud playback cache (sc-cache\<id>.mp3, or an
+// account's own <id>.<tag>.mp3), as sc-fetch-track hands them out — not a
+// copy saved in the music folder
+const inScCache = (p) => /[\\/]sc-cache[\\/]\d+(\.[0-9a-f]{12})?\.mp3$/i.test(String(p || ''));
+
+// Background work (analysis, previews) leaves very long files alone — DJ
+// mixes, recordings: decoding one whole takes gigabytes of memory. They are
+// analyzed when loaded on a deck, like any other file.
+const LONG_S = 30 * 60;
+const LOSSLESS_RE = /\.(wav|flac|aiff?)$/i;
+async function tooLongForBackground(t) {
+  const dur = t.fullDuration || t.duration;
+  if (dur) return dur > LONG_S;
+  if (!t.path || !t.size) return false;
+  const lossless = LOSSLESS_RE.test(t.path);
+  const mb = t.size / (1024 * 1024);
+  if (mb > (lossless ? 350 : 75)) return true;
+  // big enough to be long at a low bitrate: its headers tell
+  if (mb < (lossless ? 120 : 30) || !window.api.mediaDuration) return false;
+  const d = await window.api.mediaDuration(t.path).catch(() => null);
+  if (d) t.duration = d;
+  return !!d && d > LONG_S;
+}
+
+// SoundCloud tracks only ever seen in a list keep a small preview in the
+// library (SoundCloud's waveform): this many, the ones seen most recently
+const SC_PREVIEW_KEEP = 3000;
+// Something the DJ did by hand on a track (see pruneMissing)
+const hasCues = (c) => !!c && Array.isArray(c.hotCues) && c.hotCues.some((x) => x != null);
+const handGrid = (c) => !!c && !!(c.manual || c.manualBpm || c.manualOffset || c.gridShift != null || c.barAnchor != null);
+const handWork = (c) => hasCues(c) || handGrid(c);
+// Two entries of the same track merged (see relocateTrack): `over` wins
+// field by field, except the grid, taken whole from one of them (gridShift
+// and barAnchor are relative to that entry's beats) — the one fixed by
+// hand, else `over` if it has one — and cues are never lost
+const GRID_FIELDS = ['v', 'bpm', 'beatOffset', 'beats', 'barAnchorAuto', 'gridShift', 'barAnchor',
+  'manual', 'manualBpm', 'manualOffset', 'rb', 'rbAligned'];
+function mergeEntry(base, over) {
+  const out = { ...base, ...over };
+  const hasGrid = (c) => c.bpm != null || !!c.beats;
+  const src = handGrid(over) ? over : handGrid(base) ? base : hasGrid(over) ? over : base;
+  for (const f of GRID_FIELDS) {
+    if (f in src) out[f] = src[f];
+    else delete out[f];
+  }
+  if (!hasCues(out)) {
+    const withCues = [over, base].find(hasCues);
+    if (withCues) out.hotCues = withCues.hotCues;
+  }
+  return out;
+}
+
 // Analysis algorithm version: bumping it forces a re-analysis
 // (manual corrections and previews are always kept)
 // v12 = section-based analysis (bass/chill): re-anchored each time the beat comes back
@@ -202,8 +270,12 @@ export class Library {
     this.scTitle = null;
     // SoundCloud multi-account (b2b): the current view always belongs to
     // ONE account (scAcctIdx) and each account keeps its playlist list
-    // cached so that ⬅ falls back to ITS OWN, not the friend's
-    this.scAcctIdx = 0;
+    // cached so that ⬅ falls back to ITS OWN, not the friend's.
+    // scAcctId: the same account by its id, what searches and pasted links
+    // name (a position would point at someone else's account once one is
+    // removed) — null: none chosen yet, the PC owner's (see scViewAcct)
+    this.scAcctIdx = null;
+    this.scAcctId = null;
     this.scPlaylistsByAcct = {};
     this.scAccountsView = false; // the "account list" view is displayed
     this.scAccountCount = 0;     // refreshed by refreshScStatus (app.js)
@@ -213,7 +285,16 @@ export class Library {
     this.cache = {};
     this.played = {};    // tracks played DURING THIS SESSION (key → date), see isTaken
     this._scanId = 0;
+    this.scanTruncated = false; // the open folder is only partly listed (see scan)
+    // Saving (see _scheduleSave): a change not on disk yet, the save
+    // running, its backup to refresh, a failure shown, and _readOnly: the
+    // library file couldn't be read at launch, nothing is written over it
     this._saveTimer = null;
+    this._dirty = false;
+    this._saving = null;
+    this._saveBackup = false;
+    this._saveError = false;
+    this._readOnly = false;
     // sort chosen by clicking the headers (remembered)
     this.sort = { col: null, dir: 1 };
     try {
@@ -245,6 +326,7 @@ export class Library {
   _fromCache(t) {
     const cached = this.cache[trackKey(t)];
     if (!cached) return t;
+    if (t.sc) cached.seen = Date.now(); // (see _pruneScPreviews; saved with the next change)
     if (cached.v >= 2) {
       t.bpm = cached.bpm;
       t.beatOffset = cached.beatOffset;
@@ -390,6 +472,12 @@ export class Library {
 
   async init() {
     this.cache = (await window.api.cacheLoad()) || {};
+    // The library file couldn't be read as it is (main.js: readJsonSafe):
+    // restored from its backup, damaged and set aside, or unreadable for
+    // now — then nothing is written over it during this session
+    const issue = this.cache.__loadError || null;
+    delete this.cache.__loadError;
+    this._readOnly = !!(issue && issue.status === 'unreadable');
     this.history = this.cache.__history || [];
     // "Already played" marks only apply to the CURRENT session: on
     // every launch, everything starts white again (David's request). Clean up
@@ -399,9 +487,46 @@ export class Library {
     this._refoldOctaves();
     this.playlists = this.cache.__playlists || [];
     this.plOpen = null;
+    this._forgetScCachePaths();
+    this._pruneScPreviews();
+    if (issue && this.cb.onCacheIssue) this.cb.onCacheIssue(issue);
     const last = this.cache.__folder;
     if (last) await this.scan(last);
     else await this.showRoots(); // first launch: browsing starts at the roots
+  }
+
+  // SoundCloud entries of the history and the playlists keep no path into
+  // the playback cache (it empties itself, and loadForDeck asks
+  // sc-fetch-track for the copy anyway). Copies older versions saved in the
+  // music folder keep theirs.
+  _forgetScCachePaths() {
+    let n = 0;
+    const fix = (r) => {
+      if (r && r.sc && inScCache(r.path)) {
+        r.path = null;
+        n++;
+      }
+    };
+    this.history.forEach(fix);
+    this.playlists.forEach((p) => (p.tracks || []).forEach(fix));
+    if (n) this._scheduleSave();
+  }
+
+  // SoundCloud tracks only ever seen in a list keep their small preview:
+  // the SC_PREVIEW_KEEP seen most recently stay, the others are fetched
+  // again if they show up (a few KB each). An entry holding anything else
+  // (BPM, grid, key, cues…) always stays.
+  _pruneScPreviews() {
+    const only = [];
+    for (const [k, c] of Object.entries(this.cache)) {
+      if (!k.startsWith('sc:') || !c || typeof c !== 'object') continue;
+      if (c.bpm != null || c.beats || c.musicKey != null || c.rb || handWork(c)) continue;
+      only.push([k, Number(c.seen) || 0]);
+    }
+    if (only.length <= SC_PREVIEW_KEEP) return;
+    only.sort((a, b) => a[1] - b[1]);
+    for (const [k] of only.slice(0, only.length - SC_PREVIEW_KEEP)) delete this.cache[k];
+    this._scheduleSave();
   }
 
   // ONE TIME ONLY: analyses already cached above the octave ceiling
@@ -436,16 +561,18 @@ export class Library {
     this._scheduleSave();
   }
 
+  // (a SoundCloud track's copy in the playback cache is not kept: the cache
+  // empties itself, loading asks sc-fetch-track again — see loadForDeck)
   trackRef(track) {
     return {
       key: trackKey(track),
       name: track.name,
-      path: track.path || null,
+      path: track.sc && inScCache(track.path) ? null : track.path || null,
       sc: !!track.sc,
       scId: track.scId || null,
-      // Original SoundCloud account: downloading a private/Go+ track
-      // to disk must reuse THE SAME token
-      acctIdx: track.acctIdx != null ? track.acctIdx : null,
+      // Original SoundCloud account (its id): downloading a private/Go+
+      // track to disk must reuse THE SAME token
+      ...(track.sc ? scAcctFields(track) : {}),
       bpm: track.bpm || null,
       beatOffset: track.beatOffset != null ? track.beatOffset : null,
       duration: track.duration || null,
@@ -521,8 +648,20 @@ export class Library {
     const oldKey = trackKey(track);
     const nt = { path: info.path, size: info.size, mtime: info.mtime };
     const newKey = trackKey(nt);
-    if (this.cache[oldKey] && !this.cache[newKey]) {
-      this.cache[newKey] = JSON.parse(JSON.stringify(this.cache[oldKey]));
+    const old = this.cache[oldKey];
+    if (old && oldKey !== newKey) {
+      if (info.moved) {
+        // The old place is gone: one entry, under the new key (an old entry
+        // left there by an earlier visit only fills what this one lacks). A
+        // duplicate (the same file was already there, the original went to
+        // the bin) keeps what that file had, and takes the rest from the
+        // original — cues and grids are never dropped.
+        const there = this.cache[newKey];
+        this.cache[newKey] = !there ? old : info.dedup ? mergeEntry(old, there) : mergeEntry(there, old);
+        delete this.cache[oldKey];
+      } else if (!this.cache[newKey]) {
+        this.cache[newKey] = JSON.parse(JSON.stringify(old));
+      }
     }
     if (info.moved) {
       const fix = (r) => {
@@ -560,9 +699,11 @@ export class Library {
     const entry = {
       key: trackKey(track),
       name: track.name,
-      path: track.path || null,
+      path: track.sc && inScCache(track.path) ? null : track.path || null, // (see trackRef)
       sc: !!track.sc,
       scId: track.scId || null,
+      // its SoundCloud account, replaying it from the history uses it again
+      ...(track.sc ? scAcctFields(track) : {}),
       bpm: track.bpm || null,
       beatOffset: track.beatOffset != null ? track.beatOffset : null,
       duration: track.duration || null,
@@ -578,6 +719,32 @@ export class Library {
     this.cache.__history = this.history;
     this._scheduleSave();
     if (this.mode === 'hist') this.applyFilter();
+  }
+
+  // The play history is erased (⚙ Privacy & data, History right-click):
+  // the library's backup gets the same content at the save, so the entries
+  // don't stay there either. The session's "already played" marks are a
+  // separate thing (clearPlayed).
+  clearHistory() {
+    const n = this.history.length;
+    this.history = [];
+    this.cache.__history = this.history;
+    this._scheduleSave(true);
+    if (this.mode === 'hist') this.applyFilter();
+    return n;
+  }
+
+  // One entry (right-click in the History tab): found by identity or by key
+  // (unique: addHistory removes the same track's older entry)
+  removeFromHistory(track) {
+    const key = track && (track.key || trackKey(track));
+    const kept = this.history.filter((h) => h !== track && h.key !== key);
+    if (kept.length === this.history.length) return false;
+    this.history = kept;
+    this.cache.__history = this.history;
+    this._scheduleSave(true);
+    if (this.mode === 'hist') this.applyFilter();
+    return true;
   }
 
   setMode(mode) {
@@ -609,8 +776,13 @@ export class Library {
       this.fsDirs = dirs || [];
       this.applyFilter();
     });
-    const files = await window.api.scanFolder(dir);
+    const res = await window.api.scanFolder(dir);
     if (scanId !== this._scanId) return;
+    // { files, truncated, max }: a folder too big (or too deep) is only
+    // partly listed — the status line says so
+    const files = Array.isArray(res) ? res : (res && Array.isArray(res.files) ? res.files : []);
+    this.scanTruncated = !!(res && res.truncated);
+    this.scanMax = (res && res.max) || 4000;
     this.tracks = files.map(f => {
       const cached = this.cache[trackKey(f)];
       const ok = cached && cached.v >= 2;
@@ -628,33 +800,56 @@ export class Library {
       };
     });
     this.applyFilter();
-    this.cb.onStatus(i18n('library_scanning_status', { n: this.tracks.length }));
+    this.cb.onStatus(i18n('library_scanning_status', { n: this.tracks.length }) + this._statusNote());
     this._analyzeQueue(scanId);
     this._previewQueue(scanId);
+  }
+
+  // What the status line adds about the open folder: only partly listed
+  // (see scan), long files left for later (see _analyzeVoie)
+  _statusNote(longSkipped = 0) {
+    let note = '';
+    if (longSkipped) note += i18n('library_long_skipped_note', { n: longSkipped });
+    if (this.scanTruncated) note += i18n('scan_truncated_note', { n: this.scanMax || 4000 });
+    return note;
   }
 
   // ---------------------------------------------------------------------
   // SoundCloud
   // ---------------------------------------------------------------------
 
-  async loadScUrl(url, acctIdx = this.scAcctIdx ?? 0) {
+  // The account searches and pasted links go with: the view's, by its id
+  // (null: the PC owner's)
+  scViewAcct() {
+    return this.scAcctId ?? null;
+  }
+
+  // acctIdx: the position of the account a row or tree entry belongs to;
+  // none (a pasted link, the saved session's): the view's account
+  async loadScUrl(url, acctIdx) {
     this.cb.onStatus(i18n('sc_connecting'));
-    const res = await window.api.scResolve(url, acctIdx);
+    const given = acctIdx !== undefined && acctIdx !== null;
+    const res = await window.api.scResolve(url, given ? acctIdx : this.scViewAcct());
     if (!res.ok) {
       this.cb.onStatus(i18n('sc_error', { error: res.error }));
       return false;
     }
+    if (!given) acctIdx = this.scAcctIdx;
     // The view now belongs to this account: ⬅ and downloads
     // will use ITS token. When switching accounts without knowing its
     // playlists, forget the previous account's — ⬅ must never show
     // the friend's playlists under the wrong name
     const switching = this.scAcctIdx !== acctIdx;
     this.scAcctIdx = acctIdx;
+    this.scAcctId = res.accountId ?? null;
     this.scAccountsView = false;
     if (this.scPlaylistsByAcct[acctIdx]) this.scPlaylists = this.scPlaylistsByAcct[acctIdx];
     else if (switching) this.scPlaylists = null;
+    // acctIdx: the view's account on screen (navigation), acctId: the same
+    // account for what gets saved (see scAcctRef)
+    const acctId = res.accountId ?? null;
     if (res.kind === 'user') {
-      const rows = res.playlists.map(p => ({ ...p, acctIdx }));
+      const rows = res.playlists.map(p => ({ ...p, acctIdx, acctId }));
       this.scTracks = rows;
       this.scPlaylists = rows;
       this.scTitle = i18n('sc_user_playlists_title', { user: res.title });
@@ -663,6 +858,7 @@ export class Library {
         ...t,
         sc: true,
         acctIdx,
+        acctId,
         bpm: null,
         beatOffset: null,
         analyzed: false,
@@ -688,8 +884,8 @@ export class Library {
     this.cb.onStatus(i18n('sc_searching', { query }));
     // The search uses the CURRENT account's token: a Go+ result
     // must download with the right account, not anonymously
-    const acctIdx = this.scAcctIdx ?? 0;
-    const res = await window.api.scSearch(query, acctIdx);
+    const acctIdx = this.scAcctIdx;
+    const res = await window.api.scSearch(query, this.scViewAcct());
     if (!res.ok) {
       this.cb.onStatus(i18n('sc_error', { error: res.error }));
       return false;
@@ -699,6 +895,7 @@ export class Library {
       ...t,
       sc: true,
       acctIdx,
+      acctId: res.accountId ?? null,
       bpm: null,
       beatOffset: null,
       analyzed: false,
@@ -797,6 +994,8 @@ export class Library {
     this.scTracks = accounts.map((a, i) => ({
       scAccountRow: true,
       acctIdx: i,
+      acctId: a.id || null, // removing it names it by id: never the wrong one
+      owner: !!a.owner,     // the DJ's own account (its right-click menu)
       name: `${a.name || i18n('sc_account_default_name', { n: i + 1 })}${a.expired ? i18n('sc_account_reconnect_suffix') : ''}`
     }));
     this.scAccountsView = true;
@@ -818,8 +1017,9 @@ export class Library {
     }
     // Each row (❤️ Likes included) is tagged with ITS account: the right
     // token follows the playlist all the way to the track downloads
-    const rows = res.playlists.map(p => ({ ...p, acctIdx }));
+    const rows = res.playlists.map(p => ({ ...p, acctIdx, acctId: res.accountId ?? null }));
     this.scAcctIdx = acctIdx;
+    this.scAcctId = res.accountId ?? null;
     this.scAccountsView = false;
     this.scPlaylistsByAcct[acctIdx] = rows;
     this.scTracks = rows;
@@ -842,6 +1042,7 @@ export class Library {
     }
     const switching = this.scAcctIdx !== acctIdx;
     this.scAcctIdx = acctIdx;
+    this.scAcctId = res.accountId ?? null;
     this.scAccountsView = false;
     // ⬅ must fall back to THIS account's playlists (or nothing if unknown)
     if (this.scPlaylistsByAcct[acctIdx]) this.scPlaylists = this.scPlaylistsByAcct[acctIdx];
@@ -850,6 +1051,7 @@ export class Library {
       ...t,
       sc: true,
       acctIdx,
+      acctId: res.accountId ?? null,
       bpm: null,
       beatOffset: null,
       analyzed: false,
@@ -948,6 +1150,16 @@ export class Library {
         await new Promise((r) => setTimeout(r, 1500));
         if (scanId !== this._scanId) return;
       }
+      // A DJ mix, a recording…: analyzed when loaded on a deck instead
+      // (counted as done here: nothing more happens in the background)
+      if (await tooLongForBackground(t).catch(() => false)) {
+        if (scanId !== this._scanId) return;
+        t.analyzed = true;
+        t.keyTried = true;
+        sinceLastSave.long = (sinceLastSave.long || 0) + 1;
+        this._analysisStatus(sinceLastSave);
+        continue;
+      }
       try {
         const buffer = await this._decode(t.path);
         if (scanId !== this._scanId) return;
@@ -995,13 +1207,17 @@ export class Library {
         t.analyzed = true; // unreadable file: don't insist
         t.keyTried = true;
       }
-      // (only the ANALYSIS is counted: a failed preview on an unreadable file
-      // must not show "1 remaining" forever)
-      const remaining = this.tracks.filter(x => !x.analyzed).length;
-      this.cb.onStatus(remaining
-        ? i18n('library_analyzing_status', { n: this.tracks.length, remaining })
-        : i18n('library_analysis_done', { n: this.tracks.length }));
+      this._analysisStatus(sinceLastSave);
     }
+  }
+
+  _analysisStatus(state) {
+    // (only the ANALYSIS is counted: a failed preview on an unreadable file
+    // must not show "1 remaining" forever)
+    const remaining = this.tracks.filter(x => !x.analyzed).length;
+    this.cb.onStatus((remaining
+      ? i18n('library_analyzing_status', { n: this.tracks.length, remaining })
+      : i18n('library_analysis_done', { n: this.tracks.length })) + this._statusNote(state.long || 0));
   }
 
   // QUICK PREVIEWS of local files — including DURING the mix (the full
@@ -1015,6 +1231,8 @@ export class Library {
       for (const t of this.tracks) {
         if (scanId !== this._scanId) return;
         if (t.preview || !t.path) continue;
+        if (await tooLongForBackground(t).catch(() => false)) continue; // (see tooLongForBackground)
+        if (scanId !== this._scanId) return;
         try {
           const raw = await window.api.readFile(t.path);
           if (scanId !== this._scanId) return;
@@ -1115,6 +1333,7 @@ export class Library {
             if (t.preview !== c0.preview) { t.preview = c0.preview; this.cb.onTrackUpdated(t); }
             continue;
           }
+          if (await tooLongForBackground(t).catch(() => false)) continue; // (see tooLongForBackground)
           const p = t.sc ? await window.api.scCachedPath(t.scId).catch(() => null) : t.path;
           if (!p) continue;
           try {
@@ -1163,7 +1382,7 @@ export class Library {
             await new Promise((r) => setTimeout(r, 1500));
           }
           const t = this._scKeyQueue.shift();
-          if (t.musicKey != null) continue;
+          if (t.musicKey != null || (t.fullDuration || t.duration || 0) > LONG_S) continue;
           const key = trackKey(t);
           if (this.cache[key] && this.cache[key].musicKey != null) {
             t.musicKey = this.cache[key].musicKey;
@@ -1224,10 +1443,10 @@ export class Library {
         throw e;
       }
     };
-    if (track.sc && !track.path) {
+    const fetchSc = async () => {
       if (onProgress) onProgress(i18n('sc_downloading'));
       // The account tagged on the track goes with it: its own Go+/private tracks
-      const res = await window.api.scFetchTrack(track.scId, track.acctIdx);
+      const res = await window.api.scFetchTrack(track.scId, scAcctRef(track));
       stop();
       if (!res.ok) throw new Error(res.error);
       track.path = res.path;
@@ -1237,9 +1456,33 @@ export class Library {
         track.snippet = true;
         this.cb.onStatus(res.warning || i18n('preview_30s_connect'));
       }
+    };
+    let fetched = false;
+    // No copy yet, or the playback cache's (history, playlists and saved
+    // sessions keep its path): main hands over the copy this track's
+    // account may play — at once when it is cached — never just the file
+    // found at that path (another account's copy, or a preview since)
+    if (track.sc && (!track.path || (track.scId && inScCache(track.path)))) {
+      await fetchSc();
+      fetched = true;
     }
     if (onProgress) onProgress(i18n('reading_file'));
-    const raw = await window.api.readFile(track.path);
+    // A SoundCloud track whose copy is gone or can't be read any more
+    // (history and saved sessions keep the cache's path, and the cache
+    // empties itself — or that account was removed): fetched again
+    // instead of failing
+    const refetch = !!(track.sc && track.scId && !fetched);
+    let raw = await window.api.readFile(track.path).catch((err) => {
+      if (refetch) return null;
+      throw err;
+    });
+    if (!raw && refetch) {
+      stop();
+      track.path = null;
+      await fetchSc();
+      if (onProgress) onProgress(i18n('reading_file'));
+      raw = await window.api.readFile(track.path);
+    }
     // null: no path, or a file OpenMix doesn't read (not audio — e.g. a
     // Rekordbox entry pointing elsewhere — or OpenMix's own data files)
     if (!raw) throw new Error(i18n('file_not_readable'));
@@ -1331,9 +1574,11 @@ export class Library {
   }
 
   // Full track data for the USB export (grid, cues…)
+  // (sc: a SoundCloud track — never exported, see export-playlist in main.js)
   exportData(track) {
     const c = this.cache[trackKey(track)] || {};
     return {
+      sc: !!track.sc,
       path: track.path || null,
       name: track.name,
       duration: c.duration || track.duration || null,
@@ -1437,20 +1682,137 @@ export class Library {
     return res;
   }
 
-  _scheduleSave() {
+  // Saves are grouped (800 ms after the last change) and one at a time: a
+  // change made while a save runs is saved right after it, with the library
+  // as it is then. backup: the library's backup gets the same content (the
+  // history was cleared: its entries mustn't stay there). A save that
+  // fails is tried again (30 s later, at the next change, at closing).
+  _scheduleSave(backup = false) {
+    if (this._readOnly) return;
+    this._dirty = true;
+    if (backup) this._saveBackup = true;
     clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      window.api.cacheSave(this.cache);
+      this._saveNow();
     }, 800);
   }
 
-  // On CLOSE: if a debounced save is pending, write it
-  // SYNCHRONOUSLY — otherwise an adjustment made < 800 ms before quitting was lost
+  async _saveNow() {
+    if (this._saving) return this._saving; // (it saves the new changes when it ends)
+    this._saving = (async () => {
+      while (this._dirty) {
+        this._dirty = false;
+        const backup = this._saveBackup;
+        this._saveBackup = false;
+        let ok = false;
+        try {
+          ok = await window.api.cacheSave(this.cache, backup ? { backup: true } : undefined);
+        } catch {
+          ok = false;
+        }
+        if (ok === null) {
+          // OpenMix is restarting or deleting its data: not a failure
+          this._dirty = true;
+          return false;
+        }
+        if (!ok) {
+          this._dirty = true;
+          if (backup) this._saveBackup = true;
+          this._saveFailed();
+          return false;
+        }
+        if (this._saveError) {
+          this._saveError = false;
+          if (this.cb.onSaveError) this.cb.onSaveError(false);
+        }
+      }
+      return true;
+    })();
+    try {
+      return await this._saving;
+    } finally {
+      this._saving = null;
+    }
+  }
+
+  // Shown once per failure (disk full, file locked…), cleared by the next
+  // save that works
+  _saveFailed() {
+    if (!this._saveError) {
+      this._saveError = true;
+      if (this.cb.onSaveError) this.cb.onSaveError(true);
+    }
+    clearTimeout(this._retryTimer);
+    this._retryTimer = setTimeout(() => {
+      if (this._dirty && !this._saveTimer) this._saveNow();
+    }, 30000);
+  }
+
+  // On CLOSE: whatever isn't saved yet (a pending save, a change made
+  // during the last one, a save that failed) is written SYNCHRONOUSLY —
+  // otherwise an adjustment made < 800 ms before quitting was lost. A save
+  // still running with everything in it ends on its own: main waits for it.
   flushSave() {
-    if (!this._saveTimer) return;
     clearTimeout(this._saveTimer);
     this._saveTimer = null;
-    if (window.api.cacheSaveSync) window.api.cacheSaveSync(this.cache);
+    if (this._readOnly || !this._dirty || !window.api.cacheSaveSync) return;
+    const backup = this._saveBackup;
+    if (window.api.cacheSaveSync(this.cache, backup ? { backup: true } : undefined)) {
+      this._dirty = false;
+      this._saveBackup = false;
+    }
+  }
+
+  // Before a restart (it skips beforeunload): what isn't saved goes through
+  // main's write queue, after any save still being written
+  async flushSaveQueued() {
+    clearTimeout(this._saveTimer);
+    this._saveTimer = null;
+    await this._saveNow();
+  }
+
+  // Nothing is saved any more ("Delete all my OpenMix data": OpenMix restarts)
+  stopSaving() {
+    clearTimeout(this._saveTimer);
+    clearTimeout(this._retryTimer);
+    this._saveTimer = null;
+    this._dirty = false;
+    this._readOnly = true;
+  }
+
+  // ⚙ Privacy & data — manual cleanup: forgets what the library keeps
+  // about files that are gone (their folder is there, the file isn't).
+  // Never automatic: an unplugged USB drive is not a deleted file, and
+  // main never calls a file gone when its folder can't be reached. Entries
+  // holding work done by hand (cues, grid fixes, a BPM set by hand) stay.
+  // → { removed, kept, unknown } (unknown: on a drive or folder that isn't
+  // there now — left alone)
+  async pruneMissing() {
+    const keysByPath = new Map();
+    for (const k of Object.keys(this.cache)) {
+      if (k.startsWith('__') || k.startsWith('sc:')) continue;
+      const p = k.split('|')[0];
+      if (!p) continue;
+      if (!keysByPath.has(p)) keysByPath.set(p, []);
+      keysByPath.get(p).push(k);
+    }
+    if (!keysByPath.size || !window.api.pathsCheck) return { removed: 0, kept: 0, unknown: 0 };
+    const res = await window.api.pathsCheck([...keysByPath.keys()]);
+    let removed = 0;
+    let kept = 0;
+    for (const p of (res && res.missing) || []) {
+      for (const k of keysByPath.get(p) || []) {
+        if (handWork(this.cache[k])) {
+          kept++;
+        } else {
+          delete this.cache[k];
+          removed++;
+        }
+      }
+    }
+    // (the backup too: what was cleaned up stays gone)
+    if (removed) this._scheduleSave(true);
+    return { removed, kept, unknown: (res && res.unknown) || 0 };
   }
 }

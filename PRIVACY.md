@@ -2,7 +2,7 @@
 
 🇫🇷 Version française : [PRIVACY.fr.md](PRIVACY.fr.md)
 
-_Last updated: 16 October 2026._
+_Last updated: 19 October 2026._
 
 > This notice explains what OpenMix does with data. It is written by the
 > developer of a free, open-source hobby project to be as accurate as
@@ -20,7 +20,7 @@ _Last updated: 16 October 2026._
   Keychain instead of DPAPI.
 - OpenMix contacts online services only when you use a feature that needs
   them: SoundCloud, YouTube through yt-dlp, GitHub. The phone console and the
-  guest page are served to devices on your local network.
+  guest page are served to devices on the networks your PC is connected to.
 - You can delete everything from ⚙ Settings → Privacy & data, or when you
   uninstall.
 
@@ -31,15 +31,16 @@ Explorer's address bar to open it).
 
 | Data | Where | Kept | How to delete |
 |---|---|---|---|
-| **Library**: the folders you add, the paths of your audio files, their analyses (BPM, beat grids, keys, waveform previews, covers), your cues, loops and playlists | `turbo-mix-cache.json` | Until you delete it | ⚙ Settings → Privacy & data → delete all OpenMix data |
+| **Library**: the paths of your audio files and their analyses (BPM, beat grids, keys, waveform previews, covers), your hot cues, grid edits and playlists, the last folder you opened and the last SoundCloud link you opened | `turbo-mix-cache.json` | Until you delete it | ⚙ Settings → Privacy & data → delete all OpenMix data |
 | **Play history**: the last 300 tracks played, with date and time | `turbo-mix-cache.json` | The 300 most recent | ⚙ Settings → Privacy & data → clear the history |
-| **Settings**: preferences (language, audio outputs, deck options), MIDI mappings for each controller, sampler pads, VST®3 plugin folders and each deck's plugin settings, the download folder, the Python found for Demucs, the last session if "restore session" is on, and your choices in OpenMix's consent dialogs | `turbo-settings.json` and the `Local Storage` folder | Until you change or delete them | ⚙ Settings → Privacy & data → delete all OpenMix data |
+| **Settings**: preferences (language, audio outputs, deck options), MIDI mappings for each controller, sampler pads, VST®3 plugin folders, the plugins found in them and each deck's plugin settings, the download folder, the Python found for Demucs, the last session (the tracks on the decks and the mixer settings, which OpenMix reloads on startup if you turned that on), and your choices in OpenMix's consent dialogs | `turbo-settings.json` and the `Local Storage` folder | Until you change or delete them | ⚙ Settings → Privacy & data → delete all OpenMix data |
 | **SoundCloud sign-ins**: for each connected account (yours, and a friend's added for a back-to-back set), the username and the sign-in token | Data folder, **encrypted** (see below) | Until you remove the account | With two or more accounts connected, the SoundCloud tab lists them: right-click one → "Remove this account". Any number of accounts: ⚙ Settings → Privacy & data → sign out of all accounts |
 | **YouTube sign-in** (optional, for age-restricted videos): YouTube cookies only | Data folder, **encrypted** (see below) | Until you sign out | ⚙ Settings → YouTube account → Sign out |
 | **SoundCloud audio cache**: tracks you streamed, so they reload instantly | `sc-cache` | Temporary: limited in size and age, it empties itself (least recently used first). Subscription-only (Go+) tracks are never kept after the session | ⚙ Settings → Privacy & data |
-| **Stems**: the separated vocals, drums, bass and other parts of tracks you split | `stems` | Until deleted (large: often hundreds of MB per track) | ⚙ Settings → Privacy & data |
+| **Stems**: the separated vocals, drums, bass and other parts of tracks you split | `stems` | Until deleted (large: often hundreds of MB per track). Stems of subscription-only (Go+) SoundCloud tracks are never kept after the session | ⚙ Settings → Privacy & data |
 | **yt-dlp**, if you turned downloads on | `bin` | Until deleted | ⚙ Settings → Privacy & data → delete all OpenMix data |
 | **Log files**: technical messages (errors, devices detected) to help fix problems; sign-in tokens and cookies are removed from them | `logs` | Size-limited, old lines are dropped | Delete the folder, or delete all OpenMix data |
+| **Electron's working files**: the browser engine's caches (cover images OpenMix displayed, compiled code, GPU shaders), its network state and its own storage | `Cache`, `Code Cache`, `GPUCache`, `Network`, `Session Storage`… | Managed by Electron, rebuilt as needed | ⚙ Settings → Privacy & data → delete all OpenMix data |
 | **Your own files**: downloads, mix recordings, USB exports | `Music\OpenMix` or the folder you chose; recordings and exports where you save them | They're yours | Deleting OpenMix data or uninstalling never touches them. OpenMix moves a file, or puts one in the Recycle Bin, only when you ask it to (see [How to delete your data](#how-to-delete-your-data)) |
 
 **About the encryption of sign-ins.** SoundCloud tokens and YouTube cookies
@@ -95,9 +96,10 @@ data under its own privacy policy.
 | **GitHub** (github.com and its download servers) | You install or update yt-dlp (OpenMix asks first); OpenMix checks for a new version, if that check is on in ⚙ Settings | No identifier and no data about you |
 | **Meta** (dl.fbaipublicfiles.com) | The first time Demucs separates stems, Demucs (not OpenMix) downloads its model | Nothing else |
 
-**VST®3 plugins** are programs from other publishers that run inside
-OpenMix. Some contact their publisher on their own (licence checks,
-updates): OpenMix doesn't control that.
+**VST®3 plugins** (off until you turn them on) are programs from other
+publishers that run inside OpenMix, with the same access to your PC. Some
+contact their publisher on their own (licence checks, updates): OpenMix
+doesn't control that.
 
 Privacy policies: [SoundCloud](https://soundcloud.com/pages/privacy) ·
 [Google / YouTube](https://policies.google.com/privacy) ·
@@ -107,12 +109,14 @@ Privacy policies: [SoundCloud](https://soundcloud.com/pages/privacy) ·
 ## Your local network: phone console and guest page
 
 OpenMix starts a small web server on port 8722 as soon as it opens, so that
-phones and guests connect instantly, without pairing. **Every device on the
-same network can therefore open:**
+phones and guests connect instantly, without pairing. **Every device on a
+network your PC is connected to (Wi-Fi, Ethernet, a hotspot your PC shares, a
+VPN such as Tailscale) can therefore open, unless a firewall blocks it:**
 
 - the phone console, which shows the decks (titles, BPM, position…) and the
-  library view you have open (track, folder and playlist names, BPM), and
-  can control the mix;
+  library view you have open (track, folder and playlist names, BPM —
+  including your play history, or the SoundCloud account names, when that is
+  the view you have open), and can control the mix;
 - the guest page, which shows only the playable tracks of that view (names
   and BPM — never your folders, playlists or history) and the votes.
 

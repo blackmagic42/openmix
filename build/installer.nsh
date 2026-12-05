@@ -9,6 +9,38 @@
 # Kept in every case: music files, downloads (Music\OpenMix, Music\TurboMix or
 # the folder picked in Settings) and saved recordings are outside that folder.
 
+# Every install also copies the whole setup exe (about 100 MB for 0.2.0) to
+# %LOCALAPPDATA%\<package>-updater\installer.exe: electron-builder's
+# installApplicationFiles always does, with no option to turn it off. Only
+# electron-updater reads that copy, as the base of differential updates.
+# OpenMix has no updater, so nothing uses it: drop this cleanup if one is added.
+!macro openMixRemoveInstallerCopy
+  !ifdef APP_INSTALLER_STORE_FILE
+    # electron-builder writes it for the current user, even for a
+    # per-machine install
+    ${if} $installMode == "all"
+      SetShellVarContext current
+    ${endif}
+    ${GetParent} "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}" $R0
+    StrCpy $R1 $R0 "" -8
+    # Guard: only ever remove the dedicated "...-updater" folder
+    ${if} $R1 == "-updater"
+      RMDir /r "$R0"
+      # Best effort: a file still in use just stays, and must not leave the
+      # error flag set for the steps that follow
+      ClearErrors
+    ${endif}
+    ${if} $installMode == "all"
+      SetShellVarContext all
+    ${endif}
+  !endif
+!macroend
+
+!macro customInstall
+  # End of the install section: the copy has just been made
+  !insertmacro openMixRemoveInstallerCopy
+!macroend
+
 !macro customUnInstall
   # An update runs the previous uninstaller with --updated: never touch data
   ${ifNot} ${isUpdated}
@@ -61,22 +93,8 @@
       ${endif}
     ${endif}
 
-    # The installer leaves a copy of itself (about 100 MB) in
-    # %LOCALAPPDATA%\<package>-updater for differential updates: useless
-    # once OpenMix is gone, and not user data, so it goes either way
-    !ifdef APP_INSTALLER_STORE_FILE
-      ${if} $installMode == "all"
-        SetShellVarContext current
-      ${endif}
-      ${GetParent} "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}" $R0
-      StrCpy $R1 $R0 "" -8
-      # Guard: only ever remove the dedicated "...-updater" folder
-      ${if} $R1 == "-updater"
-        RMDir /r "$R0"
-      ${endif}
-      ${if} $installMode == "all"
-        SetShellVarContext all
-      ${endif}
-    !endif
+    # The installer copy again, in case customInstall could not delete it
+    # (file in use): not user data, so it goes either way
+    !insertmacro openMixRemoveInstallerCopy
   ${endif}
 !macroend

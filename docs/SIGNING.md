@@ -167,9 +167,14 @@ after the certificate expires.
    `dist/win-unpacked`; SignPath signs `OpenMix.exe` and
    `resources/app.asar.unpacked/native/vsthost/build/Release/openmix_vsthost.node`.
    Calling electron-builder directly skips the `predist` script, so the
-   first two commands do its work: build the VST3 host, and stop on stale
-   notices or a licence outside the allowlist (`build/afterPack.js` only
-   catches a missing VST3 host or a missing Steinberg notice).
+   first two commands do its work: build the VST3 host, regenerate the
+   notices, and stop on a licence outside the allowlist, on `node_modules`
+   out of sync with `package-lock.json` or, in CI (`CI` set), on a committed
+   `THIRD_PARTY_NOTICES.txt` that is out of date. `build/afterPack.js` then
+   checks the unpacked app: LICENSE, notices and privacy files present, the
+   VST3 host and its Steinberg notice present (unless `OPENMIX_NO_VST=1`),
+   and no code left that starts OpenMix.exe as Node.js
+   (`ELECTRON_RUN_AS_NODE`, `--js-runtimes`).
 2. `npx electron-builder --win nsis --prepackaged dist/win-unpacked --publish never`
    builds the setup from the signed files; SignPath signs the setup.
 
@@ -212,9 +217,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # predist builds the VST3 host and checks THIRD_PARTY_NOTICES.txt;
-      # build/afterPack.js then fails the build if the VST3 host or a
-      # notice is missing. dist already passes --publish never.
+      # predist builds the VST3 host and runs gen-notices --check (in CI,
+      # an out-of-date THIRD_PARTY_NOTICES.txt fails it); build/afterPack.js
+      # then fails the build if the VST3 host, a licence or a privacy file
+      # is missing, or if code still starts OpenMix.exe as Node.js. dist
+      # already passes --publish never.
       - run: npm run dist
       # With SignPath: npm run build:vst and node tools/gen-notices.js
       # --check first (npx electron-builder skips predist), then the two

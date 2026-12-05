@@ -14,15 +14,20 @@
 //  - plugins are only scanned when the user asks (Scan / Add folder), one
 //    file at a time; a file that crashed a scan is skipped by the next scans
 //    until it changes (update, reinstall);
-//  - a plugin that crashes while it is restored at launch is not restored
-//    again (reported like one that crashed OpenMix);
+//  - a plugin that crashes while it is restored at launch is removed from
+//    its deck, not restored again, and reported (restoreCrashed);
 //  - a plugin that crashes or hangs while playing is switched off by the
 //    native host and never called again: its deck plays dry, with the same
-//    latency, so it stays in sync;
+//    latency, so it stays in sync (not even restored by init() + restore()
+//    after shutdown(): it comes back at the next launch);
 //  - if OpenMix ever stops while the native host itself starts, the next
 //    launch goes without VST3 once.
 // Every call to the worker has a time-out, so a plugin that hangs can never
-// leave the page waiting.
+// leave the page waiting. A plugin whose own window waits for the user
+// (licence, activation, "locate the samples"…) is not hung: the worker says
+// so about once a second, the call waits for it and onDialog is told. A
+// deck the host was too busy to restore (a plugin window of the page before
+// a reload still waiting for the user) is restored once it answers.
 
 const FRAMES = 128;   // Web Audio render quantum
 const BLOCKS = 32;    // ring size (blocks)
@@ -42,7 +47,8 @@ const INIT_KEY = 'vstStarting';     // while the native host starts
 // else. Such a plugin comes back with its default settings.
 const MAX_STATE_CHARS = 512 * 1024;
 // Time-outs (ms). The native host has its own, a little shorter, which
-// normally answer first: these only catch a worker that stopped answering.
+// normally answer first: these only catch a worker that stopped answering
+// (each word from the worker that it still waits starts them again).
 const SCAN_NATIVE_MS = 30000;
 const T = { init: 20000, load: 75000, editor: 35000, scan: SCAN_NATIVE_MS + 5000, state: 15000, short: 12000 };
 
@@ -70,11 +76,13 @@ const codedError = (message, code) => Object.assign(new Error(message), { code }
 
 export class VstHost {
   // opts.slotBase: first native slot used (a second host — tests — must not
-  // share the decks' slots); opts.persist: false = never touch the saved slots
+  // share the decks' slots); opts.persist: false = never touch the saved
+  // slots; opts.timeouts: shorter page time-outs (tests)
   constructor(engine, opts = {}) {
     this.engine = engine;
     this.slotBase = opts.slotBase || 0;
     this.persist = opts.persist !== false;
+    this.T = { ...T, ...(opts.timeouts || {}) };
     this.available = false;
     this.error = null;       // why VST3 is unavailable (text)
     this.errorCode = null;   // 'startup_crash' when skipped once after a crash
@@ -89,10 +97,28 @@ export class VstHost {
     this._sabs = engine.decks.map(() => null);
     this.scanSkipped = [];  // [{ path, name, reason: 'crashed' | 'timeout' }] last scan
     this._unloadLater = new Set(); // decks whose native unload was refused (busy)
+    this._restoreLater = new Map(); // deck → its slot then: restore() found the host too busy
     this.lastSaveError = null; // 'too_large' | 'storage' | null
+    // plugin that crashed OpenMix last time (not reloaded): its name
+    this.lastCrash = null;
+    // plugins that crashed (caught) while restore() reloaded them: removed
+    // from their deck. [{ deck, name }]
+    this.restoreCrashed = [];
     // optional app hook: (deckIdx, pluginName, 'crashed' | 'hung') when a
     // plugin was switched off
     this.onCrash = null;
+    // optional app hook: (deckIdx, pluginName, open) when a plugin's own
+    // window starts / stops waiting for the user (its licence or activation
+    // dialog…); meanwhile the other VST actions wait. deckIdx is null for a
+    // scan, and both deckIdx and the name are unknown (null, '') when the
+    // window holding the call back is another plugin's (one the user opened
+    // from its editor…). this.dialog = { deck, name } while it is open.
+    this.onDialog = null;
+    this.dialog = null;
+    // optional app hook: (deckIdx, result) when a deck restore() could not
+    // restore at once (host busy) was restored later: result = load()'s,
+    // code 'crashed' when the plugin crashed (also in restoreCrashed)
+    this.onRestore = null;
   }
 
   async init() {
@@ -126,8 +152,10 @@ export class VstHost {
           if (this._busy && this._busy.mark) writeJson(this._busy.mark.key, null);
         });
       }
-      await this._call('init', { modulePath: info.modulePath, sampleRate: this.engine.ctx.sampleRate, blockSize: FRAMES }, T.init,
-        this.persist ? { key: INIT_KEY, value: Date.now() } : null);
+      // (owner: OpenMix's window, enabled again by the native host if a
+      // plugin dialog modal to it crashes)
+      await this._call('init', { modulePath: info.modulePath, sampleRate: this.engine.ctx.sampleRate, blockSize: FRAMES, owner: info.owner || null },
+        this.T.init, this.persist ? { key: INIT_KEY, value: Date.now() } : null);
       await this.engine.ctx.audioWorklet.addModule(new URL('./vst-worklet.js', import.meta.url));
       // Blocks to wait for: the sound card's callback (bursts of blocks) + margin
       const cb = Math.ceil(((this.engine.ctx.baseLatency || 0.01) * this.engine.ctx.sampleRate) / FRAMES);
@@ -156,11 +184,12 @@ export class VstHost {
 
   // One call at a time; its time-out starts when the worker gets it.
   // mark = { key, value }: localStorage crash marker kept while it runs.
-  _call(cmd, args, ms = T.short, mark = null) {
+  // about = { deck, name }: the plugin it is for (onDialog)
+  _call(cmd, args, ms = this.T.short, mark = null, about = null) {
     if (!this.worker) return Promise.reject(codedError('VST host not started', 'stopped'));
     if (this.stuck) return Promise.reject(codedError('the VST host is not responding', 'busy'));
     return new Promise((resolve, reject) => {
-      this._queue.push({ cmd, args, ms, mark, resolve, reject });
+      this._queue.push({ cmd, args, ms, mark, about, resolve, reject });
       this._pump();
     });
   }
@@ -192,6 +221,7 @@ export class VstHost {
     clearTimeout(c.timer);
     this._busy = null;
     if (c.mark) writeJson(c.mark.key, null);
+    if (c.dialog) this._setDialog(c, false);
     c.reject(new Error((e && e.message) || 'VST worker error'));
     this._pump();
   }
@@ -199,9 +229,23 @@ export class VstHost {
   _onReply(d) {
     const c = this._busy;
     if (!c || d.id !== c.id) return;
+    if (d.wait) {
+      // still running (the native host waits, maybe for a plugin window
+      // that waits for the user): the worker is alive, the time-out starts again
+      if (c.timedOut) return;
+      clearTimeout(c.timer);
+      c.timer = setTimeout(() => this._onTimeout(c), c.ms);
+      // a plugin window opened or closed (own: this call's plugin's, its
+      // code is the one running; else the call is queued behind it)
+      const open = !!d.wait.dialog;
+      const own = open && !!d.wait.running;
+      if (open !== !!c.dialog || own !== !!c.dialogOwn) this._setDialog(c, open, own);
+      return;
+    }
     clearTimeout(c.timer);
     this._busy = null;
     if (c.mark) writeJson(c.mark.key, null);
+    if (c.dialog) this._setDialog(c, false);
     if (c.timedOut) {
       // it answers again; a plugin the page gave up on is not left loaded
       this.stuck = false;
@@ -212,6 +256,43 @@ export class VstHost {
       c.reject(codedError(d.error, d.code));
     }
     this._pump();
+  }
+
+  // A plugin's own window waits for the user while this call runs, or
+  // stopped waiting: onDialog(deckIdx, pluginName, open). The plugin is
+  // only named when the window is this call's own plugin's; a closing
+  // window is named as it was when it opened. (Called again with open =
+  // true when the window waiting becomes this call's own.)
+  _setDialog(c, open, own = false) {
+    if (open) {
+      const about = own ? c.about : null;
+      c.dialogInfo = {
+        deck: about && Number.isInteger(about.deck) ? about.deck : null,
+        name: (about && about.name) || ''
+      };
+    }
+    const { deck, name } = c.dialogInfo || { deck: null, name: '' };
+    c.dialog = open;
+    c.dialogOwn = open && own;
+    this.dialog = open ? { deck, name } : null;
+    if (typeof this.onDialog === 'function') {
+      try { this.onDialog(deck, name, open); } catch { /* app hook */ }
+    }
+  }
+
+  // The worker is gone (shutdown): every call still waiting fails, so a new
+  // init() starts from a clean queue
+  _failAll(err) {
+    const c = this._busy;
+    this._busy = null;
+    if (c) {
+      clearTimeout(c.timer);
+      if (c.mark) writeJson(c.mark.key, null);
+      if (c.dialog) this._setDialog(c, false);
+      if (!c.timedOut) c.reject(err);
+    }
+    for (const q of this._queue.splice(0)) q.reject(err);
+    this.stuck = false;
   }
 
   // Lists the installed VST3 plugins (cached; scanned when the user asks)
@@ -234,8 +315,10 @@ export class VstHost {
       const prev = skip[path];
       let r;
       try {
+        // (a licence or nag dialog of the plugin while it is read: the scan
+        // waits for it, onDialog names the file)
         r = await this._call('scanOne', { path, timeout: SCAN_NATIVE_MS, skipMtime: prev ? (prev.mtime ?? 'any') : null },
-          T.scan, this.persist ? { key: SCANNING_KEY, value: path } : null);
+          this.T.scan, this.persist ? { key: SCANNING_KEY, value: path } : null, { deck: null, name: pluginFileName(path) });
       } catch {
         // the worker stopped answering: this scan ends with what it found
         skipped.push({ path, name: pluginFileName(path), reason: 'timeout' });
@@ -305,7 +388,12 @@ export class VstHost {
   }
 
   // Loads a plugin on a deck (replaces the previous one). state = saved settings (base64)
-  async load(deckIdx, plugin, state) {
+  load(deckIdx, plugin, state) {
+    this._restoreLater.delete(deckIdx); // (chosen now: no late restore over it)
+    return this._load(deckIdx, plugin, state);
+  }
+
+  async _load(deckIdx, plugin, state) {
     if (!this.available) return { ok: false, error: this.error || 'unavailable', code: 'stopped' };
     const ring = this._ring(deckIdx);
     if (!ring.attached) {
@@ -313,7 +401,7 @@ export class VstHost {
       ring.attached = true;
     }
     const r = await this._call('load', { slot: this.slotBase + deckIdx, path: plugin.path, uid: plugin.uid, state: state || null },
-      T.load, this._mark(deckIdx, plugin.path, 'load'));
+      this.T.load, this._mark(deckIdx, plugin.path, 'load'), { deck: deckIdx, name: plugin.name });
     if (!r.ok) {
       // refused before anything changed (another plugin is not responding,
       // its dialog is open…): the deck keeps what it has
@@ -353,23 +441,24 @@ export class VstHost {
   }
 
   async unload(deckIdx, quiet) {
+    this._restoreLater.delete(deckIdx);
     const slot = this.slots[deckIdx];
     if (slot && slot.node) {
       this.engine.decks[deckIdx].setInsert(null, 0);
       try { slot.node.disconnect(); } catch { /* not connected */ }
     }
     this.slots[deckIdx] = null;
-    if (this.available) await this._unloadNative(deckIdx);
+    if (this.available) await this._unloadNative(deckIdx, slot && slot.plugin && slot.plugin.name);
     if (!quiet && this.persist) writeJson(SAVE_KEY(deckIdx), null);
   }
 
   // Unloads the deck's plugin in the native host (a crashed plugin is not
   // called: the host just lets it go). Refused while a plugin does not
-  // respond (a dialog of its own is open…): tried again every second, so
-  // the plugin does not stay loaded behind the page's back.
-  async _unloadNative(deckIdx) {
+  // respond: tried again every second, so the plugin does not stay loaded
+  // behind the page's back.
+  async _unloadNative(deckIdx, name) {
     try {
-      await this._call('unload', { slot: this.slotBase + deckIdx });
+      await this._call('unload', { slot: this.slotBase + deckIdx }, this.T.short, null, { deck: deckIdx, name: name || '' });
       this._unloadLater.delete(deckIdx);
     } catch (err) {
       if (err && (err.code === 'busy' || err.code === 'timeout')) this._unloadLater.add(deckIdx);
@@ -381,8 +470,8 @@ export class VstHost {
     const slot = this.slots[deckIdx];
     if (!slot) return Promise.resolve({ ok: false, error: 'no plugin loaded', code: 'no_plugin' });
     if (slot.crashed) return Promise.resolve({ ok: false, error: 'the plugin crashed', code: 'crashed' });
-    return this._call('openEditor', { slot: this.slotBase + deckIdx, owner: this.info.owner || null }, T.editor,
-      this._mark(deckIdx, slot.plugin.path, 'editor')).then((r) => {
+    return this._call('openEditor', { slot: this.slotBase + deckIdx, owner: this.info.owner || null }, this.T.editor,
+      this._mark(deckIdx, slot.plugin.path, 'editor'), { deck: deckIdx, name: slot.plugin.name }).then((r) => {
       if (r && !r.ok && r.code === 'crashed') this._onPluginCrash(deckIdx, 'crashed');
       return r;
     });
@@ -410,8 +499,8 @@ export class VstHost {
     let tooLarge = same && !!prev.stateTooLarge;
     if (!quick) {
       try {
-        const s = await this._call('getState', { slot: this.slotBase + deckIdx }, T.state,
-          this._mark(deckIdx, slot.plugin.path, 'getState'));
+        const s = await this._call('getState', { slot: this.slotBase + deckIdx }, this.T.state,
+          this._mark(deckIdx, slot.plugin.path, 'getState'), { deck: deckIdx, name: slot.plugin.name });
         tooLarge = !!s && s.length > MAX_STATE_CHARS;
         state = tooLarge ? null : s;
       } catch (err) {
@@ -433,13 +522,24 @@ export class VstHost {
     return false;
   }
 
+  // (a save still running — a plugin window waiting for the user… — is not
+  // started a second time)
   saveAll() {
-    return Promise.all(this.slots.map((s, i) => (s && !s.crashed ? this.save(i) : null)));
+    if (!this._savingAll) {
+      this._savingAll = Promise.all(this.slots.map((s, i) => (s && !s.crashed ? this.save(i) : null)))
+        .finally(() => { this._savingAll = null; });
+    }
+    return this._savingAll;
   }
 
-  // Reloads the plugins saved per deck (skips one that crashed OpenMix)
+  // Reloads the plugins saved per deck. Skips one that crashed OpenMix
+  // (lastCrash), and, when it runs again after shutdown(), one that crashed
+  // or hung earlier in this session (its deck stays dry until the next
+  // launch: it is never called again in this process).
   async restore() {
     this._startup = false;
+    this._restoreLater.clear();
+    this.restoreCrashed = [];
     if (!this.available || !this.persist) return;
     const crashed = readJson(LOADING_KEY, null);
     writeJson(LOADING_KEY, null);
@@ -451,21 +551,41 @@ export class VstHost {
         writeJson(SAVE_KEY(i), null);
         continue;
       }
-      const r = await this.load(i, saved.plugin, saved.state)
-        .catch((e) => ({ ok: false, error: String((e && e.message) || e), code: e && e.code }));
-      if (r.ok && saved.mix != null) this.setMix(i, saved.mix);
-      if (!r.ok && r.code === 'crashed') {
-        // it crashed while loading (caught): not tried again at every
-        // launch (a time-out or a busy host is: the next launch retries)
-        this.lastCrash = saved.plugin.name;
-        writeJson(SAVE_KEY(i), null);
-      }
+      if (this.slots[i] && this.slots[i].crashed) continue;
+      await this._restoreDeck(i, saved);
     }
   }
 
-  // Before the page goes away (language change…): saves the plugins'
-  // settings, then unloads them. Without it the native host frees them
-  // itself when the worker ends, without saving the last edits.
+  // One deck of restore(). late: tried again after the host was busy
+  async _restoreDeck(i, saved, late = false) {
+    const r = await this._load(i, saved.plugin, saved.state)
+      .catch((e) => ({ ok: false, error: String((e && e.message) || e), code: e && e.code }));
+    if (!r.ok && r.code === 'busy') {
+      // the host is busy (a plugin window — from before a reload — waits
+      // for the user): tried again once a second until it answers, unless
+      // the deck changes meanwhile
+      this._restoreLater.set(i, this.slots[i] || null);
+      return r;
+    }
+    this._restoreLater.delete(i);
+    if (r.ok && saved.mix != null) this.setMix(i, saved.mix);
+    if (!r.ok && r.code === 'crashed') {
+      // it crashed while loading (caught): removed from its deck, not tried
+      // again at every launch (a time-out is: the next launch retries)
+      this.restoreCrashed.push({ deck: i, name: saved.plugin.name });
+      writeJson(SAVE_KEY(i), null);
+    }
+    if (late && typeof this.onRestore === 'function') {
+      try { this.onRestore(i, r); } catch { /* app hook */ }
+    }
+    return r;
+  }
+
+  // Before the page goes away (language change, restart…): saves the
+  // plugins' settings, then unloads them. Without it the native host frees
+  // them itself when the worker ends, without saving the last edits. The
+  // inserts stay on the decks and play dry; init() then restore() bring the
+  // plugins back if the page stays after all.
   async shutdown(ms = 3000) {
     clearInterval(this._bpmTimer);
     this._bpmTimer = null;
@@ -476,6 +596,11 @@ export class VstHost {
     this.available = false;
     try { this.worker.terminate(); } catch { /* already gone */ }
     this.worker = null;
+    this._failAll(codedError('VST host not started', 'stopped'));
+    this._unloadLater.clear();
+    this._restoreLater.clear();
+    // (the native host let go of the rings: attached again by the next load)
+    for (const ring of this._sabs) if (ring) ring.attached = false;
   }
 
   status(deckIdx) {
@@ -491,7 +616,7 @@ export class VstHost {
   _onTick() {
     this._pushBpm();
     // once a second, when the worker is idle: unloads the native host
-    // refused, then: has a plugin crashed or hung?
+    // refused, restores it was too busy for, then: has a plugin crashed or hung?
     if (++this._tick % 5 || this._busy || this._queue.length || this.stuck) return;
     for (const i of this._unloadLater) {
       if (this.slots[i]) {
@@ -500,6 +625,15 @@ export class VstHost {
         this._unloadNative(i);
         return;
       }
+    }
+    for (const [i, slot] of this._restoreLater) {
+      const saved = this.slots[i] === slot ? readJson(SAVE_KEY(i), null) : null;
+      if (!saved || !saved.plugin) {
+        this._restoreLater.delete(i); // another plugin there, or removed, since
+        continue;
+      }
+      this._restoreDeck(i, saved, true);
+      return;
     }
     const decks = [];
     this.slots.forEach((s, i) => { if (s && !s.crashed) decks.push(i); });

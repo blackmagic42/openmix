@@ -1,8 +1,16 @@
 const electron = require('electron');
-const { app, BrowserWindow, dialog, session, Menu, shell } = electron;
+const { app, BrowserWindow, dialog, session, Menu, shell, safeStorage } = electron;
 const path = require('path');
 const fsp = require('fs').promises;
 const { fileURLToPath } = require('url');
+
+// The app is often launched without a living console (shortcut, terminal
+// closed after npm start): writes to stdout/stderr then hit a broken pipe
+// (EPIPE) and each one popped Electron's "JavaScript error in the main
+// process" box. Logs are a debug aid, never worth crashing the main
+// process over, so stream errors are swallowed here once and for all.
+if (process.stdout) process.stdout.on('error', () => {});
+if (process.stderr) process.stderr.on('error', () => {});
 
 const AUDIO_EXT = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.opus', '.webm']);
 
@@ -13,15 +21,24 @@ let win = null;
 // the cues or the SoundCloud session)
 app.setPath('userData', path.join(app.getPath('appData'), 'Turbo Mix'));
 
+// "Delete all my OpenMix data" (⚙, see data-wipe-all): the data folder is
+// emptied HERE, at the launch that follows, before anything reads it and
+// before Chromium opens its own files in it (cookies, Local Storage,
+// caches). Only OpenMix's copy of yt-dlp stays (a program, not data).
+// Something still locked: done again at the next launch.
+wipeDataFolderAtLaunch();
+
 // --- OpenMix's own page ---
 // The only page that gets window.api: src/index.html in the main window.
 // Compared as a file path, case-insensitively (Chromium upper-cases the
 // drive letter). Query and hash are ignored: the language-switch reload
-// stays the same page.
+// stays the same page. loadFile() leaves a '%' of the folder names as it is,
+// and so does Chromium when no two hex digits follow (C:\100% Music →
+// file:///C:/100%%20Music/…): escaped first, or decoding the path throws.
 const APP_PAGE = path.join(__dirname, 'src', 'index.html').toLowerCase();
 function isAppPage(url) {
   try {
-    const u = new URL(String(url || ''));
+    const u = new URL(String(url || '').replace(/%(?![0-9a-f]{2})/gi, '%25'));
     return u.protocol === 'file:' && fileURLToPath(u).toLowerCase() === APP_PAGE;
   } catch {
     return false;
@@ -68,11 +85,9 @@ const devtoolsAllowed = !app.isPackaged || process.env.OPENMIX_DEVTOOLS === '1' 
 // only apply at launch.
 function vstEnabledAtLaunch() {
   if (process.platform !== 'win32') return false; // the native host is Windows-only
-  try {
-    return JSON.parse(require('fs').readFileSync(settingsPath(), 'utf8')).vstEnabled === true;
-  } catch {
-    return false;
-  }
+  // (the settings' backup when the file itself is damaged, see readJsonSafe)
+  const s = readJsonFileSync(settingsPath()) || readJsonFileSync(`${settingsPath()}.bak`);
+  return !!s && s.vstEnabled === true;
 }
 const vstMode = vstEnabledAtLaunch();
 if (vstMode) app.commandLine.appendSwitch('enable-features', 'SharedArrayBuffer');
@@ -216,63 +231,502 @@ function createWindow() {
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null); // also removes the default menu's zoom shortcuts
   await loadSettings();
+  // What older versions left for YouTube (cookies in clear, the old Google
+  // session folder) and plain-text copies a crash left in the temp folder:
+  // encrypted or deleted in the background. yt-dlp runs and the ⚙ account
+  // line wait for it (ytReady).
+  ytReady = ytMigrateLegacy();
   // One-time cleanup (see purgeLegacySession), before the page asks for the
   // SoundCloud accounts. The window never waits more than 5 s for it.
   await Promise.race([purgeLegacySession(), new Promise((resolve) => setTimeout(resolve, 5000))]);
+  scCacheTask(scCacheForgetNames); // once: the usernames older versions wrote in the cache
+  // The caches' rules (see scCacheMaintain, stemsPrune), in the background:
+  // the SoundCloud copies first (track loads wait for it, 10 s at most)
+  scCacheTask(async () => {
+    await scStemsMigrate();
+    await scCacheMaintain({ startup: true });
+  });
+  setTimeout(() => stemsTask(() => stemsPrune()).catch(() => {}), 20000);
   createWindow();
 });
 app.on('window-all-closed', () => app.quit());
 
-// --- Persistent main-side settings (SoundCloud token, client_id) ---
+// --- Sign-ins at rest (SoundCloud tokens, the YouTube cookie jar) ---
+// Encrypted with Electron's safeStorage: DPAPI on Windows (readable by this
+// Windows account only), the Keychain on macOS. That protects a copy of the
+// data folder taken off this PC or read from another Windows account, not
+// malware running as the user. Where it is unavailable (Linux without a
+// keyring), sign-ins are kept in memory for this session only: never
+// written in clear.
+let secretsWarned = false;
+function secretsAvailable() {
+  let ok = false;
+  try {
+    ok = safeStorage.isEncryptionAvailable()
+      && !(process.platform === 'linux' && safeStorage.getSelectedStorageBackend?.() === 'basic_text');
+  } catch {
+    ok = false;
+  }
+  if (!ok && !secretsWarned) {
+    secretsWarned = true;
+    console.warn('[secrets] system encryption unavailable: sign-ins are kept for this session only');
+  }
+  return ok;
+}
+// → base64 text, or null (unavailable: the caller keeps it in memory only)
+function sealSecret(text) {
+  if (!secretsAvailable()) return null;
+  try {
+    return safeStorage.encryptString(String(text)).toString('base64');
+  } catch (err) {
+    console.warn('[secrets] encryption failed:', err && err.message);
+    return null;
+  }
+}
+// Throws when it can't be decrypted here (another PC or Windows account)
+const openSecret = (b64) => safeStorage.decryptString(Buffer.from(String(b64), 'base64'));
+
+// --- The library and settings files: written so that they can't be lost ---
+// turbo-mix-cache.json (analyses, grids, cues, playlists, history) and
+// turbo-settings.json. A write goes to a temporary file next to the real
+// one (a unique name: another OpenMix may be running), flushed to the disk,
+// then renamed over the real file: the disk always holds a whole version,
+// the old one or the new one, never half of one (power cut, crash, full
+// disk, quitting mid-write). One write at a time per file; a write asked
+// for while another one runs waits for it, and only the newest data is then
+// written. The synchronous write of the shutdown (cache-save-sync) never
+// collides with a write in progress: that one sees it is older and drops
+// its copy. Next to each file, a backup (.bak): the library's is the file
+// as it was loaded at launch (known good: it was just read), the settings'
+// is rewritten with every save (it never keeps a removed account's sign-in
+// longer than the file does).
+let wiping = false; // "Delete all my OpenMix data" under way: nothing is written any more
+const jsonStores = new Map(); // file → its write state
+function jsonStore(file) {
+  let st = jsonStores.get(file);
+  if (!st) {
+    // gen: number of the newest data asked for; written: of the newest on
+    // disk; inflight: the write running; unsaved: data whose write failed
+    // (tried again when OpenMix quits); readOnly: the file couldn't be read
+    // at launch, so nothing is written over it during this session
+    st = { file, gen: 0, written: 0, seq: 0, pending: null, inflight: null, running: null, unsaved: null, readOnly: false };
+    jsonStores.set(file, st);
+  }
+  return st;
+}
+const JSON_RENAME_RETRY = new Set(['EPERM', 'EACCES', 'EBUSY']); // Defender, the indexer: a moment
+const jsonTmpName = (st) => `${st.file}.${process.pid}.${++st.seq}.tmp`;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Saves `json` (a string) as `file` → true once it, or newer data, is on
+// disk; false if it couldn't be written. Never rejects.
+function writeJsonAtomic(file, json) {
+  const st = jsonStore(file);
+  if (st.readOnly) return Promise.resolve(false);
+  const gen = ++st.gen;
+  return new Promise((resolve) => {
+    if (st.pending) {
+      st.pending.json = json;
+      st.pending.gen = gen;
+      st.pending.waiters.push(resolve);
+    } else {
+      st.pending = { json, gen, waiters: [resolve] };
+    }
+    if (!st.running) st.running = jsonDrain(st);
+  });
+}
+async function jsonDrain(st) {
+  try {
+    while (st.pending) {
+      const job = st.pending;
+      st.pending = null;
+      st.inflight = job;
+      let ok = false;
+      try {
+        ok = await jsonWriteJob(st, job);
+      } catch (err) {
+        console.warn(`[data] ${path.basename(st.file)} not saved:`, err && (err.code || err.message));
+      }
+      st.inflight = null;
+      if (ok) {
+        if (st.unsaved && st.unsaved.gen <= st.written) st.unsaved = null;
+      } else if (job.gen > st.written) {
+        st.unsaved = { json: job.json, gen: job.gen };
+      }
+      for (const w of job.waiters) w(ok);
+    }
+  } finally {
+    st.running = null;
+  }
+}
+async function jsonWriteJob(st, job) {
+  if (job.gen <= st.written) return true; // newer data already landed (the shutdown write)
+  const tmp = jsonTmpName(st);
+  try {
+    await fsp.mkdir(path.dirname(st.file), { recursive: true });
+    const fh = await fsp.open(tmp, 'w');
+    try {
+      await fh.writeFile(job.json, 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    for (let i = 0; ; i++) {
+      if (job.gen <= st.written) return true;
+      try {
+        // (synchronous: no other write can land between the check and the swap)
+        require('fs').renameSync(tmp, st.file);
+        st.written = job.gen;
+        return true;
+      } catch (err) {
+        if (!JSON_RENAME_RETRY.has(err.code) || i >= 9) throw err;
+        await sleep(50 + 25 * i);
+      }
+    }
+  } finally {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+// Synchronous version (OpenMix closing): the same temporary file and rename.
+// When the rename stays refused, written in place as a last resort: at that
+// point it's that or losing the data.
+function writeJsonAtomicSync(file, json) {
+  const st = jsonStore(file);
+  if (st.readOnly) return false;
+  const fs = require('fs');
+  const gen = ++st.gen;
+  const tmp = jsonTmpName(st);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, json, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    for (let i = 0; ; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        break;
+      } catch (err) {
+        if (JSON_RENAME_RETRY.has(err.code) && i < 9) {
+          sleepSync(50);
+          continue;
+        }
+        fs.writeFileSync(file, json, 'utf8');
+        break;
+      }
+    }
+    st.written = Math.max(st.written, gen);
+    if (st.unsaved && st.unsaved.gen <= st.written) st.unsaved = null;
+    return true;
+  } catch (err) {
+    console.warn(`[data] ${path.basename(file)} not saved:`, err && (err.code || err.message));
+    return false;
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* already gone */ }
+  }
+}
+// Every write asked for so far has ended (written or failed)
+async function jsonStoresIdle() {
+  for (;;) {
+    const busy = [...jsonStores.values()].map((st) => st.running).filter(Boolean);
+    if (!busy.length) return;
+    await Promise.all(busy); // (a backup chained on one of them is queued by then)
+  }
+}
+// OpenMix quitting: the newest data of each file not on disk yet (a write
+// cut short, or one that failed) gets one synchronous try
+function jsonFlushNow() {
+  for (const st of jsonStores.values()) {
+    const last = [st.pending, st.inflight, st.unsaved].filter((j) => j && j.gen > st.written)
+      .sort((a, b) => b.gen - a.gen)[0];
+    if (last) writeJsonAtomicSync(st.file, last.json);
+  }
+}
+
+// A JSON object, or null (not JSON, or not an object)
+function parseJsonObject(text) {
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+// (a function declaration: vstEnabledAtLaunch, at the top, uses it)
+function readJsonFileSync(file) {
+  try {
+    return parseJsonObject(require('fs').readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+// → { text } or { code } (ENOENT: no such file). Other errors (a scanner or
+// the indexer holding it) are tried again for about 2 s.
+async function readTextRetry(file) {
+  for (let i = 0; ; i++) {
+    try {
+      return { text: await fsp.readFile(file, 'utf8') };
+    } catch (err) {
+      const code = (err && err.code) || 'EIO';
+      if (code === 'ENOENT' || i >= 4) return { code };
+      await sleep(200 * (i + 1));
+    }
+  }
+}
+// A damaged file is renamed <name>.corrupt-<date>.json, never written over;
+// the 3 newest are kept. → its new path, or null if it couldn't be moved.
+async function jsonSetAside(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file, '.json');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').replace(/\..*$/, '');
+  const target = path.join(dir, `${base}.corrupt-${stamp}.json`);
+  for (let i = 0; ; i++) {
+    try {
+      await fsp.rename(file, target);
+      break;
+    } catch (err) {
+      if (!JSON_RENAME_RETRY.has(err && err.code) || i >= 9) return null;
+      await sleep(100);
+    }
+  }
+  console.warn(`[data] ${path.basename(file)} was damaged: kept as ${path.basename(target)}`);
+  try {
+    const old = (await fsp.readdir(dir)).filter((n) => n.startsWith(`${base}.corrupt-`) && n.endsWith('.json'))
+      .sort().reverse().slice(3);
+    for (const n of old) await fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+  } catch { /* nothing to tidy */ }
+  return target;
+}
+// Temporary files left by a write that was cut short (an OpenMix still
+// running keeps its own, unless they are a day old)
+async function jsonSweepTemp(file) {
+  const dir = path.dirname(file);
+  const base = `${path.basename(file)}.`;
+  let names = [];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    if (!n.startsWith(base) || !n.endsWith('.tmp')) continue;
+    const m = /\.(\d+)\.\d+\.tmp$/.exec(n);
+    const pid = m ? Number(m[1]) : 0;
+    const p = path.join(dir, n);
+    if (pid === process.pid) continue;
+    if (pid && processAlive(pid)) {
+      const st = await fsp.stat(p).catch(() => null);
+      if (!st || Date.now() - st.mtimeMs < 86400e3) continue;
+    }
+    await fsp.rm(p, { force: true }).catch(() => {});
+  }
+}
+// Reads one of those files → { data, status, text?, aside?, backupAt? }:
+//  - 'ok': the file as it is (text: its content);
+//  - 'missing': no file yet (first launch): an empty object;
+//  - 'restored': the file was damaged or gone, its backup is used (aside:
+//    where the damaged file was put, backupAt: the backup's date);
+//  - 'corrupt': damaged with no usable backup: kept aside too, and OpenMix
+//    starts from an empty object;
+//  - 'unreadable': there, but it can't be read now (another program holds
+//    it): the backup is used if there is one, and nothing is written over
+//    that file during this session — it never gets replaced by less.
+async function readJsonSafe(file) {
+  await jsonSweepTemp(file);
+  const main = await readTextRetry(file);
+  const data = main.text !== undefined ? parseJsonObject(main.text) : null;
+  if (data) return { data, status: 'ok', text: main.text };
+  const bakFile = `${file}.bak`;
+  const bak = await readTextRetry(bakFile);
+  const bakData = bak.text !== undefined ? parseJsonObject(bak.text) : null;
+  const backupAt = bakData ? await fsp.stat(bakFile).then((s) => s.mtimeMs, () => null) : null;
+  if (main.code === 'ENOENT') {
+    if (!bakData) return { data: {}, status: 'missing' };
+    console.warn(`[data] ${path.basename(file)} is missing: its backup is used`);
+    return { data: bakData, status: 'restored', backupAt };
+  }
+  const aside = main.code ? null : await jsonSetAside(file);
+  if (!aside) {
+    jsonStore(file).readOnly = true;
+    console.warn(`[data] ${path.basename(file)} can't be read now (${main.code || 'locked'}): it won't be written this session`);
+    return { data: bakData || {}, status: 'unreadable', backupAt };
+  }
+  return bakData ? { data: bakData, status: 'restored', aside, backupAt } : { data: {}, status: 'corrupt', aside };
+}
+
+// --- Persistent main-side settings (SoundCloud accounts, client_id…) ---
 // (a function declaration: vstEnabledAtLaunch, at the top, reads it too)
 function settingsPath() {
   return path.join(app.getPath('userData'), 'turbo-settings.json');
 }
 let settings = {};
+// Nothing is written before the file has been read: a request served in
+// the meantime (a guest's search reaches the LAN server, which starts on
+// its own) would otherwise replace every setting with the empty startup state
+let settingsLoaded = false;
 async function loadSettings() {
-  try {
-    settings = JSON.parse(await fsp.readFile(settingsPath(), 'utf8'));
-  } catch {
-    settings = {};
+  const r = await readJsonSafe(settingsPath());
+  settings = r.data;
+  const converted = scLoadAccounts(); // never throws
+  settingsLoaded = true;
+  // Taken from the backup: written back at once. Otherwise the backup is
+  // brought up to date if a crash left it behind the file.
+  if (converted || r.status === 'restored' || r.status === 'corrupt') {
+    await saveSettings();
+  } else if (r.status === 'ok') {
+    const bak = await fsp.readFile(`${settingsPath()}.bak`, 'utf8').catch(() => null);
+    if (bak !== r.text) writeJsonAtomic(`${settingsPath()}.bak`, r.text);
   }
 }
-async function saveSettings() {
+// → true once saved (the file, then its backup with the same content).
+// Unawaited calls are fine: writes never overlap (see writeJsonAtomic).
+function saveSettings() {
+  if (!settingsLoaded || wiping) return Promise.resolve(false);
+  let json;
   try {
-    // Backward-compat mirror: an older version of the app only knows
-    // settings.scToken — account 0's token is mirrored there on every
-    // save so that a rollback doesn't lose the session
-    if (Array.isArray(settings.scAccounts)) {
-      settings.scToken = (settings.scAccounts[0] && settings.scAccounts[0].token) || null;
-    }
-    await fsp.writeFile(settingsPath(), JSON.stringify(settings));
-  } catch { /* non-blocking */ }
+    json = JSON.stringify(settingsForDisk());
+  } catch {
+    return Promise.resolve(false);
+  }
+  return writeJsonAtomic(settingsPath(), json)
+    .then((ok) => ok && writeJsonAtomic(`${settingsPath()}.bak`, json));
+}
+// What goes to disk: a copy of the settings where each SoundCloud token is
+// encrypted (tokenEnc), never in clear. The account objects in memory are
+// left as they are (requests in flight hold them).
+function settingsForDisk() {
+  const out = { ...settings };
+  delete out.scToken; // older versions' plain-text copy of the first token
+  if (Array.isArray(settings.scAccounts)) {
+    out.scAccounts = settings.scAccounts.map((a) => {
+      const o = { id: a.id, name: a.name ?? null };
+      if (a.owner) o.owner = true;
+      if (a.fromCookie) o.fromCookie = true;
+      const enc = a.token ? sealSecret(a.token) : scSealed.get(a);
+      if (enc) o.tokenEnc = enc;
+      return o;
+    });
+  }
+  return out;
 }
 
 // Connected SoundCloud accounts (b2b: mine + my buddy's), each with ITS
-// OWN token. Lazy migration from the old single-account scToken setting
-// — the guard tests the PRESENCE of the array (even empty), never
-// scToken: otherwise the backward-compat mirror above would rerun the
-// migration in a loop and resurrect deleted accounts.
-function scAccounts() {
+// OWN token. Saved as { id, name, owner?, fromCookie?, tokenEnc }; in
+// memory the same objects carry `token` in clear (every request reads it),
+// which is never written.
+//  - id: random and stable. Saved references (playlists, history, the
+//    deck session) name their account by it, never by its position.
+//  - owner: the DJ's own account — the first one connected on this PC, or
+//    the one marked "This is my account" (sc-set-owner) — the only one ever
+//    used in place of another (see scAcctFor).
+// Loading converts what older versions saved (tokens in clear, the scToken
+// copy of the first one, the single-account scToken setting): the save
+// that follows writes them encrypted. An account whose token can't be
+// decrypted here stays listed, without its token ("⚠ Reconnect").
+const scSealed = new WeakMap(); // account → its tokenEnc, while encryption is unavailable (kept as it is)
+const newAccountId = () => require('crypto').randomUUID();
+function scLoadAccounts() {
+  let dirty = false;
+  // The guard tests the PRESENCE of the array (even empty), never scToken:
+  // a deleted account must never come back
   if (!Array.isArray(settings.scAccounts)) {
-    settings.scAccounts = settings.scToken
-      ? [{ name: null, token: settings.scToken, fromCookie: true }]
-      : [];
+    const legacy = typeof settings.scToken === 'string' && settings.scToken ? settings.scToken : null;
+    settings.scAccounts = legacy ? [{ name: null, token: legacy, fromCookie: true }] : [];
     // The historical token came from the default session's cookie: the
     // migration counts as adoption, that cookie will never be read again
-    if (settings.scToken) settings.scCookieMigrated = true;
-    saveSettings();
+    if (legacy) settings.scCookieMigrated = true;
+    dirty = !!legacy;
   }
+  if ('scToken' in settings) {
+    delete settings.scToken;
+    dirty = true;
+  }
+  // First launch with ids: the first account becomes the owner, and the
+  // positions older references used are frozen (see scAcctByRef)
+  const first = !Array.isArray(settings.scLegacyIds);
+  settings.scAccounts = settings.scAccounts.filter((a) => a && typeof a === 'object').map((a, i) => {
+    const acct = {
+      id: typeof a.id === 'string' && a.id ? a.id : newAccountId(),
+      name: typeof a.name === 'string' ? a.name : null,
+      token: null
+    };
+    if (a.owner === true || (first && i === 0)) acct.owner = true;
+    if (a.fromCookie) acct.fromCookie = true;
+    if (acct.id !== a.id || acct.owner !== a.owner) dirty = true;
+    if (typeof a.token === 'string' && a.token) {
+      acct.token = a.token; // in clear (older version): encrypted by the next save
+      dirty = true;
+    } else if (typeof a.tokenEnc === 'string' && a.tokenEnc) {
+      if (!secretsAvailable()) {
+        scSealed.set(acct, a.tokenEnc); // maybe readable at the next launch: kept
+      } else {
+        try {
+          acct.token = openSecret(a.tokenEnc);
+        } catch {
+          console.warn('[soundcloud] a saved sign-in can\'t be decrypted on this PC: reconnect that account');
+          dirty = true; // never readable here: dropped
+        }
+      }
+    }
+    return acct;
+  });
+  if (first) {
+    settings.scLegacyIds = settings.scAccounts.map((a) => a.id);
+    dirty = true;
+  }
+  return dirty;
+}
+function scAccounts() {
+  if (!Array.isArray(settings.scAccounts)) settings.scAccounts = []; // (replaced by loadSettings)
   return settings.scAccounts;
 }
-
-// Account to use for a request: the requested one if it still has a token,
-// otherwise the first valid account, otherwise null (anonymous client_id request)
-function scAcctOrDefault(accountIdx) {
+// A new account (sign-in): the owner when it's the first one on this PC.
+// Once the owner's account is removed, none is: the page then asks at the
+// next sign-in whether that account is the DJ's own; and whenever another
+// account is added, whether it is the DJ's own instead (sc-login,
+// sc-set-owner) — a friend who signed in first never stays the owner
+// unnoticed.
+function scNewAccount(name, token, extra = {}) {
   const accounts = scAccounts();
-  const acct = accountIdx != null ? accounts[accountIdx] : null;
-  if (acct && acct.token) return acct;
-  return accounts.find(a => a.token) || null;
+  const acct = { id: newAccountId(), name, token, ...extra };
+  if (!accounts.length) acct.owner = true;
+  accounts.push(acct);
+  return acct;
+}
+// What the page gets: never a token
+const scAccountList = () => scAccounts().map((a) => ({ id: a.id, name: a.name, expired: !a.token, owner: !!a.owner }));
+
+// The account the page names: its id (saved references), its position in
+// the list (the views on screen, rebuilt whenever the list changes), or
+// 'legacy:<n>' for a reference saved before accounts had ids — mapped
+// through the order they had at the first launch with ids, which no
+// removal shifts. null: unknown (removed since) or none named.
+function scAcctByRef(ref) {
+  const accounts = scAccounts();
+  if (typeof ref === 'string' && ref) {
+    const m = /^legacy:(\d{1,3})$/.exec(ref);
+    const id = m ? (Array.isArray(settings.scLegacyIds) ? settings.scLegacyIds[Number(m[1])] : null) : ref;
+    return (id && accounts.find((a) => a.id === id)) || null;
+  }
+  if (Number.isInteger(ref) && ref >= 0) return accounts[ref] || null;
+  return null;
+}
+// Account to use for a request: the one named, while it has a token —
+// never another one in its place (a friend's account is never used for
+// someone else's requests: expired, it's an anonymous request, and the page
+// offers to reconnect it). Nothing named, or an account removed since: the
+// PC owner's account, if signed in. null = anonymous (public client_id).
+function scAcctFor(ref) {
+  const named = scAcctByRef(ref);
+  if (named) return named.token ? named : null;
+  const owner = scAccounts().find((a) => a.owner);
+  return owner && owner.token ? owner : null;
 }
 
 ipcMain.handle('pick-folder', async () => {
@@ -307,9 +761,16 @@ ipcMain.handle('pick-samples', async () => {
   return r.canceled ? [] : r.filePaths;
 });
 
-async function walk(dir, out, depth = 0) {
-  if (depth > 6) return;
-  if (out.length > 4000) return; // cap: a drive root must not drown the app
+// st.truncated: folders were left out (too deep, or the cap was reached) —
+// the page says so instead of showing part of the folder as if it were all
+const SCAN_MAX_FILES = 4000;
+const SCAN_MAX_DEPTH = 6;
+async function walk(dir, out, depth = 0, st = {}) {
+  // cap: a drive root must not drown the app
+  if (depth > SCAN_MAX_DEPTH || out.length > SCAN_MAX_FILES) {
+    st.truncated = true;
+    return;
+  }
   // At a drive ROOT we do NOT recurse (hours of scanning): folder
   // navigation lets the user go and find the music
   if (depth === 0 && /^[A-Za-z]:[\\/]?$/.test(dir)) {
@@ -339,7 +800,7 @@ async function walk(dir, out, depth = 0) {
   for (const e of entries) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) {
-      await walk(p, out, depth + 1);
+      await walk(p, out, depth + 1, st);
     } else if (AUDIO_EXT.has(path.extname(e.name).toLowerCase())) {
       try {
         const st = await fsp.stat(p);
@@ -354,11 +815,13 @@ async function walk(dir, out, depth = 0) {
   }
 }
 
+// → { files, truncated, max } (truncated: see walk)
 ipcMain.handle('scan-folder', async (_e, dir) => {
   const out = [];
-  await walk(dir, out);
+  const st = { truncated: false };
+  await walk(dir, out, 0, st);
   out.sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' }));
-  return out;
+  return { files: out, truncated: st.truncated, max: SCAN_MAX_FILES };
 });
 
 // --- What the page may read from disk (read-file, read-cover) ---
@@ -446,33 +909,88 @@ ipcMain.handle('read-cover', async (_e, src) => {
 });
 
 const cachePath = () => path.join(app.getPath('userData'), 'turbo-mix-cache.json');
+// What ⚙ Privacy & data shows about the library (counted at load and at every save)
+let cacheStats = { entries: 0, history: 0 };
+function noteCacheStats(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  let entries = 0;
+  for (const k in obj) if (!k.startsWith('__')) entries++;
+  cacheStats = { entries, history: Array.isArray(obj.__history) ? obj.__history.length : 0 };
+}
 
+// The library, plus what happened when it couldn't be read as it is
+// (__loadError: { status, aside, backupAt }, see readJsonSafe): the page
+// tells the DJ, and never saves that field back
+let cacheBackedUp = false;
 ipcMain.handle('cache-load', async () => {
-  try {
-    return JSON.parse(await fsp.readFile(cachePath(), 'utf8'));
-  } catch {
-    return {};
+  const r = await readJsonSafe(cachePath());
+  const data = r.data;
+  delete data.__loadError;
+  noteCacheStats(data);
+  // The file just read is known good: it becomes the backup, once per launch
+  if (r.status === 'ok' && !cacheBackedUp) {
+    cacheBackedUp = true;
+    writeJsonAtomic(`${cachePath()}.bak`, r.text);
   }
+  if (r.status !== 'ok' && r.status !== 'missing') {
+    data.__loadError = { status: r.status, aside: r.aside ? path.basename(r.aside) : null, backupAt: r.backupAt || null };
+  }
+  return data;
 });
 
-ipcMain.handle('cache-save', async (_e, obj) => {
+// Saved through writeJsonAtomic: one write at a time, never half a file.
+// opts.backup: the backup gets the same content (the history was cleared:
+// the old entries mustn't stay in it). app-restart waits for the writes,
+// and no new one starts once it runs: app.exit would cut it mid-write.
+let restarting = false; // set by app-restart
+ipcMain.handle('cache-save', (_e, obj, opts) => {
+  // null: not now — OpenMix restarts (the page saved the library just
+  // before) or its data is being deleted; false: the write failed
+  if (restarting || wiping) return null;
+  if (jsonStore(cachePath()).readOnly) return false;
+  let json;
   try {
-    await fsp.writeFile(cachePath(), JSON.stringify(obj));
-    return true;
+    json = JSON.stringify(obj);
   } catch {
     return false;
   }
+  noteCacheStats(obj);
+  const done = writeJsonAtomic(cachePath(), json);
+  if (!opts || opts.backup !== true) return done;
+  return done.then((ok) => ok && writeJsonAtomic(`${cachePath()}.bak`, json));
 });
 
 // SYNCHRONOUS version for app shutdown: blocks until written to disk —
-// quitting can no longer cut off a beatgrid save mid-flight
-ipcMain.on('cache-save-sync', (e, obj) => {
+// quitting can no longer cut off a beatgrid save mid-flight. A cache-save
+// write still running is older: it drops its copy.
+ipcMain.on('cache-save-sync', (e, obj, opts) => {
+  if (wiping) {
+    e.returnValue = false;
+    return;
+  }
   try {
-    require('fs').writeFileSync(cachePath(), JSON.stringify(obj));
-    e.returnValue = true;
+    const json = JSON.stringify(obj);
+    noteCacheStats(obj);
+    let ok = writeJsonAtomicSync(cachePath(), json);
+    if (ok && opts && opts.backup === true) ok = writeJsonAtomicSync(`${cachePath()}.bak`, json);
+    e.returnValue = ok;
   } catch {
     e.returnValue = false;
   }
+});
+
+// Quitting while a write still runs (a save of the last second, a settings
+// change): OpenMix waits for it, 5 s at most, then quits; what is still not
+// on disk then gets a last synchronous try
+let quitAfterWrites = false;
+app.on('before-quit', (e) => {
+  if (quitAfterWrites || ![...jsonStores.values()].some((st) => st.running)) return;
+  e.preventDefault();
+  quitAfterWrites = true;
+  Promise.race([jsonStoresIdle(), sleep(5000)]).finally(() => app.quit());
+});
+app.on('will-quit', () => {
+  if (!wiping) jsonFlushNow();
 });
 
 // --- Rekordbox grids: reading ANLZ files (format documented by reverse
@@ -732,11 +1250,14 @@ function guestRecord(v, addr, local) {
   cur.votes++;
   // Request coming from the SOUNDCLOUD SEARCH: keep the link and
   // the cover art — the DJ loads the track in one click even if
-  // it isn't in their library
+  // it isn't in their library. The first link wins: a later vote
+  // never points a request at another track, and a cover only
+  // comes with the link that was kept (a library vote followed by
+  // a SoundCloud one still gains both).
   const url = guestLink(v.url, SC_PAGE_RE);
-  const art = guestLink(v.art, SC_ART_RE);
-  if (url) cur.url = url;
-  if (art) cur.art = art;
+  if (url && !cur.url) cur.url = url;
+  const art = url && url === cur.url ? guestLink(v.art, SC_ART_RE) : null;
+  if (art && !cur.art) cur.art = art;
   return true;
 }
 
@@ -1122,6 +1643,37 @@ async function remoteInfo() {
   };
 }
 
+// Loopback IPv6 twin of the server (::1), same handler and same checks:
+// "localhost" may resolve to ::1 first, and clients without happy eyeballs
+// (Python requests, PowerShell…) would wait for that refused attempt on
+// every new connection before trying 127.0.0.1. Never reachable from the
+// network. Started once the IPv4 port is ours; any failure (IPv6 turned
+// off: EADDRNOTAVAIL…) is ignored, those clients then use 127.0.0.1.
+let remoteServer6 = null;
+function startRemoteLoopback6() {
+  if (remoteServer6) return;
+  const server = require('http').createServer(remoteHandle);
+  server.requestTimeout = 15000;
+  server.headersTimeout = 15000;
+  remoteServer6 = server;
+  let up = false;
+  let tries = 0;
+  server.on('listening', () => { up = true; });
+  server.on('error', (err) => {
+    if (up) return;
+    // The port can stay busy for a moment when OpenMix restarts itself
+    if (err && err.code === 'EADDRINUSE' && ++tries < 3) {
+      setTimeout(() => {
+        server.close();
+        server.listen(REMOTE_PORT, '::1');
+      }, 1500);
+      return;
+    }
+    remoteServer6 = null;
+  });
+  server.listen(REMOTE_PORT, '::1');
+}
+
 function startRemoteServer() {
   if (remoteServer) return remoteReady;
   const http = require('http');
@@ -1137,6 +1689,7 @@ function startRemoteServer() {
     server.on('listening', () => {
       remoteListening = true;
       remoteError = null;
+      startRemoteLoopback6();
       resolve(true);
     });
     server.on('error', (err) => {
@@ -1163,6 +1716,7 @@ function startRemoteServer() {
   });
   // IPv4 only: phones and the Android app use the IPv4 address shown in
   // the app, and the console stays off the PC's public IPv6 addresses
+  // (IPv6 only on ::1, see startRemoteLoopback6)
   server.listen(REMOTE_PORT, '0.0.0.0');
   return remoteReady;
 }
@@ -1296,22 +1850,131 @@ ipcMain.handle('stems-info', async () => {
   return { ok: !!py, cuda: !!(py && demucsCuda) };
 });
 
-ipcMain.handle('stems-separate', async (_e, trackPath) => {
-  const { spawn } = require('child_process');
-  const crypto = require('crypto');
-  const fs = require('fs');
+// --- The stems cache ---
+// One folder per track: stems\<hash>\{vocals,drums,bass,other}.wav (hash:
+// from the track's path). The stems of a SoundCloud track (made from its
+// copy in the SoundCloud cache) go to sc-cache\stems\<hash> instead and
+// leave with that copy (see scCacheMaintain): Go+ tracks' at the end of the
+// session. source.json in each folder: the size and date of the file the
+// stems were made from — a set that no longer matches its file is never
+// served, it is made again — and when the set was last used. Size cap (⚙,
+// 10 GB by default): the sets used least recently go first, at launch and
+// after each new separation. Empty or half-made folders are removed.
+const STEM_NAMES = ['vocals', 'drums', 'bass', 'other'];
+const STEMS_DEFAULT_GB = 10;
+const STEMS_RECENT_MS = 2 * 3600e3; // used this recently: never removed to make room (a deck may hold it)
+const stemsRoot = () => path.join(app.getPath('userData'), 'stems');
+const scStemsRoot = () => path.join(scCacheDir(), 'stems');
+const stemsHash = (p) => require('crypto').createHash('md5').update(String(p)).digest('hex').slice(0, 12);
+function stemsCapBytes() {
+  const gb = Number(settings.stemsCacheGB);
+  return (Number.isFinite(gb) && gb > 0 ? gb : STEMS_DEFAULT_GB) * 1024 ** 3;
+}
+const stemsRuns = new Map(); // folder → the separation filling it
+const stemsUsed = new Map(); // folder → last use in this session
+const stemsChildren = new Set(); // Demucs processes running
+
+// Was the set made from the file as it is now? Same size and date — FAT32
+// USB sticks keep dates to 2 s, and shift them by an hour when daylight
+// saving time starts or ends
+function stemsSourceMatches(src, st) {
+  if (!src || src.size !== st.size) return false;
+  const d = Math.abs(Number(src.mtimeMs) - st.mtimeMs);
+  return d <= 2000 || Math.abs(d - 3600e3) <= 2000;
+}
+// Length of a WAV file, from its header — or null
+async function wavDuration(file) {
+  let fh = null;
   try {
-    const hash = crypto.createHash('md5').update(trackPath).digest('hex').slice(0, 12);
-    const outRoot = path.join(app.getPath('userData'), 'stems');
-    const finalDir = path.join(outRoot, hash);
-    const names = ['vocals', 'drums', 'bass', 'other'];
-    const stems = {};
-    let allCached = true;
-    for (const n of names) {
-      stems[n] = path.join(finalDir, `${n}.wav`);
-      if (!fs.existsSync(stems[n])) allCached = false;
+    fh = await fsp.open(file, 'r');
+    const b = Buffer.alloc(4096);
+    const { bytesRead } = await fh.read(b, 0, b.length, 0);
+    if (bytesRead < 12 || b.toString('ascii', 0, 4) !== 'RIFF' || b.toString('ascii', 8, 12) !== 'WAVE') return null;
+    let rate = 0;
+    for (let off = 12; off + 8 <= bytesRead;) {
+      const id = b.toString('ascii', off, off + 4);
+      const size = b.readUInt32LE(off + 4);
+      if (id === 'fmt ' && off + 20 <= bytesRead) rate = b.readUInt32LE(off + 16); // bytes per second
+      if (id === 'data') return rate > 0 ? size / rate : null;
+      off += 8 + size + (size & 1);
     }
-    if (allCached) return { ok: true, stems };
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+// Length of an audio file from its headers and tags only — never a scan of
+// the whole file: this runs in the main process, next to the LAN server —
+// or null (unknown: e.g. OpenMix's own recordings)
+async function mediaDuration(file) {
+  try {
+    const mm = await import('music-metadata'); // ESM package: dynamic import
+    const meta = await mm.parseFile(file, { duration: false, skipCovers: true });
+    const d = meta && meta.format && meta.format.duration;
+    return Number.isFinite(d) && d > 0 ? d : null;
+  } catch {
+    return null;
+  }
+}
+function stemsNoteUse(dir, src) {
+  const now = Date.now();
+  stemsUsed.set(dir, now);
+  fsp.writeFile(path.join(dir, 'source.json'), JSON.stringify({ ...src, used: now })).catch(() => {});
+}
+// The set in `dir` can be served for `file` (stat: st): complete, and made
+// from the file as it is now. A set from an older version has no
+// source.json: its length is checked once against the file's (a 30 s
+// SoundCloud preview's stems for the full track, another version of the
+// file…), then it gets one.
+async function stemsCacheValid(dir, stems, file, st) {
+  for (const n of STEM_NAMES) {
+    try {
+      await fsp.access(stems[n]);
+    } catch {
+      return false;
+    }
+  }
+  let src = null;
+  try {
+    src = parseJsonObject(await fsp.readFile(path.join(dir, 'source.json'), 'utf8'));
+  } catch { /* an older set */ }
+  if (src && src.size != null) {
+    if (!stemsSourceMatches(src, st)) return false;
+  } else {
+    const [have, want] = await Promise.all([wavDuration(stems.vocals), mediaDuration(file)]);
+    if (have && want && Math.abs(have - want) > Math.max(3, want * 0.03)) return false;
+    src = { size: st.size, mtimeMs: st.mtimeMs, duration: want || have || null, at: Date.now() };
+  }
+  stemsNoteUse(dir, src);
+  return true;
+}
+
+ipcMain.handle('stems-separate', (_e, trackPath) => {
+  const file = readablePath(trackPath);
+  if (!file) return { ok: false, error: 'This file can’t be separated' };
+  // (the folder is named from the path as the page gives it: the name
+  // older versions used)
+  const root = isInside(scCacheDir(), file) ? scStemsRoot() : stemsRoot();
+  const hash = stemsHash(trackPath);
+  const finalDir = path.join(root, hash);
+  // the same track asked for twice (two decks): one separation
+  if (stemsRuns.has(finalDir)) return stemsRuns.get(finalDir);
+  const job = stemsSeparate(file, root, hash, finalDir).finally(() => stemsRuns.delete(finalDir));
+  stemsRuns.set(finalDir, job);
+  return job;
+});
+
+async function stemsSeparate(file, root, hash, finalDir) {
+  const { spawn } = require('child_process');
+  try {
+    const st = await fsp.stat(file);
+    const stems = {};
+    for (const n of STEM_NAMES) stems[n] = path.join(finalDir, `${n}.wav`);
+    if (await stemsCacheValid(finalDir, stems, file, st)) return { ok: true, stems };
+    // a stale or half-made set is never served: it goes, and is made again
+    await fsp.rm(finalDir, { recursive: true, force: true });
 
     const py = await findDemucsPython();
     if (!py) {
@@ -1320,24 +1983,25 @@ ipcMain.handle('stems-separate', async (_e, trackPath) => {
         error: 'Demucs not found — install it with “py -m pip install demucs” then try again'
       };
     }
-    await fsp.mkdir(finalDir, { recursive: true });
-    const tmpOut = path.join(outRoot, `tmp-${hash}`);
+    await fsp.mkdir(root, { recursive: true });
+    const tmpOut = path.join(root, `tmp-${hash}`);
     await fsp.rm(tmpOut, { recursive: true, force: true });
     const result = await new Promise((resolve) => {
       // Forced UTF-8: a title with "—" or "ä" crashed Demucs's console
       // output on Windows (cp1252 encoding)
-      const p = spawn(py, ['-m', 'demucs', '-n', 'htdemucs', '-o', tmpOut, trackPath], {
+      const p = spawn(py, ['-m', 'demucs', '-n', 'htdemucs', '-o', tmpOut, file], {
         windowsHide: true,
         env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
       });
+      stemsChildren.add(p);
       // LOW PRIORITY: Demucs must NEVER steal CPU from the playing audio —
       // otherwise the sound crackles and the controller responds seconds
       // late during separation
       try { require('os').setPriority(p.pid, 19); } catch { /* already dead */ }
       let err = '';
       p.stderr.on('data', (d) => { err = (err + d).slice(-4000); });
-      p.on('error', () => resolve({ code: -1, err: 'python not found' }));
-      p.on('close', (code) => resolve({ code, err }));
+      p.on('error', () => { stemsChildren.delete(p); resolve({ code: -1, err: 'python not found' }); });
+      p.on('close', (code) => { stemsChildren.delete(p); resolve({ code, err }); });
     });
     if (result.code !== 0) {
       const last = String(result.err || '').trim().split(/\r?\n/).filter(Boolean).pop() || '';
@@ -1347,20 +2011,124 @@ ipcMain.handle('stems-separate', async (_e, trackPath) => {
       if (result.code === -1) { demucsPy = null; delete settings.demucsPython; }
       return { ok: false, error: `Demucs failed${last ? ` — ${last.slice(0, 140)}` : ''}` };
     }
+    if (wiping) throw new Error('cancelled');
     // Output folder: Demucs names it after the file — take the one it
     // actually created (no guessing about dots/accents)
     const modelDir = path.join(tmpOut, 'htdemucs');
     const sub = (await fsp.readdir(modelDir).catch(() => []))[0];
-    const src = sub ? path.join(modelDir, sub) : path.join(modelDir, path.parse(trackPath).name);
-    for (const n of names) {
-      await fsp.copyFile(path.join(src, `${n}.wav`), stems[n]);
+    const src = sub ? path.join(modelDir, sub) : path.join(modelDir, path.parse(file).name);
+    // The set's folder only exists once the stems are there: a failed run
+    // leaves nothing behind
+    await fsp.mkdir(finalDir, { recursive: true });
+    for (const n of STEM_NAMES) {
+      // same folder tree: moved, not copied (4 × 50 MB written once)
+      const from = path.join(src, `${n}.wav`);
+      await fsp.rename(from, stems[n]).catch(() => fsp.copyFile(from, stems[n]));
     }
     await fsp.rm(tmpOut, { recursive: true, force: true });
+    stemsNoteUse(finalDir, { size: st.size, mtimeMs: st.mtimeMs, duration: await wavDuration(stems.vocals), at: Date.now() });
+    stemsPruneSoon();
     return { ok: true, stems };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
-});
+}
+
+// The complete sets under a stems folder → [{ dir, bytes, used }]. With
+// tidy, what is useless goes on the way: empty or half-made folders, and
+// the temporary folders of runs that crashed.
+async function stemsScan(root, tidy = true) {
+  const out = [];
+  let names = [];
+  try {
+    names = await fsp.readdir(root, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  const drop = (dir) => (tidy ? fsp.rm(dir, { recursive: true, force: true }).catch(() => {}) : null);
+  for (const d of names) {
+    if (!d.isDirectory()) continue;
+    const dir = path.join(root, d.name);
+    const tmp = /^tmp-([0-9a-f]{12})$/.exec(d.name);
+    if (tmp) {
+      if (!stemsRuns.has(path.join(root, tmp[1]))) await drop(dir);
+      continue;
+    }
+    if (!/^[0-9a-f]{12}$/.test(d.name) || stemsRuns.has(dir)) continue;
+    let bytes = 0;
+    let made = 0;
+    let complete = true;
+    for (const n of STEM_NAMES) {
+      try {
+        const s = await fsp.stat(path.join(dir, `${n}.wav`));
+        bytes += s.size;
+        made = Math.max(made, s.mtimeMs);
+      } catch {
+        complete = false;
+      }
+    }
+    if (!complete) {
+      await drop(dir);
+      continue;
+    }
+    let used = Math.max(made, stemsUsed.get(dir) || 0);
+    try {
+      const src = parseJsonObject(await fsp.readFile(path.join(dir, 'source.json'), 'utf8'));
+      if (src) used = Math.max(used, Number(src.used) || 0);
+    } catch { /* an older set: its date */ }
+    out.push({ dir, bytes, used });
+  }
+  return out;
+}
+// Brings the stems (local files' and SoundCloud's) under `cap` bytes, the
+// sets used least recently first → { bytes (left), sets, freed }. keepRecent:
+// a set used in the last hours stays (the explicit "Clear" removes it too).
+async function stemsPrune(cap = stemsCapBytes(), keepRecent = true) {
+  const now = Date.now();
+  const sets = [...await stemsScan(stemsRoot()), ...await stemsScan(scStemsRoot())];
+  let bytes = sets.reduce((a, s) => a + s.bytes, 0);
+  let left = sets.length;
+  let freed = 0;
+  sets.sort((a, b) => a.used - b.used);
+  for (const s of sets) {
+    if (bytes <= cap) break;
+    if (stemsRuns.has(s.dir) || (keepRecent && now - Math.max(s.used, stemsUsed.get(s.dir) || 0) < STEMS_RECENT_MS)) continue;
+    try {
+      await fsp.rm(s.dir, { recursive: true, force: true });
+      bytes -= s.bytes;
+      freed += s.bytes;
+      left--;
+      stemsUsed.delete(s.dir);
+    } catch { /* in use: next time */ }
+  }
+  return { bytes, sets: left, freed };
+}
+// One cleanup at a time; after a separation, a few seconds later
+let stemsJobs = Promise.resolve();
+function stemsTask(fn) {
+  const job = stemsJobs.then(fn);
+  stemsJobs = job.catch((err) => console.warn('[stems] cache cleanup:', err && err.message));
+  return job;
+}
+let stemsPruneTimer = null;
+function stemsPruneSoon() {
+  clearTimeout(stemsPruneTimer);
+  stemsPruneTimer = setTimeout(() => stemsTask(() => stemsPrune()).catch(() => {}), 5000);
+}
+// Moved or renamed files (organizing in the explorer) keep their stems:
+// the sets follow them. moves: [{ from, to }], paths as the page has them.
+async function stemsFollow(moves) {
+  for (const m of moves || []) {
+    if (!m || !m.from || !m.to) continue;
+    const from = path.join(stemsRoot(), stemsHash(m.from));
+    const to = path.join(stemsRoot(), stemsHash(m.to));
+    if (from === to || stemsRuns.has(from)) continue;
+    try {
+      await fsp.access(from);
+      await fsp.rename(from, to); // (refused when the destination already has a set: kept as it is)
+    } catch { /* no stems for that file */ }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // yt-dlp: downloading from YouTube, SoundCloud and any site yt-dlp
@@ -1470,7 +2238,9 @@ ipcMain.handle('dl-move-dir', async (_e, src, destDir) => {
     const files = await audioUnder(src);
     const target = await freeName(destDir, path.basename(src));
     await fsp.rename(src, target);
-    return { ok: true, path: target, name: path.basename(target), moves: remapMoves(files, src, target) };
+    const moves = remapMoves(files, src, target);
+    await stemsFollow(moves);
+    return { ok: true, path: target, name: path.basename(target), moves };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
@@ -1498,6 +2268,7 @@ ipcMain.handle('dl-rename', async (_e, p, newName) => {
     const moves = st.isDirectory()
       ? remapMoves(files, p, target)
       : [{ from: p, to: target, size: st.size, mtime: st.mtimeMs }];
+    await stemsFollow(moves);
     return { ok: true, path: target, name: path.parse(target).name, dir: st.isDirectory(), moves };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
@@ -1542,7 +2313,8 @@ ipcMain.handle('dl-place', async (_e, src, destDir) => {
       return { ok: false, error: 'outside' };
     }
     const file = path.resolve(src);
-    if (!AUDIO_EXT.has(path.extname(file).toLowerCase())) return { ok: false, error: 'not an audio file' };
+    // (a code: the page has the message)
+    if (!AUDIO_EXT.has(path.extname(file).toLowerCase())) return { ok: false, error: 'not_audio' };
     if (isInside(app.getPath('userData'), file) && !insideDlRoot(file)) return { ok: false, error: 'outside' };
     if (!insideDlRoot(destDir) && !isDlRoot(destDir)) return { ok: false, error: 'outside' };
     await fsp.mkdir(destDir, { recursive: true });
@@ -1568,6 +2340,7 @@ ipcMain.handle('dl-place', async (_e, src, destDir) => {
       await fsp.unlink(file);
     }
     const st = await fsp.stat(target);
+    await stemsFollow([{ from: src, to: target }]);
     return { ok: true, moved: true, path: target, name: path.parse(target).name, size: st.size, mtime: st.mtimeMs };
   } catch (err) {
     if (copied && target) await fsp.unlink(target).catch(() => {});
@@ -1641,9 +2414,11 @@ ipcMain.handle('vst-info', async () => {
   try {
     await fsp.access(modulePath);
   } catch {
+    // 'missing' (a code: the page has the message) in a build without the
+    // host; the developer's hint only under npm start
     return {
       available: false,
-      reason: app.isPackaged ? 'not included in this build' : 'native host not built (npm run build:vst)'
+      reason: app.isPackaged ? 'missing' : 'native host not built (npm run build:vst)'
     };
   }
   let owner = null;
@@ -1652,30 +2427,108 @@ ipcMain.handle('vst-info', async () => {
 });
 
 // The ⚙ switch: `enabled` is the saved choice, `active` the mode this
-// launch runs in (they differ until OpenMix restarts)
+// launch runs in (they differ until OpenMix restarts), `relaunch` false when
+// OpenMix can't restart itself (the portable build, see isPortableCopy)
 const vstModeInfo = () => ({
   supported: process.platform === 'win32',
   enabled: settings.vstEnabled === true,
-  active: vstMode
+  active: vstMode,
+  relaunch: !isPortableCopy()
 });
+const vstModeChangePending = () => process.platform === 'win32' && (settings.vstEnabled === true) !== vstMode;
 ipcMain.handle('vst-mode', () => vstModeInfo());
-ipcMain.handle('vst-set-enabled', async (_e, on) => {
-  if (process.platform === 'win32') {
-    settings.vstEnabled = on === true;
+
+// Turning VST3 mode on gives up the window's sandbox from the next launch,
+// so main asks the user itself, in a native dialog the page can't click.
+// The page only supplies the wording (its i18n texts): plain strings,
+// capped, and no '&' in the buttons (on Windows it gives a button an access
+// key, so a keypress could answer). Turning the mode off needs no question,
+// nor ticking it back while this launch still runs in VST3 mode (that only
+// cancels the pending change).
+// (also used by "Delete all my OpenMix data": fallback = the English title
+// and button when the page sends none)
+function confirmDialogFrom(texts, fallback) {
+  const o = texts && typeof texts === 'object' ? texts : {};
+  const text = (v, max) => (typeof v === 'string' ? v.replace(/[\0-\x08\x0B-\x1F\x7F]/g, ' ').trim().slice(0, max) : '');
+  const label = (v, fb) => text(v, 40).replace(/[&\s]+/g, ' ').trim() || fb;
+  return {
+    type: 'warning',
+    title: 'OpenMix',
+    message: text(o.title, 200) || fallback.title,
+    detail: text(o.detail, fallback.detailMax || 500),
+    buttons: [label(o.cancel, 'Cancel'), label(o.ok, fallback.ok)],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  };
+}
+function vstConfirmDialog(texts) {
+  return confirmDialogFrom(texts, { title: 'Enable VST3 plugins?', ok: 'Enable' });
+}
+let vstConfirmOpen = false;
+ipcMain.handle('vst-set-enabled', async (_e, on, texts) => {
+  if (process.platform !== 'win32') return vstModeInfo();
+  const enable = on === true;
+  if (enable && settings.vstEnabled !== true && !vstMode) {
+    if (vstConfirmOpen) return vstModeInfo();
+    vstConfirmOpen = true;
+    let choice = 0;
+    try {
+      choice = (await dialog.showMessageBox(win, vstConfirmDialog(texts))).response;
+    } catch {
+      choice = 0; // no dialog: nothing changes
+    } finally {
+      vstConfirmOpen = false;
+    }
+    if (choice !== 1) return vstModeInfo();
+  }
+  if ((settings.vstEnabled === true) !== enable) {
+    settings.vstEnabled = enable;
     await saveSettings();
   }
   return vstModeInfo();
 });
 
-// Restart asked by the page (VST3 mode switched in ⚙), once it has saved
-// its state: the decks come back paused where they were (restore-once)
+// True when this copy was started by the portable build's exe. Its launcher
+// sets this variable and unpacks OpenMix into a folder of %TEMP% whose name
+// is fixed when the exe is built (the same folder at every launch), then
+// deletes that folder as soon as OpenMix exits. A restart through it would
+// race that deletion: the old launcher empties the folder while the new one
+// empties it and unpacks into it again, and the new OpenMix can start
+// broken. So the portable build never restarts itself: the user closes it
+// and starts it again. (An installed OpenMix started from another portable
+// app inherits the variable, but doesn't run from Temp.)
+function isPortableCopy() {
+  const exe = process.env.PORTABLE_EXECUTABLE_FILE;
+  if (!app.isPackaged || !exe || !path.isAbsolute(exe)) return false;
+  try {
+    const real = require('fs').realpathSync.native;
+    if (!isInside(real(require('os').tmpdir()), real(process.execPath))) return false;
+  } catch { /* can't tell: trust the launcher */ }
+  return true;
+}
+
+// Restart asked by the page to apply a VST3 mode change (⚙), and for
+// nothing else, once it has saved its state: the decks come back paused
+// where they were (restore-once). The portable build gets { manual: true }
+// and nothing is done (see isPortableCopy): the saved choice applies when
+// the user starts it again.
 ipcMain.handle('app-restart', async () => {
+  if (!vstModeChangePending()) return false;
+  if (isPortableCopy()) return { manual: true };
+  if (restarting) return true;
+  restarting = true;
   try {
     await fsp.writeFile(path.join(app.getPath('userData'), 'restore-once'), '');
   } catch { /* the decks start empty */ }
+  // the library and settings writes still queued end first (app.exit would
+  // cut them); a disk that hangs doesn't keep OpenMix from restarting
+  await Promise.race([jsonStoresIdle(), sleep(15000)]);
   try { session.defaultSession.flushStorageData(); } catch { /* nothing to write */ }
   setTimeout(() => {
-    app.relaunch();
+    // (app.exit skips will-quit: this launch's Go+ copies go now)
+    scCachePurgeSession();
+    try { app.relaunch(); } catch { /* closes without restarting: the decks come back at the next start */ }
     app.exit(0);
   }, 300);
   return true;
@@ -1747,12 +2600,17 @@ ipcMain.handle('ytdlp-download', async (e, url, id, destDir, opts = {}) => {
   const outDir = destDir && insideDlRoot(destDir) ? destDir : ytdlpOutDir();
   await fsp.mkdir(outDir, { recursive: true });
   const send = (msg) => { try { e.sender.send('ytdlp-progress', { id, ...msg }); } catch { /* window closed */ } };
+  // Signed-in YouTube account (age-restricted videos), for YouTube links
+  // only, and only on the retry of a video that needs it (opts.useAccount,
+  // opts.browserCookies: see ytDownload in app.js). Its plain-text copy
+  // goes when the run ends (ytCookiesDone, below).
+  const cookies = await ytCookiesFor(String(url), !!(opts && opts.browserCookies), !!(opts && opts.useAccount));
   // YouTube now requires a JavaScript runtime: we lend yt-dlp the Node.js
   // BUNDLED with Electron (ELECTRON_RUN_AS_NODE) — nothing to install
   const args = [
     ...c.args,
     '--js-runtimes', `node:${process.execPath}`,
-    ...(await ytCookieArgs(!!opts.browserCookies)), // signed-in YouTube account (age-restricted videos)
+    ...cookies.args,
     '--no-playlist',            // a video with &list=: only the video
     '--newline', '--progress', '--no-colors', '--encoding', 'utf-8',
     '-f', 'bestaudio[ext=m4a]/bestaudio/best',
@@ -1763,68 +2621,76 @@ ipcMain.handle('ytdlp-download', async (e, url, id, destDir, opts = {}) => {
   ];
   const files = [];
   let lastErr = '';
-  const code = await new Promise((resolve) => {
-    let p;
-    try {
-      p = spawn(c.exe, args, {
-        windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', ELECTRON_RUN_AS_NODE: '1' }
-      });
-    } catch (err) {
-      lastErr = String(err.message || err);
-      resolve(-1);
-      return;
-    }
-    ytdlpJobs.set(id, p);
-    try { require('os').setPriority(p.pid, 10); } catch { /* nothing */ }
-    let item = 1;
-    let of = 1;
-    let title = '';
-    const onLine = (line) => {
-      const l = line.trim();
-      if (!l) return;
-      let m;
-      if (l.startsWith('OMFILE\t')) {
-        const [, fp, up, ti] = l.split('\t');
-        files.push({ fp, up, ti });
-      } else if ((m = l.match(/^\[download\] Downloading item (\d+) of (\d+)/))) {
-        item = +m[1];
-        of = +m[2];
-        send({ item, of, pct: 0, title });
-      } else if ((m = l.match(/^\[download\] Destination: (.+)$/))) {
-        title = path.parse(m[1]).name;
-        send({ item, of, pct: 0, title });
-      } else if ((m = l.match(/^\[download\]\s+([\d.]+)%/))) {
-        send({ item, of, pct: +m[1], title });
-      } else if ((m = l.match(/^\[download\] (.+) has already been downloaded/))) {
-        files.push({ fp: m[1].trim(), up: '', ti: path.parse(m[1].trim()).name });
-      } else if (/^ERROR:/.test(l)) {
-        lastErr = l.replace(/^ERROR:\s*/, '');
+  let code = -1;
+  let cancelled = false;
+  try {
+    code = await new Promise((resolve) => {
+      let p;
+      try {
+        p = spawn(c.exe, args, {
+          windowsHide: true,
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8', ELECTRON_RUN_AS_NODE: '1' }
+        });
+      } catch (err) {
+        lastErr = String(err.message || err);
+        resolve(-1);
+        return;
       }
-    };
-    let bufOut = '';
-    let bufErr = '';
-    p.stdout.on('data', (d) => {
-      bufOut += d;
-      const parts = bufOut.split(/\r?\n/);
-      bufOut = parts.pop();
-      parts.forEach(onLine);
+      ytdlpJobs.set(id, p);
+      try { require('os').setPriority(p.pid, 10); } catch { /* nothing */ }
+      let item = 1;
+      let of = 1;
+      let title = '';
+      const onLine = (line) => {
+        const l = line.trim();
+        if (!l) return;
+        let m;
+        if (l.startsWith('OMFILE\t')) {
+          const [, fp, up, ti] = l.split('\t');
+          files.push({ fp, up, ti });
+        } else if ((m = l.match(/^\[download\] Downloading item (\d+) of (\d+)/))) {
+          item = +m[1];
+          of = +m[2];
+          send({ item, of, pct: 0, title });
+        } else if ((m = l.match(/^\[download\] Destination: (.+)$/))) {
+          title = path.parse(m[1]).name;
+          send({ item, of, pct: 0, title });
+        } else if ((m = l.match(/^\[download\]\s+([\d.]+)%/))) {
+          send({ item, of, pct: +m[1], title });
+        } else if ((m = l.match(/^\[download\] (.+) has already been downloaded/))) {
+          files.push({ fp: m[1].trim(), up: '', ti: path.parse(m[1].trim()).name });
+        } else if (/^ERROR:/.test(l)) {
+          lastErr = l.replace(/^ERROR:\s*/, '');
+        }
+      };
+      let bufOut = '';
+      let bufErr = '';
+      p.stdout.on('data', (d) => {
+        bufOut += d;
+        const parts = bufOut.split(/\r?\n/);
+        bufOut = parts.pop();
+        parts.forEach(onLine);
+      });
+      p.stderr.on('data', (d) => {
+        bufErr += d;
+        const parts = bufErr.split(/\r?\n/);
+        bufErr = parts.pop();
+        parts.forEach(onLine);
+      });
+      p.on('error', (err) => { lastErr = String(err.message || err); resolve(-1); });
+      p.on('close', (cd) => {
+        if (bufOut) onLine(bufOut);
+        if (bufErr) onLine(bufErr);
+        resolve(cd);
+      });
     });
-    p.stderr.on('data', (d) => {
-      bufErr += d;
-      const parts = bufErr.split(/\r?\n/);
-      bufErr = parts.pop();
-      parts.forEach(onLine);
-    });
-    p.on('error', (err) => { lastErr = String(err.message || err); resolve(-1); });
-    p.on('close', (cd) => {
-      if (bufOut) onLine(bufOut);
-      if (bufErr) onLine(bufErr);
-      resolve(cd);
-    });
-  });
-  const cancelled = ytdlpJobs.get(id) && ytdlpJobs.get(id)._omCancelled;
-  ytdlpJobs.delete(id);
+    cancelled = !!(ytdlpJobs.get(id) && ytdlpJobs.get(id)._omCancelled);
+  } finally {
+    ytdlpJobs.delete(id);
+    // a cancelled run (killed) may have left its copy half-written: the
+    // stored jar is only updated from a run that went to its end
+    await ytCookiesDone(cookies, !cancelled && code !== -1);
+  }
   if (cancelled) return { ok: false, cancelled: true, error: 'cancelled' };
   // Rename to "Artist - Title" when the title doesn't include the artist
   const out = [];
@@ -1853,30 +2719,50 @@ ipcMain.handle('ytdlp-download', async (e, url, id, destDir, opts = {}) => {
 });
 
 // YouTube SEARCH (yt-dlp "ytsearch"): titles, channel, duration,
-// thumbnail — without downloading anything
+// thumbnail — without downloading anything. A public search needs no
+// account: only when YouTube asks for a sign-in (bot check) is it tried
+// again, once, with the OpenMix sign-in (never the browser's session).
+const YT_SIGNIN_ERR_RE = /sign in|not a bot|confirm you|login required|--cookies/i;
 ipcMain.handle('ytdlp-search', async (_e, query, n = 20) => {
-  const { spawn } = require('child_process');
   const c = await findYtDlp();
   if (!c) return { ok: false, error: 'yt-dlp not installed' };
   const q = String(query || '').trim().slice(0, 200);
   if (!q) return { ok: true, items: [] };
   const count = Math.max(1, Math.min(40, n | 0));
-  const cookieArgs = await ytCookieArgs();
+  let r = await ytdlpSearchRun(c, [], count, q);
+  if (!r.ok && YT_SIGNIN_ERR_RE.test(r.error || '')) {
+    const cookies = await ytCookiesFor(null, false, true);
+    if (cookies.args.length) {
+      try {
+        r = await ytdlpSearchRun(c, cookies.args, count, q);
+      } finally {
+        await ytCookiesDone(cookies, !r.killed);
+      }
+    }
+  }
+  delete r.killed;
+  return r;
+});
+// One search run → { ok, items } or { ok: false, error }; killed: stopped
+// by the 40 s limit
+function ytdlpSearchRun(c, cookieArgs, count, q) {
+  const { spawn } = require('child_process');
   return new Promise((resolve) => {
     let out = '';
     let err = '';
+    let killed = false;
     let p;
     try {
       p = spawn(c.exe, [...c.args, ...cookieArgs, '--flat-playlist', '-J', '--no-warnings', '--encoding', 'utf-8',
         `ytsearch${count}:${q}`], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
     } catch (ex) {
-      resolve({ ok: false, error: String(ex.message || ex) });
+      resolve({ ok: false, error: String(ex.message || ex), killed: true });
       return;
     }
-    const t = setTimeout(() => { try { p.kill(); } catch { /* nothing */ } }, 40000);
+    const t = setTimeout(() => { killed = true; try { p.kill(); } catch { /* nothing */ } }, 40000);
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
-    p.on('error', (ex) => { clearTimeout(t); resolve({ ok: false, error: String(ex.message || ex) }); });
+    p.on('error', (ex) => { clearTimeout(t); resolve({ ok: false, error: String(ex.message || ex), killed: true }); });
     p.on('close', () => {
       clearTimeout(t);
       try {
@@ -1894,46 +2780,270 @@ ipcMain.handle('ytdlp-search', async (_e, query, n = 20) => {
         }));
         resolve({ ok: true, items });
       } catch {
-        resolve({ ok: false, error: (err.trim().split(/\r?\n/).pop() || 'search failed').replace(/^ERROR:\s*/, '') });
+        resolve({ ok: false, error: (err.trim().split(/\r?\n/).pop() || 'search failed').replace(/^ERROR:\s*/, ''), killed });
       }
     });
   });
-});
+}
 
 // --- YOUTUBE / GOOGLE ACCOUNT for yt-dlp ---
 // Age-restricted videos ("Sign in to confirm your age") and YouTube's bot
-// checks need a signed-in account. The user signs in to Google in an
-// OpenMix window (persistent session of its own); its YouTube/Google
-// cookies are then exported to a Netscape cookie file that yt-dlp reads
-// with --cookies. The window is closed right after the login, so YouTube
-// stops rotating the cookies and the exported ones stay valid (the method
-// the yt-dlp wiki recommends).
-const YT_PARTITION = 'persist:youtube-login';
-const ytCookiesFile = () => path.join(app.getPath('userData'), 'yt-cookies.txt');
+// checks need a signed-in account. Two routes, each used only once the
+// user said yes to it (asked the first time, remembered, revocable in ⚙ —
+// see yt-set-consent):
+//  - the OpenMix window: the user signs in to Google in a window on a
+//    temporary in-memory session, emptied when it closes. Only its
+//    youtube.com cookies are kept, encrypted: the "jar", in the Netscape
+//    format yt-dlp reads. The window is closed right after the sign-in, so
+//    YouTube stops rotating those cookies (the method the yt-dlp wiki
+//    recommends);
+//  - the default browser's session, which yt-dlp reads itself
+//    (--cookies-from-browser), for YouTube links only.
+// Either one only for a run that needs it: the retry of a video or a
+// search YouTube refused without a sign-in. For such a run, the jar is
+// decrypted to a temporary file with a random name, deleted when the run
+// ends (ytCookiesFor / ytCookiesDone).
+const ytJarPath = () => path.join(app.getPath('userData'), 'yt-cookies.bin');
+// What OpenMix 0.2 left: the jar in clear (with every Google cookie), and
+// the whole Google session in a persistent profile (see ytMigrateLegacy)
+const ytLegacyJarPath = () => path.join(app.getPath('userData'), 'yt-cookies.txt');
+const ytLegacyPartitionDir = () => path.join(app.getPath('userData'), 'Partitions', 'youtube-login');
 // Plain Chrome user agent: Google refuses sign-ins from browsers that
 // announce themselves as Electron
 const chromeUA = () => `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
 
-async function ytWriteCookies(ses) {
-  const all = await ses.cookies.get({});
-  const keep = all.filter((c) => /(^|\.)(youtube\.com|google\.[a-z.]+)$/i.test(String(c.domain || '').replace(/^\./, '')));
-  const later = Math.floor(Date.now() / 1000) + 180 * 86400;
-  const lines = ['# Netscape HTTP Cookie File', '# Exported by OpenMix for yt-dlp — do not share this file', ''];
-  for (const c of keep) {
-    const sub = !c.hostOnly;
-    const dom = sub && !c.domain.startsWith('.') ? `.${c.domain}` : c.domain;
-    // session cookies get an expiry: yt-dlp would skip them otherwise
-    const exp = c.expirationDate ? Math.floor(c.expirationDate) : later;
-    lines.push([dom, sub ? 'TRUE' : 'FALSE', c.path || '/', c.secure ? 'TRUE' : 'FALSE', exp, c.name, c.value].join('\t'));
-  }
-  const signedIn = keep.some((c) => c.name === 'LOGIN_INFO' && /youtube\.com$/i.test(c.domain));
-  // not signed in (window closed before the end): no cookie file at all
-  if (!signedIn) {
-    await fsp.rm(ytCookiesFile(), { force: true }).catch(() => {});
+// YouTube's own hosts (www., m., music., youtu.be): the only ones a
+// YouTube sign-in is ever used for
+function isYouTubeUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    return (u.protocol === 'https:' || u.protocol === 'http:')
+      && /(^|\.)(youtube\.com|youtu\.be)$/i.test(u.hostname.replace(/\.$/, ''));
+  } catch {
     return false;
   }
-  await fsp.writeFile(ytCookiesFile(), lines.join('\n') + '\n', 'utf8');
-  return true;
+}
+
+// The jar's cookie lines: youtube.com only, and only cookies with a value
+// (an empty value is a cookie this binary couldn't decrypt: npm start
+// shares the data folder with the installed build, whose cookie store is
+// encrypted). Signed in = a youtube.com LOGIN_INFO with a value.
+function ytJarParse(txt) {
+  const lines = [];
+  let signedIn = false;
+  for (const raw of String(txt || '').split(/\r?\n/)) {
+    const line = raw.startsWith('#HttpOnly_') ? raw.slice(10) : raw;
+    if (!line || line.startsWith('#')) continue;
+    const f = line.split('\t');
+    if (f.length !== 7 || !f[6] || !/(^|\.)youtube\.com$/i.test(f[0].replace(/^\./, ''))) continue;
+    lines.push(raw);
+    if (f[5] === 'LOGIN_INFO') signedIn = true;
+  }
+  return { lines, signedIn };
+}
+const ytJarText = (lines) => ['# Netscape HTTP Cookie File', '# Exported by OpenMix for yt-dlp — do not share this file', '', ...lines, ''].join('\n');
+
+let ytReady = Promise.resolve(); // ytMigrateLegacy, started at launch
+let ytJarMem = null;             // the jar, when it can't be encrypted (this session only)
+let ytJarGen = 0;                // bumped by every sign-in and sign-out (see ytCookiesDone)
+let ytJarWrites = Promise.resolve();
+
+// → the jar in clear, or null (none, or unreadable here: another PC or
+// Windows account — then shown as a sign-in to redo)
+async function ytJarLoad() {
+  if (ytJarMem !== null) return ytJarMem;
+  let buf;
+  try {
+    buf = await fsp.readFile(ytJarPath());
+  } catch {
+    return null;
+  }
+  if (!secretsAvailable()) return null;
+  try {
+    return safeStorage.decryptString(buf);
+  } catch {
+    return null;
+  }
+}
+// One write at a time, through a temporary file: two runs that end
+// together never leave half a jar
+function ytJarStore(txt) {
+  const job = ytJarWrites.then(async () => {
+    let enc = null;
+    if (secretsAvailable()) {
+      try {
+        enc = safeStorage.encryptString(txt);
+      } catch (err) {
+        console.warn('[secrets] encryption failed:', err && err.message);
+      }
+    }
+    if (!enc) {
+      ytJarMem = txt; // kept for this session only, never written in clear
+      await fsp.rm(ytJarPath(), { force: true });
+      return;
+    }
+    ytJarMem = null;
+    const tmp = `${ytJarPath()}.tmp`;
+    await fsp.writeFile(tmp, enc);
+    try {
+      await fsp.rename(tmp, ytJarPath());
+    } catch {
+      // (a scanner holding the file: written in place)
+      await fsp.writeFile(ytJarPath(), enc);
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+    }
+  });
+  ytJarWrites = job.catch(() => {});
+  return job;
+}
+function ytJarDelete() {
+  const job = ytJarWrites.then(async () => {
+    ytJarMem = null;
+    await fsp.rm(ytJarPath(), { force: true });
+    await fsp.rm(`${ytJarPath()}.tmp`, { force: true });
+  });
+  ytJarWrites = job.catch(() => {});
+  return job;
+}
+
+// Plain-text copies of the jar for the runs in progress, one private
+// folder each in the temp folder. Its name carries this process's id
+// (see ytSweepTemp); the file's name is random. A run that lasts hours (a
+// long playlist) keeps its folder's date recent.
+const YT_TEMP_MAX_AGE = 6 * 3600e3;
+const ytTempDirs = new Map(); // folder → its date-refreshing timer
+async function ytTempJar(txt) {
+  const dir = await fsp.mkdtemp(path.join(require('os').tmpdir(), `openmix-yt-${process.pid}-`));
+  const fresh = setInterval(() => {
+    const now = new Date();
+    fsp.utimes(dir, now, now).catch(() => {});
+  }, YT_TEMP_MAX_AGE / 6);
+  fresh.unref?.();
+  ytTempDirs.set(dir, fresh);
+  const file = path.join(dir, `${require('crypto').randomBytes(16).toString('hex')}.txt`);
+  try {
+    await fsp.writeFile(file, txt, { encoding: 'utf8', mode: 0o600 });
+  } catch (err) {
+    await ytTempGone(dir);
+    throw err;
+  }
+  return { dir, file };
+}
+async function ytTempGone(dir) {
+  clearInterval(ytTempDirs.get(dir));
+  ytTempDirs.delete(dir);
+  await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+}
+// OpenMix closing while a run still goes on: its copy goes too
+app.on('will-quit', () => {
+  for (const dir of ytTempDirs.keys()) {
+    try { require('fs').rmSync(dir, { recursive: true, force: true }); } catch { /* in use */ }
+  }
+});
+// Copies left by an OpenMix that crashed or was killed: its process is
+// gone, or its id now belongs to another program (Windows reuses them
+// quickly) — then the folder's date gives it away, as no run leaves its
+// folder that old. Those of another OpenMix still running are left alone.
+async function ytSweepTemp() {
+  const base = require('os').tmpdir();
+  let names = [];
+  try {
+    names = await fsp.readdir(base);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const m = /^openmix-yt-(\d+)-/.exec(n);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const dir = path.join(base, n);
+    if (pid !== process.pid && processAlive(pid)) {
+      const st = await fsp.stat(dir).catch(() => null);
+      if (!st || Date.now() - st.mtimeMs < YT_TEMP_MAX_AGE) continue;
+    }
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0); // signal 0: only tells whether it exists
+    return true;
+  } catch (err) {
+    return !!err && err.code === 'EPERM'; // exists, belongs to someone else
+  }
+}
+
+// At launch, before any yt-dlp run (they wait for it: ytReady). The jar
+// in clear of 0.2 is kept only if it holds a YouTube sign-in — then its
+// youtube.com cookies, encrypted — and deleted either way; the 0.2
+// persistent Google session (Partitions\youtube-login) is deleted: nothing
+// opens it any more. Retried at the next launch if something fails.
+async function ytMigrateLegacy() {
+  await ytSweepTemp();
+  try {
+    const jar = ytJarParse(await fsp.readFile(ytLegacyJarPath(), 'utf8'));
+    let stored = false;
+    try {
+      await fsp.access(ytJarPath());
+      stored = true;
+    } catch { /* no encrypted jar yet */ }
+    if (jar.signedIn && !stored) await ytJarStore(ytJarText(jar.lines));
+    await fsp.rm(ytLegacyJarPath(), { force: true });
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') console.warn('[youtube] old cookie file not converted yet:', err && (err.code || err.message));
+  }
+  try {
+    await fsp.rm(ytLegacyPartitionDir(), { recursive: true, force: true });
+  } catch (err) {
+    console.warn('[youtube] old sign-in session not deleted yet:', err && err.code);
+  }
+}
+
+// Cookies for ONE yt-dlp run on `url` (null: a YouTube search), nothing for
+// any other site, and only when the run asks: a video or a search goes
+// without an account first, and only the retry of one YouTube refused for
+// want of a sign-in asks for it. The OpenMix sign-in when asked
+// (useAccount: its jar decrypted to a temporary file); else, when asked
+// (useBrowser) and allowed in ⚙, the default browser's session.
+// → { args, tmp?, gen? }: always handed to ytCookiesDone after the run.
+async function ytCookiesFor(url, useBrowser, useAccount) {
+  if (url !== null && !isYouTubeUrl(url)) return { args: [] };
+  if (!useBrowser && !useAccount) return { args: [] };
+  await ytReady;
+  const gen = ytJarGen;
+  const txt = useAccount ? await ytJarLoad() : null;
+  const jar = txt ? ytJarParse(txt) : null;
+  if (jar && jar.signedIn) {
+    try {
+      const tmp = await ytTempJar(ytJarText(jar.lines));
+      return { args: ['--cookies', tmp.file], tmp, gen };
+    } catch (err) {
+      console.warn('[youtube] temporary cookie file not written:', err && err.code);
+    }
+  }
+  if (useBrowser && url !== null && settings.ytBrowserCookies === true) {
+    const b = await defaultBrowser();
+    if (b) return { args: ['--cookies-from-browser', b.id] };
+  }
+  return { args: [] };
+}
+// After the run. yt-dlp writes its cookies back into the --cookies file
+// when it ends (YouTube renews some of them): the copy of a run that went
+// to its end becomes the stored jar (youtube.com only, still) — unless a
+// sign-in or sign-out happened meanwhile. If YouTube ended the session (no
+// LOGIN_INFO left), the stored jar shows it: ⚙ asks to sign in again.
+// Then the temporary folder goes, whatever happened. Never throws.
+async function ytCookiesDone(c, ranToEnd) {
+  if (!c || !c.tmp) return;
+  try {
+    if (ranToEnd && c.gen === ytJarGen) {
+      const back = ytJarParse(await fsp.readFile(c.tmp.file, 'utf8'));
+      // (checked again right before: no sign-in or sign-out in between)
+      if (back.lines.length && c.gen === ytJarGen) await ytJarStore(ytJarText(back.lines));
+    }
+  } catch { /* the stored jar stays as it was */ } finally {
+    await ytTempGone(c.tmp.dir);
+  }
 }
 
 // DEFAULT BROWSER of the Windows user (fastest route: the YouTube session
@@ -1964,9 +3074,38 @@ function defaultBrowser() {
   });
 }
 
+// The sign-in window's youtube.com cookies → the jar (same rules as
+// ytJarParse). Not signed in (window closed before the end): nothing is
+// kept, and a sign-in already stored stays as it was.
+async function ytExportCookies(ses) {
+  const lines = [];
+  for (const c of await ses.cookies.get({})) {
+    if (!c.value || !/(^|\.)youtube\.com$/i.test(String(c.domain || '').replace(/^\./, ''))) continue;
+    const sub = !c.hostOnly;
+    const dom = sub && !c.domain.startsWith('.') ? `.${c.domain}` : c.domain;
+    // a session cookie keeps expiry 0, which yt-dlp reads as a session cookie
+    const exp = c.expirationDate ? Math.floor(c.expirationDate) : 0;
+    lines.push([dom, sub ? 'TRUE' : 'FALSE', c.path || '/', c.secure ? 'TRUE' : 'FALSE', exp, c.name, c.value].join('\t'));
+  }
+  const jar = ytJarParse(lines.join('\n'));
+  if (!jar.signedIn) return false;
+  ytJarGen++;
+  await ytJarStore(ytJarText(jar.lines));
+  return true;
+}
+
+// Sign-in sessions of this launch, emptied as soon as their window closes
+const ytLoginSessions = new Set();
+function ytForgetSession(ses) {
+  ytLoginSessions.delete(ses);
+  Promise.allSettled([ses.clearStorageData(), ses.clearCache(), ses.clearAuthCache()]).catch(() => {});
+}
 function ytLoginWindow() {
   return new Promise((resolve) => {
-    const ses = session.fromPartition(YT_PARTITION);
+    // A session of its own, in memory (no "persist:"): Google's session
+    // never reaches the disk, and every sign-in starts from a blank page
+    const ses = session.fromPartition(`yt-login-${Date.now()}`);
+    ytLoginSessions.add(ses);
     denyAllPermissions(ses);
     ses.setUserAgent(chromeUA());
     const lw = new BrowserWindow({
@@ -1979,72 +3118,125 @@ function ytLoginWindow() {
     });
     lw.webContents.setUserAgent(chromeUA());
     lw.loadURL(`https://accounts.google.com/ServiceLogin?service=youtube&continue=${encodeURIComponent('https://www.youtube.com/')}`);
-    let done = false;
+    let scheduled = false;
+    let finishing = null;
     // (closing the window by hand after signing in counts too)
-    const finish = async () => {
-      if (done) return;
-      done = true;
+    const finish = () => finishing || (finishing = (async () => {
       clearInterval(timer);
       let signedIn = false;
-      try { signedIn = await ytWriteCookies(ses); } catch { /* nothing exported */ }
+      try { signedIn = await ytExportCookies(ses); } catch { /* nothing exported */ }
       resolve(signedIn);
       if (!lw.isDestroyed()) lw.close();
-    };
-    // LOGIN_INFO on youtube.com = signed in on YouTube (set once Google
-    // redirects back to youtube.com); a short delay lets the other cookies land
+    })());
+    // LOGIN_INFO with a value on youtube.com = signed in on YouTube (set
+    // once Google redirects back to youtube.com); a short delay lets the
+    // other cookies land
     const timer = setInterval(async () => {
       try {
         const c = await ses.cookies.get({ name: 'LOGIN_INFO' });
-        if (c.some((k) => /youtube\.com$/i.test(k.domain)) && !done) setTimeout(finish, 2500);
+        if (!scheduled && !finishing && c.some((k) => /youtube\.com$/i.test(k.domain) && k.value)) {
+          scheduled = true;
+          setTimeout(finish, 2500);
+        }
       } catch { /* try again */ }
     }, 800);
-    lw.on('closed', () => { finish(); });
+    lw.on('closed', async () => {
+      await finish();
+      ytForgetSession(ses); // only the exported jar remains
+    });
   });
 }
 
+// What ⚙ shows: signedIn (a jar that works), hasData (something to sign
+// out of: a jar, even expired or unreadable here, or what 0.2 left), the
+// default browser, and the two answers: browserCookies (true / false /
+// null: never asked) and loginConsent (the OpenMix window explained, yes)
+async function ytHasData() {
+  if (ytJarMem !== null) return true;
+  for (const p of [ytJarPath(), ytLegacyJarPath(), ytLegacyPartitionDir()]) {
+    try {
+      await fsp.access(p);
+      return true;
+    } catch { /* next */ }
+  }
+  return false;
+}
+async function ytAccountInfo() {
+  await ytReady;
+  const txt = await ytJarLoad();
+  return {
+    signedIn: !!txt && ytJarParse(txt).signedIn,
+    hasData: await ytHasData(),
+    browser: await defaultBrowser(),
+    browserCookies: typeof settings.ytBrowserCookies === 'boolean' ? settings.ytBrowserCookies : null,
+    loginConsent: settings.ytLoginConsent === true
+  };
+}
+
+// The user's answer in a consent dialog, or the ⚙ switch: 'browser' (true /
+// false; anything else: ask again) or 'login' (true; anything else: ask
+// again). Enforced here, whatever the page sends next: no browser cookies
+// and no sign-in window without a yes.
+ipcMain.handle('yt-set-consent', async (_e, route, value) => {
+  if (route === 'browser') {
+    if (typeof value === 'boolean') settings.ytBrowserCookies = value;
+    else delete settings.ytBrowserCookies;
+  } else if (route === 'login') {
+    if (value === true) settings.ytLoginConsent = true;
+    else delete settings.ytLoginConsent;
+  } else {
+    return null;
+  }
+  await saveSettings();
+  return ytAccountInfo();
+});
+
+let ytLoginOpen = null; // the window already open: a second click waits for it
 ipcMain.handle('yt-login', async () => {
+  if (settings.ytLoginConsent !== true) return { ok: false, error: 'consent' };
+  let ok = false;
   try {
-    const ok = await ytLoginWindow();
-    return { ok };
+    if (!ytLoginOpen) ytLoginOpen = ytLoginWindow().finally(() => { ytLoginOpen = null; });
+    ok = await ytLoginOpen;
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
+  // Window closed without a sign-in and nothing kept: the yes is asked
+  // again next time (⚙ offers Sign out — which takes it back — only when
+  // something is kept)
+  if (!ok && settings.ytLoginConsent === true && !(await ytHasData())) {
+    delete settings.ytLoginConsent;
+    await saveSettings();
+  }
+  return { ok };
 });
 
+// Sign out: everything OpenMix holds for YouTube goes — the jar (even
+// expired), this launch's sign-in sessions, what 0.2 left — and the yes to
+// the sign-in window (asked again next time). The Google account itself
+// stays signed in at Google (its security settings end other sessions).
+async function ytSignOut() {
+  ytJarGen++;
+  await ytReady;
+  await ytJarDelete().catch((err) => console.warn('[youtube] sign-in not deleted:', err && err.code));
+  await fsp.rm(ytLegacyJarPath(), { force: true }).catch(() => {});
+  for (const ses of [...ytLoginSessions]) ytForgetSession(ses);
+  await fsp.rm(ytLegacyPartitionDir(), { recursive: true, force: true })
+    .catch((err) => console.warn('[youtube] old sign-in session not deleted:', err && err.code));
+  if ('ytLoginConsent' in settings) {
+    delete settings.ytLoginConsent;
+    await saveSettings();
+  }
+}
 ipcMain.handle('yt-logout', async () => {
-  try { await session.fromPartition(YT_PARTITION).clearStorageData(); } catch { /* nothing */ }
-  await fsp.rm(ytCookiesFile(), { force: true }).catch(() => {});
+  await ytSignOut();
   return { ok: true };
 });
 
-ipcMain.handle('yt-account', async () => {
-  const browser = await defaultBrowser();
-  try {
-    const txt = await fsp.readFile(ytCookiesFile(), 'utf8');
-    return { signedIn: /\tLOGIN_INFO\t/.test(txt), browser };
-  } catch {
-    return { signedIn: false, browser };
-  }
-});
+ipcMain.handle('yt-account', () => ytAccountInfo());
 
-// Cookies for yt-dlp: the account signed in through OpenMix first; else,
-// when asked (useBrowser: retry of a video that needs a sign-in), the
-// session of the default browser
-async function ytCookieArgs(useBrowser) {
-  try {
-    await fsp.access(ytCookiesFile());
-    return ['--cookies', ytCookiesFile()];
-  } catch { /* no OpenMix sign-in */ }
-  if (useBrowser) {
-    const b = await defaultBrowser();
-    if (b) return ['--cookies-from-browser', b.id];
-  }
-  return [];
-}
-
-ipcMain.handle('ytdlp-cancel', async (_e, id) => {
-  const p = ytdlpJobs.get(id);
-  if (!p) return false;
+// Stops a yt-dlp run (also used by "Delete all my OpenMix data")
+function ytdlpKill(p) {
   p._omCancelled = true;
   try {
     if (process.platform === 'win32') {
@@ -2054,6 +3246,11 @@ ipcMain.handle('ytdlp-cancel', async (_e, id) => {
       p.kill();
     }
   } catch { /* already finished */ }
+}
+ipcMain.handle('ytdlp-cancel', async (_e, id) => {
+  const p = ytdlpJobs.get(id);
+  if (!p) return false;
+  ytdlpKill(p);
   return true;
 });
 
@@ -2107,6 +3304,8 @@ ipcMain.handle('fs-list', async (_e, dir) => {
 // --- Export a playlist to a USB drive (universal format) ---
 // Copied files + M3U8 playlist (readable by CDJs in folder browsing
 // and by almost all hardware) + turbomix.json (grids, cues).
+// SoundCloud tracks are never exported: they are streamed, and their copy
+// in the playback cache is temporary (skippedSc: how many were left out).
 ipcMain.handle('export-playlist', async (_e, plName, items) => {
   try {
     const r = await dialog.showOpenDialog(win, {
@@ -2123,12 +3322,23 @@ ipcMain.handle('export-playlist', async (_e, plName, items) => {
     const meta = { format: 'turbomix-usb', version: 1, playlist: plName, tracks: [] };
     let n = 0;
     let skipped = 0;
-    for (const it of items) {
-      if (!it.path) { skipped++; continue; }
-      const ext = path.extname(it.path) || '.mp3';
+    let skippedSc = 0;
+    const data = app.getPath('userData');
+    for (const it of Array.isArray(items) ? items : []) {
+      if (!it || typeof it !== 'object') continue;
+      // (a SoundCloud entry, or a copy from OpenMix's own caches)
+      const own = typeof it.path === 'string' && path.isAbsolute(it.path)
+        && isInside(data, path.resolve(it.path)) && !insideDlRoot(path.resolve(it.path));
+      if (it.sc || own) {
+        skippedSc++;
+        continue;
+      }
+      const src = readablePath(it.path);
+      if (!src) { skipped++; continue; }
+      const ext = path.extname(src) || '.mp3';
       const fname = `${String(n + 1).padStart(2, '0')} - ${clean(it.name)}${ext}`;
       try {
-        await fsp.copyFile(it.path, path.join(dir, fname));
+        await fsp.copyFile(src, path.join(dir, fname));
       } catch {
         skipped++;
         continue;
@@ -2146,7 +3356,7 @@ ipcMain.handle('export-playlist', async (_e, plName, items) => {
     }
     await fsp.writeFile(path.join(dir, `${clean(plName)}.m3u8`), m3u.join('\n'), 'utf8');
     await fsp.writeFile(path.join(dir, 'turbomix.json'), JSON.stringify(meta), 'utf8');
-    return { ok: true, count: n, skipped, dir };
+    return { ok: true, count: n, skipped, skippedSc, dir };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
@@ -2305,7 +3515,6 @@ async function scTry(fn) {
 // flag guarantees this cookie is NEVER read again — otherwise deleting
 // the historical account would resurrect it at the next sc-status.
 async function scAdoptCookieToken() {
-  const accounts = scAccounts(); // also triggers the scToken migration along the way
   if (settings.scCookieMigrated) return;
   settings.scCookieMigrated = true; // even on failure: a single attempt
   try {
@@ -2313,7 +3522,7 @@ async function scAdoptCookieToken() {
     const c = cookies.find(k => k.domain.includes('soundcloud.com') && k.value);
     // fromCookie: when this account is removed we'll know the cookie must
     // ALSO be removed from the default session
-    if (c) accounts.push({ name: null, token: c.value, fromCookie: true });
+    if (c) scNewAccount(null, c.value, { fromCookie: true });
   } catch { /* no cookie */ }
   await saveSettings();
 }
@@ -2352,11 +3561,12 @@ async function purgeLegacySession() {
 }
 
 // Official SoundCloud login window; the session token (oauth_token
-// cookie) is retrieved once the user is logged in.
+// cookie) is retrieved once the user is logged in. Only that token is
+// kept: the window's session is emptied as soon as it closes.
 function scLoginWindow() {
   return new Promise((resolve) => {
-    // EPHEMERAL partition (no "persist:" prefix = in-memory session,
-    // discarded on close): every login starts from a BLANK page.
+    // EPHEMERAL partition (no "persist:" prefix = in-memory session):
+    // every login starts from a BLANK page.
     // Without it, the 2nd account landed on the 1st one's logged-in session
     // (impossible to add the buddy's account without logging out your own).
     const ses = session.fromPartition(`sc-login-${Date.now()}`);
@@ -2390,6 +3600,9 @@ function scLoginWindow() {
     lw.on('closed', () => {
       clearInterval(timer);
       if (!done) resolve(null);
+      // the sign-in page's cookies (that session included) and its cache
+      // stay in memory until OpenMix closes otherwise
+      Promise.allSettled([ses.clearStorageData(), ses.clearCache(), ses.clearAuthCache()]).catch(() => {});
     });
   });
 }
@@ -2419,33 +3632,54 @@ ipcMain.handle('sc-login', async () => {
         } catch { /* dead token: already invalidated by scGetJson */ }
       }
     }
-    // IN-PLACE reconnection: same account already known → REUSE its index,
-    // the acctIdx tagged on rows already displayed stay valid
+    // IN-PLACE reconnection: same account already known → REUSE its entry
+    // (same id, same index): the rows already displayed stay valid
     const existing = accounts.findIndex(a => name && a.name === name);
+    let acct;
     if (existing >= 0) {
       if (accounts[existing].token) {
         await saveSettings(); // freshly learned names are worth keeping
         return { ok: false, error: `Account ${name} already connected` };
       }
-      accounts[existing].token = token;
-      await saveSettings();
-      return { ok: true, name, index: existing };
+      acct = accounts[existing];
+      acct.token = token;
+    } else {
+      acct = scNewAccount(name, token);
     }
-    accounts.push({ name, token });
     await saveSettings();
-    return { ok: true, name, index: accounts.length - 1 };
+    // askOwner: the page asks whether this account is the DJ's own
+    // (sc-set-owner) — when no account is any more (theirs was removed),
+    // and when a new one joins another that is (the first one connected
+    // on this PC may well be a friend's). ownerName: that other one's name
+    // ('' if unknown), null when there is none.
+    const owner = accounts.find((a) => a.owner);
+    return {
+      ok: true, name, index: accounts.indexOf(acct), id: acct.id,
+      askOwner: !owner || (existing < 0 && owner !== acct),
+      ownerName: owner && owner !== acct ? owner.name || '' : null
+    };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
 });
 
-// Removes an account from the list (right-click on its 👤 row in the UI)
-ipcMain.handle('sc-remove-account', async (_e, idx) => {
+// Removes an account from this PC (right-click on its 👤 row in the UI;
+// ref: its position in the list, or its id): its entry and token, its
+// downloads in progress, its traces in the SoundCloud cache
+// (scCacheForgetAccount) and, for the account adopted from the 0.1 browser
+// session, that cookie. Its session stays valid at SoundCloud until it
+// expires (the page says so).
+ipcMain.handle('sc-remove-account', async (_e, ref) => {
   try {
     const accounts = scAccounts();
-    const acct = accounts[idx];
+    const acct = scAcctByRef(ref);
     if (!acct) return { ok: false, error: 'Unknown account' };
-    accounts.splice(idx, 1);
+    accounts.splice(accounts.indexOf(acct), 1);
+    // every load of its own, two of the same track included: a copy
+    // arriving now is not kept (scCacheStore)
+    for (const ac of scLoads) if (ac.acct === acct) ac.abort();
+    acct.token = null; // a request still running goes on without it
+    scSealed.delete(acct);
     // Account inherited from the historical browser session: ALSO remove the
     // cookie from the default session, otherwise the token would linger on disk
     if (acct.fromCookie) {
@@ -2454,10 +3688,26 @@ ipcMain.handle('sc-remove-account', async (_e, idx) => {
       } catch { /* already gone */ }
     }
     await saveSettings();
-    return { ok: true, accounts: accounts.map(a => ({ name: a.name, expired: !a.token })) };
+    scCacheTask(() => scCacheForgetAccount(acct));
+    return { ok: true, accounts: scAccountList() };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
+});
+
+// "This is my account" (the question after a sign-in while no account is
+// the owner, or an account row's right-click menu): that account becomes
+// the DJ's own, used for whatever names no account (see scAcctFor), and
+// no other one is
+ipcMain.handle('sc-set-owner', async (_e, ref) => {
+  const acct = scAcctByRef(ref);
+  if (!acct) return { ok: false, error: 'Unknown account' };
+  for (const a of scAccounts()) {
+    if (a === acct) a.owner = true;
+    else delete a.owner;
+  }
+  await saveSettings();
+  return { ok: true, accounts: scAccountList() };
 });
 
 ipcMain.handle('sc-status', async () => {
@@ -2465,17 +3715,17 @@ ipcMain.handle('sc-status', async () => {
   const accounts = scAccounts();
   return {
     connected: accounts.some(a => a.token),
-    accounts: accounts.map(a => ({ name: a.name, expired: !a.token }))
+    accounts: scAccountList()
   };
 });
 
-// Playlists OF THE REQUESTED ACCOUNT (accountIdx): the user's own +
-// those in their library. No index → account 0, as before multi-account.
-ipcMain.handle('sc-my-playlists', async (_e, accountIdx) => {
+// Playlists OF THE REQUESTED ACCOUNT (its position or id): the user's own +
+// those in their library. Nothing named → account 0, as before multi-account.
+ipcMain.handle('sc-my-playlists', async (_e, accountRef) => {
   try {
     await scAdoptCookieToken();
-    const idx = accountIdx ?? 0;
-    const acct = scAccounts()[idx];
+    const acct = scAcctByRef(accountRef ?? 0);
+    const idx = scAccounts().indexOf(acct);
     if (!acct || !acct.token) return { ok: false, needLogin: true, error: 'Not connected to SoundCloud' };
     return await scTry(async () => {
       let cid = '';
@@ -2510,19 +3760,19 @@ ipcMain.handle('sc-my-playlists', async (_e, accountIdx) => {
       } catch { /* same */ }
       // LIKES first, like a playlist — "a likes playlist" (David)
       items.unshift({ scLikes: true, name: '❤ Likes', trackCount: null });
-      return { ok: true, username: me.username, accountIdx: idx, playlists: items };
+      return { ok: true, username: me.username, accountIdx: idx, accountId: acct.id, playlists: items };
     });
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
 });
 
-// All LIKED tracks of the requested account (paginated) — no index: account 0
-ipcMain.handle('sc-my-likes', async (_e, accountIdx) => {
+// All LIKED tracks of the requested account (paginated) — nothing named: account 0
+ipcMain.handle('sc-my-likes', async (_e, accountRef) => {
   try {
     await scAdoptCookieToken();
-    const idx = accountIdx ?? 0;
-    const acct = scAccounts()[idx];
+    const acct = scAcctByRef(accountRef ?? 0);
+    const idx = scAccounts().indexOf(acct);
     if (!acct || !acct.token) return { ok: false, needLogin: true, error: 'Not connected to SoundCloud' };
     return await scTry(async () => {
       let cid = '';
@@ -2546,7 +3796,7 @@ ipcMain.handle('sc-my-likes', async (_e, accountIdx) => {
           : null;
       }
       const tracks = await scHydrateTracks(raw, cid, acct);
-      return { ok: true, username: me.username, accountIdx: idx, tracks: tracks.map(scSimplifyTrack) };
+      return { ok: true, username: me.username, accountIdx: idx, accountId: acct.id, tracks: tracks.map(scSimplifyTrack) };
     });
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
@@ -2632,21 +3882,24 @@ async function scHydrateTracks(tracks, cid, acct = null) {
 }
 
 // Resolves a SoundCloud URL: playlist -> tracks; profile -> list of playlists.
-// accountIdx = account whose token goes with the requests (private / Go+
-// playlists); failing that, the first valid account, otherwise anonymous.
-ipcMain.handle('sc-resolve', async (_e, url, accountIdx) => {
+// accountRef = account whose token goes with the requests (private / Go+
+// playlists), see scAcctFor. accountId in the answer: the account the
+// rows belong to (null: none named).
+ipcMain.handle('sc-resolve', async (_e, url, accountRef) => {
   try {
     if (!/^https?:\/\/(www\.|m\.|on\.)?soundcloud\.com\//.test(url.trim())) {
       return { ok: false, error: 'This is not a soundcloud.com link' };
     }
-    const acct = scAcctOrDefault(accountIdx);
+    const named = scAcctByRef(accountRef);
+    const accountId = named ? named.id : null;
+    const acct = scAcctFor(accountRef);
     return await scTry(async () => {
     const cid = await scEnsureClientId();
     const obj = await scGetJson(`${SC_API}/resolve?url=${encodeURIComponent(url.trim())}&client_id=${cid}`, acct);
 
     if (obj.kind === 'playlist') {
       const tracks = await scHydrateTracks(obj.tracks || [], cid, acct);
-      return { ok: true, kind: 'playlist', title: obj.title, tracks: tracks.map(scSimplifyTrack) };
+      return { ok: true, kind: 'playlist', title: obj.title, accountId, tracks: tracks.map(scSimplifyTrack) };
     }
     if (obj.kind === 'user') {
       const pl = await scGetJson(`${SC_API}/users/${obj.id}/playlists?client_id=${cid}&limit=50`, acct);
@@ -2656,10 +3909,10 @@ ipcMain.handle('sc-resolve', async (_e, url, accountIdx) => {
         name: p.title,
         trackCount: p.track_count
       }));
-      return { ok: true, kind: 'user', title: obj.username, playlists: items };
+      return { ok: true, kind: 'user', title: obj.username, accountId, playlists: items };
     }
     if (obj.kind === 'track') {
-      return { ok: true, kind: 'playlist', title: obj.title, tracks: [scSimplifyTrack(obj)] };
+      return { ok: true, kind: 'playlist', title: obj.title, accountId, tracks: [scSimplifyTrack(obj)] };
     }
     return { ok: false, error: `Unsupported link type: ${obj.kind}` };
     });
@@ -2673,11 +3926,12 @@ ipcMain.handle('sc-resolve', async (_e, url, accountIdx) => {
 // (/scsearch) — guests search from their phone.
 // opts.anonymous (guests): never the DJ's or a friend's account, only the
 // public client_id, like a logged-out visitor — and no fallback to a token.
-async function scSearchTracks(query, accountIdx, opts = {}) {
+async function scSearchTracks(query, accountRef, opts = {}) {
   try {
     const q = String(query || '').trim();
     if (!q) return { ok: false, error: 'Empty search' };
-    const acct = opts.anonymous ? null : scAcctOrDefault(accountIdx);
+    const named = opts.anonymous ? null : scAcctByRef(accountRef);
+    const acct = opts.anonymous ? null : scAcctFor(accountRef);
     return await scTry(async () => {
       const cid = await scEnsureClientId();
       const res = await scGetJson(
@@ -2690,30 +3944,40 @@ async function scSearchTracks(query, accountIdx, opts = {}) {
         // dropped results. Now only actual takedowns (BLOCK) are hidden,
         // which no subscription unlocks.
         .filter(t => !t.blocked);
-      return { ok: true, tracks };
+      return { ok: true, tracks, accountId: named ? named.id : null };
     });
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
 }
-ipcMain.handle('sc-search', (_e, query, accountIdx) => scSearchTracks(query, accountIdx));
+ipcMain.handle('sc-search', (_e, query, accountRef) => scSearchTracks(query, accountRef));
 
 // Opens a link in the system BROWSER (clickable guest page)
 ipcMain.handle('open-external', (_e, url) => openWebLink(url));
 
-// Downloads a SoundCloud track's audio stream to a file.
-// The account (acct) opens access to private/Go+ tracks; the raw stream
+// Downloads a SoundCloud track's audio stream for the playback cache (the
+// only place SoundCloud audio is ever written: no permanent copies, see
+// scCacheMaintain). The account (acct) opens access to private/Go+ tracks; the raw stream
 // fetches further down stay unauthenticated: they are already-signed URLs.
 // IN-PROGRESS SoundCloud downloads (scId → AbortController): loading
-// another track on the deck CANCELS the first (a 3 h set started by mistake)
+// another track on the deck CANCELS the first (a 3 h set started by mistake).
+// scLoads holds every one of them, two loads of the same track included:
+// removing an account stops each of its own (sc-remove-account).
 const scAborts = new Map();
+const scLoads = new Set();
 ipcMain.handle('sc-cancel', async (_e, scId) => {
   const ac = scAborts.get(String(scId));
   if (ac) ac.abort();
   return !!ac;
 });
 
-async function scDownloadToFile(scId, dest, acct = null, signal = null) {
+async function scDownloadToFile(scId, store, acct = null, signal = null) {
+    // Through the account or not: decided now, once for the whole download
+    // (the copy is classified by it below). A token found dead meanwhile
+    // makes the next requests anonymous — the copy still counts as that
+    // account's; a token arriving meanwhile is never used.
+    const viaAccount = !!(acct && acct.token);
+    if (!viaAccount) acct = null;
     const cid = await scEnsureClientId();
     const arr = await scGetJson(`${SC_API}/tracks?ids=${scId}&client_id=${cid}`, acct);
     const track = arr && arr[0];
@@ -2779,26 +4043,42 @@ async function scDownloadToFile(scId, dest, acct = null, signal = null) {
           buf = await getBin(streamUrl, 'Stream');
         } else {
           const m3u8 = await (await fetch(streamUrl, { signal })).text();
-          const segs = m3u8.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+          const lines = m3u8.split('\n').map(l => l.trim()).filter(Boolean);
+          const segs = lines.filter(l => !l.startsWith('#'));
           if (!segs.length) throw new Error('Empty stream playlist');
           const parts = [];
-          for (const seg of segs) parts.push(await getBin(seg, 'Segment'));
+          // fMP4 (HLS AAC) : les segments média sont ILLISIBLES sans le
+          // segment d'init (EXT-X-MAP) — sans lui le fichier concaténé ne
+          // se décodait pas (« loading error » à chaque chargement)
+          const mapLine = lines.find(l => l.startsWith('#EXT-X-MAP:'));
+          const initUri = mapLine && (/URI="([^"]+)"/.exec(mapLine) || [])[1];
+          if (initUri) parts.push(await getBin(new URL(initUri, streamUrl).href, 'Init'));
+          for (const seg of segs) parts.push(await getBin(new URL(seg, streamUrl).href, 'Segment'));
           buf = Buffer.concat(parts);
         }
         if (!buf || buf.length < 2048) throw new Error('Empty stream');
-        await fsp.writeFile(dest, buf);
         // "Preview" track: SoundCloud only serves 30 s when the account
         // lacks the rights. We FLAG it and record it in the cache —
         // otherwise the preview was replayed forever, even after
         // connecting the subscribed account.
-        return {
-          dest,
-          bytes: buf.length,
+        // sub / priv: a subscription-only (Go+) track in full, or a private
+        // track, that came through THIS account: the cache keeps it for
+        // that account only (see scCacheUsable)
+        const info = {
           full: !track.snipped,
+          sub: viaAccount && !track.snipped
+            && (track.monetization_model === 'SUB_HIGH_TIER' || track.policy === 'SNIP'),
+          priv: viaAccount && track.sharing === 'private',
           warning: track.snipped
             ? '30s preview: connect the subscribed SoundCloud account for the full track'
             : null
         };
+        // Cancelled meanwhile: nothing is written
+        if (signal && signal.aborted) throw new Error('Loading cancelled');
+        // store: a function (info, buf) that stores the complete copy in
+        // the playback cache and returns its path (see sc-fetch-track)
+        const out = await store(info, buf);
+        return { dest: out, bytes: buf.length, ...info };
       } catch (e) {
         // cancelled: definitely don't try the next stream
         if (signal && signal.aborted) throw new Error('Loading cancelled');
@@ -2810,18 +4090,339 @@ async function scDownloadToFile(scId, dest, acct = null, signal = null) {
       : `No playable stream: ${lastErr ? lastErr.message : 'unknown'}`);
 }
 
-// Downloads the track into the local cache (for playback) — the rest of
-// the pipeline (decoding, BPM) is identical to local files.
-// accountIdx: the account the track comes from (its own Go+/private tracks).
-// Identity of the account that filled the cache: if the subscribed account
-// is finally connected, a cached 30 s preview MUST be re-downloaded instead
-// of being replayed forever.
+// Identity of the account that filled a cache entry: its random id, never
+// its name ('anonyme': no account). If the subscribed account is finally
+// connected, a cached 30 s preview MUST be re-downloaded instead of being
+// replayed forever.
 function scAcctKey(acct) {
-  return acct && acct.token ? `u:${acct.name || 'sans-nom'}` : 'anonyme';
+  return acct && acct.token ? `id:${acct.id}` : 'anonyme';
+}
+// The account a request is made for, even while its token has expired
+// (then the request itself is anonymous, see scAcctFor): the one named,
+// else — none named, or removed since — the PC owner's. Its own complete
+// copies stay playable. null: no such account.
+function scAcctOwnKey(ref) {
+  const a = scAcctByRef(ref) || scAccounts().find((x) => x.owner);
+  return a ? `id:${a.id}` : null;
+}
+// Whether a cache entry may serve a request made with `key`: a complete
+// track, unless only the account that fetched it may hear it (Go+ in full,
+// private: never handed to another account); a preview, for the account
+// that fetched it only (any other may get the whole track)
+function scCacheUsable(m, key) {
+  if (!m) return false;
+  if (m.full === true) return !(m.sub || m.priv) || m.acct === key;
+  return m.acct === key;
+}
+
+// A track's copies in the cache: <scId>.mp3 + <scId>.json, the copy every
+// account shares. When that one is a copy only its own account may hear
+// (Go+ in full, private) and another account loads the track, that other
+// account gets a pair of its own next to it, <scId>.<tag>.mp3 + .json
+// (tag: from the account's key, see scAcctKey): neither copy ever replaces
+// the other.
+const scCacheDir = () => path.join(app.getPath('userData'), 'sc-cache');
+const scCacheTag = (key) => require('crypto').createHash('sha256').update(String(key)).digest('hex').slice(0, 12);
+function scCacheFiles(id, key = null) {
+  const base = key ? `${id}.${scCacheTag(key)}` : String(id);
+  return { mp3: path.join(scCacheDir(), `${base}.mp3`), meta: path.join(scCacheDir(), `${base}.json`) };
+}
+// → a copy's metadata, or null (no copy, an empty file, no metadata)
+async function scCacheRead(files) {
+  try {
+    const st = await fsp.stat(files.mp3);
+    const m = JSON.parse(await fsp.readFile(files.meta, 'utf8'));
+    if (!(st.size > 0 && m && typeof m === 'object')) return null;
+    // Copies downloaded by a version that skipped the fMP4 init segment
+    // (HLS AAC) are undecodable forever: they start with "styp" instead of
+    // "ftyp". Drop them — the track re-downloads whole at the next load.
+    const fh = await fsp.open(files.mp3, 'r');
+    try {
+      const head = Buffer.alloc(8);
+      await fh.read(head, 0, 8, 0);
+      if (head.toString('latin1', 4, 8) === 'styp') {
+        fsp.rm(files.mp3, { force: true }).catch(() => {});
+        fsp.rm(files.meta, { force: true }).catch(() => {});
+        return null;
+      }
+    } finally {
+      await fh.close();
+    }
+    return m;
+  } catch {
+    return null;
+  }
+}
+// The copy a request may play — the shared one, else that account's own
+// pair; a complete copy before a preview — or null. key: who the request
+// fetches as (scAcctKey), own: the account it is made for (scAcctOwnKey).
+async function scCacheFind(id, key, own) {
+  const found = [scCacheFiles(id), scCacheFiles(id, key)];
+  if (own && own !== key) found.push(scCacheFiles(id, own));
+  let preview = null;
+  for (const files of found) {
+    const m = await scCacheRead(files);
+    if (!m) continue;
+    if (m.full === true && (scCacheUsable(m, key) || (own && m.acct === own))) return { files, m };
+    if (!preview && m.full !== true && scCacheUsable(m, key)) preview = { files, m };
+  }
+  return preview;
+}
+
+// One change at a time to a track's copies (all of them: the shared one
+// and the pairs): storing a copy that just arrived (sc-fetch-track) or a
+// cleanup rewriting it (scCacheRewrite). id: the track's SoundCloud id.
+const scCacheLocks = new Map(); // id → the end of its queue (never rejects)
+function scCacheLock(id, fn) {
+  const run = (scCacheLocks.get(id) || Promise.resolve()).then(fn);
+  const tail = run.then(() => {}, () => {});
+  scCacheLocks.set(id, tail);
+  tail.then(() => {
+    if (scCacheLocks.get(id) === tail) scCacheLocks.delete(id);
+  });
+  return run;
+}
+
+// Jobs that rewrite the cache's metadata files (a removed account's
+// traces, the names older versions wrote): one at a time, and track
+// fetches wait for them — at most 10 s (scCacheIdle)
+let scCacheJobs = Promise.resolve();
+function scCacheTask(fn) {
+  scCacheJobs = scCacheJobs.then(fn).catch((err) => console.warn('[soundcloud] cache cleanup:', err && err.message));
+  return scCacheJobs;
+}
+const scCacheIdle = () => Promise.race([scCacheJobs, new Promise((resolve) => setTimeout(resolve, 10000))]);
+// Every metadata file of the cache, accounts' own pairs included:
+// fn(meta, { pair }) answers 'keep', 'drop' (the track goes with it) or
+// the metadata to write instead. A metadata file is never deleted on its
+// own: that would only force a download again. Each one under its
+// track's lock: never in the middle of a copy being stored.
+async function scCacheRewrite(fn) {
+  const dir = scCacheDir();
+  let names = [];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const id = /^((\d+)(\.[0-9a-f]{12})?)\.json$/.exec(n);
+    if (!id) continue;
+    const file = path.join(dir, n);
+    await scCacheLock(id[2], async () => {
+      let m;
+      try {
+        m = JSON.parse(await fsp.readFile(file, 'utf8'));
+      } catch {
+        return;
+      }
+      const r = m && typeof m === 'object' ? fn(m, { pair: !!id[3] }) : 'keep';
+      if (r === 'drop') {
+        await scCacheDrop({ mp3: path.join(dir, `${id[1]}.mp3`), meta: file }); // (its stems too)
+      } else if (r && r !== 'keep') {
+        await fsp.writeFile(file, JSON.stringify(r)).catch(() => {});
+      }
+    });
+  }
+}
+const scUnmark = (m) => {
+  const o = { ...m };
+  delete o.acct;
+  return o;
+};
+// A removed account's traces: what only it could hear (its previews, its
+// Go+ tracks in full, its private tracks) and its own pairs are deleted;
+// the other shared copies it fetched stay for everyone, without its mark
+// (older versions marked them with its username)
+function scCacheForgetAccount(acct) {
+  const keys = new Set([`id:${acct.id}`]);
+  if (acct.name) keys.add(`u:${acct.name}`);
+  return scCacheRewrite((m, f) => {
+    if (!keys.has(m.acct)) return 'keep';
+    return f.pair || m.full !== true || m.sub || m.priv ? 'drop' : scUnmark(m);
+  });
+}
+// Once: older versions marked every entry with the account's USERNAME. A
+// preview keeps its account, now by id (dropped when that account is
+// gone); a complete track loses the mark.
+async function scCacheForgetNames() {
+  if (settings.scCacheNamesGone) return;
+  const ids = new Map(scAccounts().filter((a) => a.name).map((a) => [`u:${a.name}`, `id:${a.id}`]));
+  await scCacheRewrite((m) => {
+    if (typeof m.acct !== 'string' || !m.acct.startsWith('u:')) return 'keep';
+    if (m.full === true) return scUnmark(m);
+    return ids.has(m.acct) ? { ...m, acct: ids.get(m.acct) } : 'drop';
+  });
+  settings.scCacheNamesGone = true;
+  await saveSettings();
+}
+
+// --- How long SoundCloud copies stay ---
+// The SoundCloud cache is a temporary playback cache, not a collection:
+//  - 2 GB at most: the copies used least recently go first;
+//  - 30 days at most for any copy (then fetched again when needed);
+//  - Go+ (subscription-only) tracks never outlive the session: deleted when
+//    OpenMix quits, and at the next launch if it didn't quit normally;
+//  - a copy's stems (sc-cache\stems) leave with it.
+// Checked at launch and after downloads. A copy used in the last hours is
+// never removed to make room (a deck may hold it), nor one being
+// downloaded.
+const SC_CACHE_MAX_BYTES = 2 * 1024 ** 3;
+const SC_CACHE_MAX_AGE_MS = 30 * 86400e3;
+const SC_CACHE_RECENT_MS = 3 * 3600e3;
+const scCacheUsed = new Map(); // copy (its mp3) → last use in this session
+const scSessionSub = new Set(); // Go+ copies played or stored in this session (their mp3)
+
+// A copy is played or stored: its date of use (in its metadata too, when
+// `write`), and a Go+ one is noted for the end of the session
+function scCacheNoteUse(id, files, m, write = true) {
+  const now = Date.now();
+  scCacheUsed.set(files.mp3, now);
+  if (m && m.sub) scSessionSub.add(files.mp3);
+  if (!write) return;
+  scCacheLock(id, async () => {
+    const cur = await scCacheRead(files);
+    if (cur) await fsp.writeFile(files.meta, JSON.stringify({ ...cur, used: now }));
+  }).catch(() => {});
+}
+// A copy and everything made from it (its stems)
+async function scCacheDrop(files) {
+  await fsp.rm(files.mp3, { force: true }).catch(() => {});
+  await fsp.rm(files.meta, { force: true }).catch(() => {});
+  await fsp.rm(path.join(scStemsRoot(), stemsHash(files.mp3)), { recursive: true, force: true }).catch(() => {});
+  scCacheUsed.delete(files.mp3);
+}
+
+// Applies those rules → { bytes, tracks } left, freed. startup: the last
+// session is over (its Go+ copies and download leftovers go). all: the
+// explicit "Clear" — every copy except those being downloaded right now.
+async function scCacheMaintain({ startup = false, all = false } = {}) {
+  const dir = scCacheDir();
+  const out = { bytes: 0, tracks: 0, freed: 0 };
+  let names = [];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return out;
+  }
+  const now = Date.now();
+  const loading = new Set(scAborts.keys()); // ids being downloaded
+  const recent = (mp3, used) => now - Math.max(used || 0, scCacheUsed.get(mp3) || 0) < SC_CACHE_RECENT_MS;
+  const copies = new Map(); // <id> or <id>.<tag> → { id, files }
+  for (const n of names) {
+    let m = /^((\d+)(\.[0-9a-f]{12})?)\.(mp3|json)$/.exec(n);
+    if (m) {
+      if (!copies.has(m[1])) {
+        copies.set(m[1], { id: m[2], files: { mp3: path.join(dir, `${m[1]}.mp3`), meta: path.join(dir, `${m[1]}.json`) } });
+      }
+      continue;
+    }
+    // a download's temporary file (see scCacheStore): left by one that was cut
+    m = /^(\d+)(\.[0-9a-f]{12})?\.mp3\.[0-9a-f]+\.part$/.exec(n);
+    if (m && !loading.has(m[1])) {
+      const p = path.join(dir, n);
+      const st = await fsp.stat(p).catch(() => null);
+      if (startup || all || !st || now - st.mtimeMs > 3600e3) {
+        await fsp.rm(p, { force: true }).catch(() => {});
+        if (st) out.freed += st.size;
+      }
+    }
+  }
+  const kept = [];
+  const live = new Set(); // stems folders of the copies that stay
+  for (const c of copies.values()) {
+    if (loading.has(c.id)) {
+      live.add(stemsHash(c.files.mp3));
+      continue;
+    }
+    await scCacheLock(c.id, async () => {
+      const st = await fsp.stat(c.files.mp3).catch(() => null);
+      let m = null;
+      try {
+        m = parseJsonObject(await fsp.readFile(c.files.meta, 'utf8'));
+      } catch { /* no metadata */ }
+      const size = st ? st.size : 0;
+      const used = m ? Math.max(Number(m.used) || 0, Number(m.at) || 0) : 0;
+      // half a copy (no audio, or no metadata: fetched again anyway), a Go+
+      // copy of the last session, or a copy too old
+      const drop = all || !size || !m || (startup && m.sub)
+        || (now - (Number(m.at) || st.mtimeMs) > SC_CACHE_MAX_AGE_MS && !recent(c.files.mp3, used));
+      if (drop) {
+        await scCacheDrop(c.files);
+        out.freed += size;
+      } else {
+        kept.push({ c, size, used: used || st.mtimeMs });
+      }
+    });
+  }
+  // Over the cap: the copies used least recently go
+  let bytes = kept.reduce((a, k) => a + k.size, 0);
+  kept.sort((a, b) => a.used - b.used);
+  for (const k of kept) {
+    if (bytes > SC_CACHE_MAX_BYTES && !recent(k.c.files.mp3, k.used)) {
+      await scCacheLock(k.c.id, () => scCacheDrop(k.c.files));
+      bytes -= k.size;
+      out.freed += k.size;
+    } else {
+      out.tracks++;
+      live.add(stemsHash(k.c.files.mp3));
+    }
+  }
+  out.bytes = bytes;
+  // Stems whose copy is gone (none is kept without it)
+  let sets = [];
+  try {
+    sets = await fsp.readdir(scStemsRoot(), { withFileTypes: true });
+  } catch { /* no stems */ }
+  for (const d of sets) {
+    const h = /^(?:tmp-)?([0-9a-f]{12})$/.exec(d.name);
+    if (!d.isDirectory() || !h || live.has(h[1]) || stemsRuns.has(path.join(scStemsRoot(), h[1]))) continue;
+    await fsp.rm(path.join(scStemsRoot(), d.name), { recursive: true, force: true }).catch(() => {});
+  }
+  return out;
+}
+let scCachePruneTimer = null;
+function scCachePruneSoon() {
+  clearTimeout(scCachePruneTimer);
+  scCachePruneTimer = setTimeout(() => scCacheTask(() => scCacheMaintain()), 15000);
+}
+// OpenMix closing (or restarting): this session's Go+ copies and their stems go
+function scCachePurgeSession() {
+  const fs = require('fs');
+  for (const mp3 of scSessionSub) {
+    for (const f of [mp3, mp3.replace(/\.mp3$/i, '.json')]) {
+      try { fs.rmSync(f, { force: true }); } catch { /* removed at the next launch */ }
+    }
+    try { fs.rmSync(path.join(scStemsRoot(), stemsHash(mp3)), { recursive: true, force: true }); } catch { /* same */ }
+  }
+  scSessionSub.clear();
+}
+app.on('will-quit', scCachePurgeSession);
+
+// Once: stems older versions made from SoundCloud copies sat with the
+// others (stems\); they move next to their copy, and will leave with it
+async function scStemsMigrate() {
+  if (settings.scStemsMoved) return;
+  let names = [];
+  try {
+    names = await fsp.readdir(scCacheDir());
+  } catch { /* no cache */ }
+  for (const n of names) {
+    if (!/^\d+(\.[0-9a-f]{12})?\.mp3$/.test(n)) continue;
+    const hash = stemsHash(path.join(scCacheDir(), n)); // (the path the page had)
+    try {
+      await fsp.access(path.join(stemsRoot(), hash));
+      await fsp.mkdir(scStemsRoot(), { recursive: true });
+      await fsp.rename(path.join(stemsRoot(), hash), path.join(scStemsRoot(), hash));
+    } catch { /* none for that copy */ }
+  }
+  settings.scStemsMoved = true;
+  await saveSettings();
 }
 
 // Path of a SoundCloud track already cached IN FULL (otherwise null) — to
-// analyze its key in the background without downloading anything
+// analyze its key in the background without downloading anything (that
+// doesn't count as a use: browsing never keeps a copy longer)
 ipcMain.handle('sc-cached-path', async (_e, scId) => {
   try {
     const dir = path.join(app.getPath('userData'), 'sc-cache');
@@ -2834,74 +4435,410 @@ ipcMain.handle('sc-cached-path', async (_e, scId) => {
   }
 });
 
-ipcMain.handle('sc-fetch-track', async (_e, scId, accountIdx) => {
-  try {
-    const dir = path.join(app.getPath('userData'), 'sc-cache');
-    await fsp.mkdir(dir, { recursive: true });
-    const dest = path.join(dir, `${scId}.mp3`);
-    const meta = path.join(dir, `${scId}.json`);
-    const acct = scAcctOrDefault(accountIdx);
-    const key = scAcctKey(acct);
-    // The cache is reused only if it is PROVEN complete, or if it comes from
-    // the SAME account. A file without a metadata file comes from a version
-    // that couldn't detect previews: re-download it once — this is the
-    // automatic purge of previews already on disk.
+// Stores a copy that just arrived, under its track's lock: where it goes
+// is decided now, from what the cache holds at this moment (another load
+// of the track may have ended meanwhile). A complete copy this account
+// may already play (or a preview, when ours is one too) is kept as it is:
+// nothing is written. Otherwise a preview goes in this account's own pair,
+// always; a complete copy in the shared one when that one is empty, or
+// holds a preview and this copy is for everyone — else (a copy only
+// another account may hear is there, or this one is Go+ / private) in its
+// own pair too. So a path once answered never gets another kind of copy.
+// The file comes in under a temporary name, then takes its place: never
+// read half-written. Cancelled before it starts, or its account removed
+// meanwhile: nothing stays. o: { key, own, acct, signal } (sc-fetch-track).
+// → { files, m }
+function scCacheStore(id, info, buf, o) {
+  return scCacheLock(id, async () => {
+    const gone = () => !!o.acct && !scAccounts().includes(o.acct);
+    if (o.signal.aborted || gone()) throw new Error('Loading cancelled');
+    const hit = await scCacheFind(id, o.key, o.own);
+    if (hit && (hit.m.full === true || !info.full)) return hit;
+    const shared = scCacheFiles(id);
+    const sm = info.full ? await scCacheRead(shared) : null;
+    const files = info.full && (!sm || (sm.full !== true && !info.sub && !info.priv)) ? shared : scCacheFiles(id, o.key);
+    // The account is noted only where it matters, by its id: a preview,
+    // a track only that account may hear (sub, priv), its own pair
+    const m = { full: info.full, bytes: buf.length, at: Date.now(), warning: info.warning || null };
+    if (files !== shared || !info.full || info.sub || info.priv) m.acct = o.key;
+    if (info.sub) m.sub = true;
+    if (info.priv) m.priv = true;
+    const drop = async () => {
+      await fsp.rm(files.mp3, { force: true }).catch(() => {});
+      await fsp.rm(files.meta, { force: true }).catch(() => {});
+      throw new Error('Loading cancelled');
+    };
+    // The old metadata goes first: a copy is never served with another
+    // one's metadata
+    await fsp.rm(files.meta, { force: true });
+    const tmp = `${files.mp3}.${require('crypto').randomBytes(4).toString('hex')}.part`;
     try {
-      const st = await fsp.stat(dest);
-      const m = JSON.parse(await fsp.readFile(meta, 'utf8'));
-      if (st.size > 0 && (m.full === true || m.acct === key)) {
-        return { ok: true, path: dest, full: m.full !== false, warning: m.warning || null };
+      await fsp.writeFile(tmp, buf);
+      try {
+        await fsp.rename(tmp, files.mp3);
+      } catch {
+        await fsp.writeFile(files.mp3, buf); // (a scanner holding the file: written in place)
       }
-    } catch { /* not cached, preview, or cache from an older version */ }
-    const ac = new AbortController();
-    scAborts.set(String(scId), ac);
-    let r;
-    try {
-      r = await scTry(() => scDownloadToFile(scId, dest, acct, ac.signal));
     } finally {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+    }
+    if (gone()) await drop();
+    try {
+      await fsp.writeFile(files.meta, JSON.stringify(m));
+    } catch { /* metadata not written: will re-download, harmless */ }
+    // (removed after this: its cleanup, queued then, finds this copy)
+    if (gone()) await drop();
+    return { files, m };
+  });
+}
+
+// Downloads the track into the local cache (for playback) — the rest of
+// the pipeline (decoding, BPM) is identical to local files. The page asks
+// here too for a track whose cache path it kept (history, playlists, the
+// saved session): the answer is the copy THIS account may play, at once
+// when one is cached (cached: true).
+// accountRef: the account the track comes from (its own Go+/private
+// tracks), see scAcctFor.
+ipcMain.handle('sc-fetch-track', async (_e, scId, accountRef) => {
+  try {
+    await scCacheIdle();
+    const id = String(scId ?? '').replace(/[^0-9]/g, '');
+    if (!id) return { ok: false, cancelled: false, error: 'Track not found' };
+    await fsp.mkdir(scCacheDir(), { recursive: true });
+    const acct = scAcctFor(accountRef);
+    const key = scAcctKey(acct);
+    const own = scAcctOwnKey(accountRef);
+    // The cache is reused only if it is PROVEN complete, or if it comes from
+    // the SAME account (see scCacheFind). A file without a metadata file
+    // comes from a version that couldn't detect previews: re-download it
+    // once — this is the automatic purge of previews already on disk.
+    const hit = await scCacheFind(id, key, own);
+    if (hit) {
+      scCacheNoteUse(id, hit.files, hit.m);
+      return { ok: true, cached: true, path: hit.files.mp3, full: hit.m.full !== false, warning: hit.m.warning || null };
+    }
+    const ac = new AbortController();
+    ac.acct = acct; // removing that account stops it (sc-remove-account)
+    scAborts.set(String(scId), ac);
+    scLoads.add(ac);
+    // Where the copy goes is decided once it is complete (scCacheStore)
+    let stored = null;
+    const store = async (info, buf) => {
+      stored = await scCacheStore(id, info, buf, { key, own, acct, signal: ac.signal });
+      return stored.files.mp3;
+    };
+    try {
+      await scTry(() => scDownloadToFile(id, store, acct, ac.signal));
+    } finally {
+      scLoads.delete(ac);
       if (scAborts.get(String(scId)) === ac) scAborts.delete(String(scId));
     }
+    // (stored, even if cancelled just now: it stays in the cache, under
+    // its rules — see scCacheMaintain)
+    scCacheNoteUse(id, stored.files, stored.m, Date.now() - (Number(stored.m.at) || 0) > 60000); // (a copy already there: its date of use)
+    scCachePruneSoon();
     if (ac.signal.aborted) return { ok: false, cancelled: true, error: 'Loading cancelled' };
-    try {
-      await fsp.writeFile(meta, JSON.stringify({
-        full: r.full, bytes: r.bytes, acct: key, at: Date.now(), warning: r.warning || null
-      }));
-    } catch { /* metadata not written: will re-download, harmless */ }
-    return { ok: true, path: dest, full: r.full, warning: r.warning || null };
+    return { ok: true, path: stored.files.mp3, full: stored.m.full !== false, warning: stored.m.warning || null };
   } catch (err) {
     const cancelled = /cancelled|abort/i.test(String(err && (err.name + err.message)));
     return { ok: false, cancelled, error: cancelled ? 'Loading cancelled' : String(err.message || err) };
   }
 });
 
-// Downloads a track PERMANENTLY into Music\TurboMix (for playlists) —
-// accountIdx: account that owns the track (token for private/Go+ tracks)
-ipcMain.handle('sc-download-to', async (_e, scId, baseName, accountIdx) => {
+// ---------------------------------------------------------------------------
+// ⚙ Privacy & data: what OpenMix keeps on this PC, and erasing it
+// ---------------------------------------------------------------------------
+// All of it sits in the data folder (%APPDATA%\Turbo Mix):
+//  - turbo-mix-cache.json (+ .bak, damaged copies set aside): the library —
+//    analyses, grids, cues, playlists, the play history;
+//  - turbo-settings.json (+ .bak): the settings and the SoundCloud sign-ins
+//    (encrypted, see sealSecret); yt-cookies.bin: the YouTube sign-in
+//    (encrypted);
+//  - sc-cache: the SoundCloud playback cache and its stems (2 GB, 30 days,
+//    Go+ tracks for the session only: see scCacheMaintain);
+//  - stems: the stems of local files (size cap: see stemsPrune);
+//  - Chromium's own folders: its HTTP cache, the page's Local Storage
+//    (interface settings, MIDI mappings, the saved session, the sampler…),
+//    cookies;
+//  - logs, when there are any; bin: OpenMix's copy of yt-dlp (a program).
+// Music downloaded or filed by the user (Music\OpenMix…) is never touched.
+const CHROMIUM_CACHES = ['Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'Shared Dictionary'];
+async function pathBytes(p, depth = 0) {
+  let st;
   try {
-    const dir = path.join(app.getPath('music'), 'TurboMix');
-    await fsp.mkdir(dir, { recursive: true });
-    const clean = String(baseName || scId).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim().slice(0, 120) || String(scId);
-    const dest = path.join(dir, `${clean}.mp3`);
-    try {
-      const st = await fsp.stat(dest);
-      if (st.size > 0) return { ok: true, path: dest };
-    } catch { /* not downloaded yet */ }
-    // Already in the playback cache? Copy it — BUT only if it is the
-    // WHOLE track: we don't want to export a 30 s preview into the
-    // user's music collection.
-    const cdir = path.join(app.getPath('userData'), 'sc-cache');
-    const cached = path.join(cdir, `${scId}.mp3`);
-    try {
-      const st = await fsp.stat(cached);
-      const m = JSON.parse(await fsp.readFile(path.join(cdir, `${scId}.json`), 'utf8'));
-      if (st.size > 0 && m.full === true) {
-        await fsp.copyFile(cached, dest);
-        return { ok: true, path: dest };
-      }
-    } catch { /* not cached, or a preview: download properly */ }
-    const r = await scTry(() => scDownloadToFile(scId, dest, scAcctOrDefault(accountIdx)));
-    return { ok: true, path: dest, full: r.full, warning: r.warning || null };
+    st = await fsp.lstat(p);
+  } catch {
+    return 0;
+  }
+  if (!st.isDirectory()) return st.isFile() ? st.size : 0;
+  if (depth > 8) return 0;
+  let names = [];
+  try {
+    names = await fsp.readdir(p);
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const n of names) total += await pathBytes(path.join(p, n), depth + 1);
+  return total;
+}
+// A JSON file and what sits next to it: its backup, temporary and damaged copies
+async function jsonFilesBytes(file) {
+  const dir = path.dirname(file);
+  const name = path.basename(file);
+  const base = path.basename(file, '.json');
+  let names = [];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const n of names) {
+    if (n === name || n.startsWith(`${name}.`) || n.startsWith(`${base}.corrupt-`)) total += await pathBytes(path.join(dir, n));
+  }
+  return total;
+}
+// The damaged copies of a file that were set aside (see jsonSetAside)
+async function jsonDropAside(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file, '.json');
+  let names = [];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    if (n.startsWith(`${base}.corrupt-`)) await fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+  }
+}
+
+// What each part weighs (bytes), and the counts the screen shows
+ipcMain.handle('data-usage', async () => {
+  const data = app.getPath('userData');
+  let scBytes = 0;
+  let scTracks = 0;
+  for (const n of await fsp.readdir(scCacheDir()).catch(() => [])) {
+    if (n === 'stems') continue;
+    if (/\.mp3$/i.test(n)) scTracks++;
+    scBytes += await pathBytes(path.join(scCacheDir(), n));
+  }
+  const local = await stemsScan(stemsRoot(), false);
+  const fromSc = await stemsScan(scStemsRoot(), false);
+  let browser = 0;
+  for (const n of CHROMIUM_CACHES) browser += await pathBytes(path.join(data, n));
+  return {
+    dir: data,
+    library: { bytes: await jsonFilesBytes(cachePath()), entries: cacheStats.entries, history: cacheStats.history },
+    settings: { bytes: await jsonFilesBytes(settingsPath()) },
+    scCache: { bytes: scBytes, tracks: scTracks, maxBytes: SC_CACHE_MAX_BYTES, maxDays: SC_CACHE_MAX_AGE_MS / 86400e3 },
+    stems: {
+      bytes: [...local, ...fromSc].reduce((a, s) => a + s.bytes, 0),
+      sets: local.length + fromSc.length,
+      scBytes: fromSc.reduce((a, s) => a + s.bytes, 0), // (included in bytes)
+      maxBytes: stemsCapBytes(),
+      defaultGB: STEMS_DEFAULT_GB
+    },
+    browser: { bytes: browser },
+    logs: { bytes: await pathBytes(path.join(data, 'logs')) },
+    accounts: { soundcloud: scAccounts().length, youtube: await ytHasData() }
+  };
+});
+
+// The stems cache's size cap, in GB (1 to 2000)
+ipcMain.handle('data-set-stems-cap', async (_e, gb) => {
+  const v = Math.round(Number(gb));
+  if (!Number.isFinite(v) || v < 1 || v > 2000) return { ok: false };
+  settings.stemsCacheGB = v;
+  await saveSettings();
+  stemsPruneSoon();
+  return { ok: true, maxBytes: stemsCapBytes() };
+});
+
+// Every sign-in OpenMix keeps — all the SoundCloud accounts (friends'
+// included), the YouTube sign-in — the yes to the default browser's
+// session (asked again), and the cookies of the window's own session. The
+// library, its analyses and the other settings stay. At SoundCloud, each
+// session stays valid until it expires (as when one account is removed).
+async function forgetSignIns() {
+  const accounts = scAccounts().splice(0);
+  for (const ac of scLoads) if (accounts.includes(ac.acct)) ac.abort();
+  for (const a of accounts) {
+    a.token = null;
+    scSealed.delete(a);
+  }
+  settings.scCookieMigrated = true; // the 0.1 browser cookie is never adopted again
+  delete settings.ytBrowserCookies;
+  scProbe = { at: 0, key: null, dead: false, pending: null };
+  await saveSettings(); // (its backup too: the same content)
+  await jsonDropAside(settingsPath());
+  for (const a of accounts) scCacheTask(() => scCacheForgetAccount(a));
+  await ytSignOut();
+  // cookies only: the session's Local Storage holds the page's settings
+  // and MIDI mappings
+  const ses = session.defaultSession;
+  await ses.clearStorageData({ storages: ['cookies'] }).catch(() => {});
+  await ses.clearAuthCache().catch(() => {});
+  await ses.cookies.flushStore().catch(() => {});
+}
+
+// kind: 'sc-cache' (the SoundCloud copies and their stems), 'stems' (all
+// the stems), 'signins' (see forgetSignIns) → { ok, freed? } (bytes). The
+// play history is the page's to clear (library.clearHistory): it lives in
+// the library file the page writes.
+ipcMain.handle('data-clear', async (_e, kind) => {
+  if (wiping) return { ok: false };
+  try {
+    if (kind === 'sc-cache') {
+      const r = await scCacheTask(() => scCacheMaintain({ all: true }));
+      return { ok: true, freed: (r && r.freed) || 0 };
+    }
+    if (kind === 'stems') {
+      const r = await stemsTask(() => stemsPrune(0, false));
+      return { ok: true, freed: r.freed };
+    }
+    if (kind === 'signins') {
+      await forgetSignIns();
+      return { ok: true };
+    }
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
+  return { ok: false, error: 'unknown' };
+});
+
+// "Delete all my OpenMix data". Asked again here, in a native dialog the
+// page can't answer by itself (texts: the page's wording, see
+// confirmDialogFrom). Then what runs stops and what can go goes at once;
+// the rest — the files Chromium keeps open — goes at the next launch,
+// before anything opens them (wipeDataFolderAtLaunch). The page then
+// clears its own storage and calls data-wipe-restart.
+// → { ok, relaunch } (false: the portable build, the user starts it again)
+let wipeConfirmOpen = false;
+ipcMain.handle('data-wipe-all', async (_e, texts) => {
+  if (wiping) return { ok: true, relaunch: !isPortableCopy() };
+  if (wipeConfirmOpen) return { ok: false };
+  wipeConfirmOpen = true;
+  let choice = 0;
+  try {
+    const opts = confirmDialogFrom(texts, { title: 'Delete all your OpenMix data?', ok: 'Delete everything', detailMax: 1200 });
+    choice = (await dialog.showMessageBox(win, opts)).response;
+  } catch {
+    choice = 0; // no dialog: nothing happens
+  } finally {
+    wipeConfirmOpen = false;
+  }
+  if (choice !== 1) return { ok: false, cancelled: true };
+  try {
+    require('fs').writeFileSync(wipeMarkerPath(), new Date().toISOString());
+  } catch (err) {
+    return { ok: false, error: String(err.message || err) };
+  }
+  wiping = true; // nothing is written any more (library, settings, sign-ins)
+  for (const ac of scLoads) ac.abort();
+  for (const p of ytdlpJobs.values()) ytdlpKill(p);
+  for (const p of stemsChildren) {
+    try { p.kill(); } catch { /* already finished */ }
+  }
+  ytJarGen++;
+  ytJarMem = null;
+  for (const ses of [...ytLoginSessions]) ytForgetSession(ses);
+  for (const a of scAccounts()) a.token = null;
+  const data = app.getPath('userData');
+  for (const n of await fsp.readdir(data).catch(() => [])) {
+    if (/^(turbo-settings|turbo-mix-cache)\./.test(n) || /^yt-cookies\./.test(n) || n === 'restore-once') {
+      await fsp.rm(path.join(data, n), { force: true }).catch(() => {});
+    }
+  }
+  for (const n of ['sc-cache', 'stems', 'logs']) {
+    await fsp.rm(path.join(data, n), { recursive: true, force: true }).catch(() => {});
+  }
+  const ses = session.defaultSession;
+  await ses.clearStorageData().catch(() => {});
+  await ses.clearCache().catch(() => {});
+  await ses.clearAuthCache().catch(() => {});
+  return { ok: true, relaunch: !isPortableCopy() };
+});
+ipcMain.handle('data-wipe-restart', () => {
+  if (!wiping) return false;
+  const relaunch = !isPortableCopy();
+  setTimeout(() => {
+    if (relaunch) {
+      try { app.relaunch(); } catch { /* the data goes at the next start anyway */ }
+    }
+    app.exit(0);
+  }, 300);
+  return { ok: true, relaunch };
+});
+
+// The launch after it: the data folder is emptied before anything opens
+// it (called at the top of this file, so only function declarations and
+// what is defined before that call). bin (OpenMix's yt-dlp) stays. What
+// can't be deleted yet (still locked): the next launch tries again.
+function wipeMarkerPath() {
+  return path.join(app.getPath('userData'), 'wipe-pending');
+}
+function wipeDataFolderAtLaunch() {
+  const fs = require('fs');
+  const dir = app.getPath('userData');
+  if (!fs.existsSync(wipeMarkerPath())) return;
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  let left = 0;
+  for (const n of names) {
+    if (n === 'wipe-pending' || n === 'bin') continue;
+    try {
+      fs.rmSync(path.join(dir, n), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      left++;
+    }
+  }
+  if (!left) {
+    try { fs.rmSync(wipeMarkerPath(), { force: true }); } catch { /* done again next time */ }
+  }
+  console.log(`[data] OpenMix data deleted${left ? ` (${left} items still in use: next launch)` : ''}`);
+}
+
+// Manual library cleanup (see library.pruneMissing): which of these files
+// are gone — their folder is there, they aren't. A file whose folder can't
+// be reached (USB drive unplugged, NAS off) is never reported as gone: it
+// counts as unknown. → { missing: [paths], unknown }
+ipcMain.handle('paths-check', async (_e, list) => {
+  const files = (Array.isArray(list) ? list : [])
+    .filter((p) => typeof p === 'string' && p.length < 4096 && path.isAbsolute(p) && !/^[\\/]{2}[.?][\\/]/.test(p))
+    .slice(0, 50000);
+  const folders = new Map(); // folder → promise of "it is there" (one look each, 3 s at most)
+  const missing = [];
+  let unknown = 0;
+  const check = async (p) => {
+    const dir = path.dirname(p);
+    if (!folders.has(dir)) {
+      folders.set(dir, Promise.race([fsp.stat(dir).then((s) => s.isDirectory(), () => false), sleep(3000).then(() => false)]));
+    }
+    if (!(await folders.get(dir))) {
+      unknown++;
+      return;
+    }
+    try {
+      await fsp.access(p);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') missing.push(p);
+      else unknown++;
+    }
+  };
+  for (let i = 0; i < files.length; i += 16) await Promise.all(files.slice(i, i + 16).map(check));
+  return { missing, unknown };
+});
+
+// Length of an audio file from its headers (see mediaDuration), or null —
+// the background analysis leaves very long files (DJ mixes, recordings) to
+// an explicit load
+ipcMain.handle('media-duration', async (_e, p) => {
+  const file = readablePath(p);
+  return file ? mediaDuration(file) : null;
 });

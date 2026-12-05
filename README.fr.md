@@ -60,7 +60,8 @@ L'interface est en anglais par défaut : passe-la en français dans
 - **Bibliothèque** : aperçus de vague sans charger, tri par BPM / tonalité /
   durée, sons déjà joués pendant la soirée écrits en vert, rangement par
   glisser-déposer dans « Ma musique OpenMix »
-- **Plugins VST®3** en insert sur les voies du mixer (Windows)
+- **Plugins VST®3** en insert sur les voies du mixer (Windows ; optionnel,
+  désactivé par défaut)
 - **Téléchargement par lien** (yt-dlp) — optionnel et désactivé par défaut,
   pour ce que tu as le droit de télécharger : voir
   [Téléchargement par lien](#téléchargement-par-lien-optionnel)
@@ -151,12 +152,19 @@ npm run dist:portable  # → version portable sans installation
 ```
 
 Avant d'empaqueter, `npm run dist` compile l'hôte VST3 (`npm run build:vst`,
-voir plus bas) et régénère [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
-(`npm run notices`) ; il s'arrête si la licence d'un paquet embarqué n'est pas
-dans la liste autorisée de `tools/gen-notices.js`.
+qui demande Visual Studio 2022 : voir plus bas) et régénère
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) (`npm run notices`) ; il
+s'arrête si la licence d'un paquet embarqué n'est pas dans la liste autorisée
+de `tools/gen-notices.js`, ou si `node_modules` ne correspond pas à
+`package-lock.json` (lance `npm ci`).
 
 > ⚠️ Si la fenêtre ne s'ouvre pas : vérifie que la variable d'environnement
 > `ELECTRON_RUN_AS_NODE` n'est pas définie dans ton terminal.
+
+> Pour enquêter sur un bug : les outils de développement (F12) marchent
+> quand OpenMix tourne depuis les sources ; un OpenMix installé ne les active
+> que s'il est lancé avec `--devtools` (dans PowerShell :
+> `& "$env:LOCALAPPDATA\Programs\turbo-mix\OpenMix.exe" --devtools`).
 
 ## Plugins VST®3 (Windows)
 
@@ -165,24 +173,35 @@ dans la liste autorisée de `tools/gen-notices.js`.
      voir les règles d'usage livrées avec le SDK (VST3_Usage_Guidelines.pdf,
      sections 1 à 4 et 14). -->
 
-Chaque voie du mixer a un bouton **VST** sous son fader : choisis un effet VST3
-installé et il est inséré sur ce deck, après l'EQ et le filtre (le casque
+**Désactivés par défaut** : active-les dans ⚙ Paramètres → Plugins VST3 →
+« Activer les plugins VST3 », puis redémarre OpenMix. Les plugins tournent
+dans OpenMix avec le même accès à ton PC, et ce mode coupe la sandbox de
+Chromium pour la fenêtre d'OpenMix : n'utilise que des plugins de confiance.
+
+Une fois activés, le bouton **VST** sous le fader de chaque voie du mixer
+insère un effet VST3 installé sur ce deck, après l'EQ et le filtre (le casque
 l'entend aussi). Re-clique sur le bouton pour ouvrir l'interface du plugin, le
 bypasser, le changer ou le retirer. Le plugin et ses réglages sont gardés par
 deck et reviennent au prochain lancement.
 
-- Les plugins sont cherchés dans `C:\Program Files\Common Files\VST3` et dans
-  les dossiers ajoutés dans ⚙ Paramètres.
+- OpenMix liste les plugins quand tu le demandes : « Rechercher les plugins
+  VST3 » (dans le menu du bouton VST ou dans ⚙ Paramètres) regarde dans
+  `C:\Program Files\Common Files\VST3` et dans les dossiers que tu ajoutes,
+  et la liste est gardée pour les lancements suivants.
 - L'insert ajoute un retard fixe (environ 17 ms), compensé comme le keylock :
   la grille, le SYNC et les cues restent pile à l'heure.
 - Les effets calés sur le tempo (delays, LFO…) reçoivent le BPM du deck.
-- Un plugin qui plante est coupé au lieu de faire tomber OpenMix, et un plugin
-  qui a fait planter OpenMix n'est pas rechargé automatiquement.
+- Un plugin qui plante est en général juste coupé, sans faire tomber
+  OpenMix ; un plugin qui a fait planter OpenMix pendant son chargement,
+  l'enregistrement de ses réglages ou l'ouverture de son interface n'est pas
+  rechargé automatiquement au lancement suivant.
 
 Compiler l'hôte natif depuis les sources : `npm run build:vst` (Visual Studio
 2022 avec le C++, CMake et git ; le SDK VST 3 de Steinberg, licence MIT, est
-téléchargé la première fois). `OPENMIX_VST_PATH` ajoute des dossiers de plugins
-(séparés par `;`) pour les tests.
+téléchargé la première fois). Sans Visual Studio, définis `OPENMIX_NO_VST=1`
+(dans PowerShell : `$env:OPENMIX_NO_VST = "1"`) : `npm run dist` construit
+alors un installeur sans les inserts VST3. `OPENMIX_VST_PATH` ajoute des
+dossiers de plugins (séparés par `;`) pour les tests.
 
 VST est une marque déposée de Steinberg Media Technologies GmbH. *(VST is a
 registered trademark of Steinberg Media Technologies GmbH.)*
@@ -198,9 +217,9 @@ registered trademark of Steinberg Media Technologies GmbH.)*
 - Les morceaux sont lus en streaming. Pour qu'un morceau se recharge
   instantanément, OpenMix garde un cache temporaire qui se vide tout seul
   (limité en taille et en ancienneté, les moins récemment utilisés partent
-  en premier) ; les morceaux réservés aux abonnés (Go+) ne sont jamais
-  gardés après la séance. Les morceaux SoundCloud ne s'exportent pas sur clé
-  USB.
+  en premier) ; les morceaux réservés aux abonnés (Go+), et les stems qui en
+  sont tirés, ne sont jamais gardés après la séance. Les morceaux SoundCloud
+  ne s'exportent pas sur clé USB.
 - Les morceaux SoundCloud sont crédités à SoundCloud, avec des liens vers la
   page du morceau et vers l'artiste.
 - Les flux que SoundCloud livre chiffrés (DRM) sont signalés 🔒 et ne sont
@@ -240,12 +259,17 @@ vont dans le dossier `Musique\OpenMix` (modifiable dans ⚙ Paramètres).
 ## Console téléphone
 
 Le serveur démarre automatiquement avec l'app (port **8722**), pour que
-téléphones et invités se connectent sans appairage : **tous les appareils du
-même réseau peuvent ouvrir la console et la page invités.** Utilise la console
+téléphones et invités se connectent sans appairage : **tous les appareils
+d'un réseau auquel ton PC est connecté (Wi-Fi, Ethernet, un VPN comme
+Tailscale) peuvent ouvrir la console et la page invités.** Utilise la console
 sur un réseau de confiance (ta box ou le partage de connexion de ton
-téléphone). Au
-premier lancement, le pare-feu Windows peut te demander l'autorisation :
-autorise les réseaux privés.
+téléphone). Au premier lancement, le pare-feu Windows peut te demander
+l'autorisation : autorise les réseaux privés, et vérifie que Windows
+considère le réseau où tu mixes comme privé (Paramètres → Réseau et Internet
+→ Wi-Fi ou Ethernet → ce réseau → Type de profil réseau → Réseau privé). Par
+défaut, Windows classe les nouveaux réseaux, partage de connexion du
+téléphone compris, en public, et le pare-feu empêche alors les téléphones
+d'arriver jusqu'à OpenMix.
 
 - **Navigateur** : ouvre `http://IP_DU_PC:8722` sur le téléphone (même Wi-Fi)
 - **Appli Android** : une WebView plein écran en paysage ; elle demande l'IP
@@ -335,7 +359,7 @@ propres télécommandes, bots ou intégrations :
 | `/guest` | GET | Page invités : votes + messages (HTML) |
 | `/state` | GET | État complet du mix (JSON, ~400 ms de fraîcheur) : decks (titre, BPM, position, tempo, volume, filtre, EQ, boucle, cues, master, sync), crossfader, BPM master, volume master |
 | `/wave?d=N` | GET | Vague compacte du deck N (24 pts/s, 3 bandes 0-255) |
-| `/lib` | GET | Bibliothèque courante (noms + BPM) |
+| `/lib` | GET | La vue de bibliothèque ouverte sur le PC (noms + BPM) |
 | `/guest/lib` | GET | Ce que les invités voient de la bibliothèque : les morceaux jouables seulement (noms + BPM) |
 | `/requests` | GET | Votes des invités (JSON) ; leurs messages ne sont inclus que pour les requêtes faites depuis le PC lui-même |
 | `/cmd` | POST | Commande JSON — voir ci-dessous |
@@ -490,9 +514,9 @@ OpenMix s'appuie sur le travail des autres — merci à :
 
 MIT — libre d'utilisation, de modification et de partage (voir
 [LICENSE](LICENSE)). Les composants tiers gardent leurs propres licences :
-voir [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). La licence MIT
-couvre uniquement le code d'OpenMix : elle ne donne aucun droit sur les
-marques et logos ci-dessous (y compris le logo VST Compatible de Steinberg).
+voir [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). La licence MIT ne
+donne aucun droit sur les marques citées ci-dessous ni sur leurs logos (y
+compris le logo VST Compatible de Steinberg).
 **OpenMix : libérer le mix.**
 
 ## Marques citées

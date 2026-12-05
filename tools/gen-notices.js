@@ -2,17 +2,22 @@
 // OpenMix ships but didn't write. MIT, ISC and BSD licences require their
 // copyright notice to travel with every copy, the installer included.
 //
-//   node tools/gen-notices.js          -> writes THIRD_PARTY_NOTICES.txt
-//   node tools/gen-notices.js --check  -> same, then exits with an error if
-//                                         anything needs attention (a licence
-//                                         outside the allowlist below,
-//                                         node_modules out of sync with
-//                                         package-lock.json, or a VST 3 SDK
-//                                         licence that changed)
+//   node tools/gen-notices.js          -> regenerates THIRD_PARTY_NOTICES.txt
+//                                         (npm run notices)
+//   node tools/gen-notices.js --check  -> the same before a build (predist),
+//                                         and says when the file was out of
+//                                         date (commit it); in CI (the CI
+//                                         variable set) an out-of-date file
+//                                         fails the check instead
+// Both exit with an error and leave the file untouched when the notices
+// can't be trusted: a licence outside the allowlist below, packages
+// missing from node_modules or not matching package-lock.json, or a VST 3
+// SDK licence that changed. A broken checkout can't degrade the file.
 //
 // What is listed:
-// - the PRODUCTION dependency tree as installed in node_modules (what
-//   electron-builder packs into app.asar; devDependencies are left out);
+// - the PRODUCTION dependency tree as installed in node_modules: what
+//   electron-builder packs into app.asar, plus the peer dependencies npm
+//   installs with it (devDependencies are left out);
 // - Electron, whose Chromium / Node.js / FFmpeg notices ship as
 //   LICENSES.chromium.html next to OpenMix.exe;
 // - the code compiled into the native VST3 host (Steinberg VST 3 SDK,
@@ -30,10 +35,11 @@ const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'THIRD_PARTY_NOTICES.txt');
 const EOL = '\r\n'; // read on Windows, often in Notepad
 const CHECK = process.argv.includes('--check');
+const IN_CI = !!process.env.CI && !/^(0|false)$/i.test(process.env.CI);
 
-// Licences that are fine to bundle in an MIT app. Anything else is
-// reported (and fails --check), so a dependency update can't slip a
-// copyleft or unknown licence into the installer unnoticed.
+// Licences that are fine to bundle in an MIT app. Anything else is an
+// error (predist stops), so a dependency update can't slip a copyleft or
+// unknown licence into the installer unnoticed.
 const ALLOWED = new Set(['MIT', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause', '0BSD',
   'Apache-2.0', 'BlueOak-1.0.0', 'CC0-1.0', 'Unlicense', 'Python-2.0', 'Zlib']);
 
@@ -66,6 +72,7 @@ const problems = [];
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 const readText = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
 const LOCK = (() => { try { return readJson(path.join(ROOT, 'package-lock.json')); } catch { return null; } })();
+if (!LOCK || !LOCK.packages) problems.push('package-lock.json is missing or unreadable: node_modules can\'t be checked against it');
 // One line-ending style, no BOM, plain spaces (the SDK's LICENSE.txt has
 // no-break spaces), no trailing blanks
 const clean = (s) => String(s).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
@@ -82,20 +89,29 @@ function resolvePkg(name, fromDir) {
   }
 }
 
-// The production tree: the app's dependencies (and the optional ones that
-// are installed), then theirs, recursively
+// The production tree as npm installs it: the app's dependencies, then
+// theirs, recursively, through regular, optional and peer dependencies.
+// npm 7+ installs peers (the app's own too) and counts a production
+// package's peers as production. electron-builder 26 packs only
+// dependencies and optionalDependencies, so a package reached only as a
+// peer may be listed without being shipped: an extra notice is harmless, a
+// missing one isn't. Only a missing regular dependency is an error here:
+// npm skips optional peers, and every peer with legacy-peer-deps;
+// checkLock() reports a peer the lockfile expects.
 function collect() {
   const found = new Map(); // real path -> package folder
   const queue = [ROOT];
   while (queue.length) {
     const dir = queue.shift();
     const pj = readJson(path.join(dir, 'package.json'));
-    const optional = pj.optionalDependencies || {};
-    const names = new Set([...Object.keys(pj.dependencies || {}), ...Object.keys(optional)]);
+    const optional = Object.keys(pj.optionalDependencies || {});
+    // npm's precedence: optionalDependencies, then dependencies, then peers
+    const required = new Set(Object.keys(pj.dependencies || {}).filter((n) => !optional.includes(n)));
+    const names = new Set([...required, ...optional, ...Object.keys(pj.peerDependencies || {})]);
     for (const name of [...names].sort()) {
       const at = resolvePkg(name, dir);
       if (!at) {
-        if (!(name in optional)) problems.push(`${name} (needed by ${pj.name}) is not installed: run npm ci`);
+        if (required.has(name)) problems.push(`${name} (needed by ${pj.name}) is not installed: run npm ci`);
         continue;
       }
       const real = fs.realpathSync(at);
@@ -151,10 +167,18 @@ function licenseOf(pj) {
 }
 
 // SPDX expression: "(MIT OR Apache-2.0)" needs one allowed alternative,
-// "MIT AND CC0-1.0" needs both
+// "MIT AND CC0-1.0" needs both. Brackets are solved innermost first, so
+// "(MIT OR Apache-2.0) AND GPL-3.0-only" is refused; unbalanced brackets
+// are refused too.
+const flatAllowed = (s) => s.split(/\s+OR\s+/i)
+  .some((alt) => alt.trim().split(/\s+AND\s+/i).every((id) => ALLOWED.has(id.trim())));
 function allowed(expr) {
-  return expr.replace(/[()]/g, ' ').split(/\s+OR\s+/i)
-    .some((alt) => alt.trim().split(/\s+AND\s+/i).every((id) => ALLOWED.has(id.trim())));
+  let e = String(expr);
+  for (let prev = null; e !== prev;) {
+    prev = e;
+    e = e.replace(/\(([^()]*)\)/g, (_, inner) => (flatAllowed(inner) ? ' MIT ' : ' NOASSERTION '));
+  }
+  return !/[()]/.test(e) && flatAllowed(e);
 }
 
 const LICENSE_FILE = /^(licen[cs]e|copying|notice)([-._].*)?$/i;
@@ -294,16 +318,21 @@ entry('Demucs - https://github.com/facebookresearch/demucs - MIT', [
 
 out('', RULE, 'VST is a registered trademark of Steinberg Media Technologies GmbH.');
 
-// --- Write (only when something changed) ---
+// --- Write (only when something changed, and only trustworthy notices) ---
 // (the licence texts are multi-line strings: one EOL style everywhere).
 // Line endings don't count as a change: a checkout with LF endings
 // (macOS, Linux) must not see the file rewritten at every run.
 const text = lines.join('\n').replace(/\n/g, EOL) + EOL;
 const old = readText(OUT);
 const changed = old === null || old.replace(/\r\n/g, '\n') !== text.replace(/\r\n/g, '\n');
-if (changed) fs.writeFileSync(OUT, text, 'utf8');
+const stale = old === null ? 'missing' : 'out of date';
+// A CI build must ship the committed file, the one the README links to
+if (CHECK && IN_CI && changed) problems.push(`${path.basename(OUT)} is ${stale}: run npm run notices and commit it`);
+const write = changed && !problems.length;
+if (write) fs.writeFileSync(OUT, text, 'utf8');
 console.log(`${path.basename(OUT)}: ${npmPkgs.length} npm packages (${summary}), Electron,`
   + ` VST 3 SDK${sdkLicense ? '' : ' (built-in licence copy)'}, node-addon-api, node-api-headers,`
-  + ` cmake-js${changed ? ' - written' : ' - unchanged'}`);
-for (const p of problems) console.warn(`warning: ${p}`);
-if (CHECK && problems.length) process.exit(1);
+  + ` cmake-js - ${write ? 'written' : changed ? 'NOT written: fix the errors below' : 'unchanged'}`);
+for (const p of problems) console.error(`error: ${p}`);
+if (write && CHECK) console.warn(`${path.basename(OUT)} was ${stale} and has been regenerated: commit it`);
+if (problems.length) process.exit(1);

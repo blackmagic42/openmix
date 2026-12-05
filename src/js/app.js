@@ -1022,7 +1022,7 @@ function renderPads(i) {
   // FX and SAMPLER carry TEXT (names): smaller font to fit everything
   ui.padsEl.classList.toggle('pads-text', ui.padMode === 'fx' || ui.padMode === 'smp');
   ui.pads.forEach((p, idx) => {
-    p.classList.remove('set', 'on');
+    p.classList.remove('set', 'on', 'missing');
     if (ui.padMode === 'hotcue') {
       p.textContent = String.fromCharCode(65 + idx); // A B C D E F G H
       p.title = t('hotcue_pad_title');
@@ -1038,11 +1038,12 @@ function renderPads(i) {
       if (ui._padFxHeld === idx) p.classList.add('on');
     } else if (ui.padMode === 'smp') {
       const s = samplerBank[idx];
-      p.textContent = s ? s.name.slice(0, 10) : t('sampler_add_label');
-      if (s) p.classList.add('set');
-      p.title = s
-        ? t('sampler_pad_filled_title', { name: s.name })
-        : t('sampler_pad_empty_title');
+      // (a sample whose file isn't there right now: see samplerRetryMissing)
+      p.textContent = s ? `${s.missing ? '⚠ ' : ''}${s.name.slice(0, 10)}` : t('sampler_add_label');
+      if (s) p.classList.add(s.missing ? 'missing' : 'set');
+      p.title = !s ? t('sampler_pad_empty_title')
+        : s.missing ? t('sampler_pad_missing_title', { name: s.name, path: s.path })
+          : t('sampler_pad_filled_title', { name: s.name });
     } else if (LOOP_BEATS[idx] == null) {
       // left half of LOOP mode: IN · OUT · ✕ (the manual loop lives there)
       p.textContent = idx === 0 ? 'IN' : idx === 1 ? 'OUT' : '✕';
@@ -1058,6 +1059,8 @@ function renderPads(i) {
       p.title = t('loop_resize_title', { label });
     }
   });
+  // sampler pads shown: samples missing at launch get another try
+  if (ui.padMode === 'smp') samplerRetryMissing();
 }
 
 // Play/Pause with SYNC realignment: when a synced deck STARTS, its red
@@ -1711,8 +1714,14 @@ function ensureStems(i, silent) {
       // INST = bass + melodies: both are always muted/restored
       // TOGETHER, so they're merged into a single buffer (−25 % memory:
       // 4 decoded stems weigh ~500 MB per 6-min track)
-      const [vocals, drums, bass, other] = await Promise.all(
-        ['vocals', 'drums', 'bass', 'other'].map((k) => decodeStemFile(res.stems[k])));
+      // decoded one after the other: each file's copy and the decoder's
+      // memory go before the next one (all four at once peaked at ~1 GB)
+      const bufs = [];
+      for (const k of ['vocals', 'drums', 'bass', 'other']) {
+        bufs.push(await decodeStemFile(res.stems[k]));
+        if (engine.decks[i].track !== track) return false;
+      }
+      const [vocals, drums, bass, other] = bufs;
       for (let c = 0; c < bass.numberOfChannels; c++) {
         const a = bass.getChannelData(c);
         const b = other.getChannelData(Math.min(c, other.numberOfChannels - 1));
@@ -1768,8 +1777,14 @@ function pumpStemQueue() {
     pumpStemQueue();
   }, 3000);
 }
+// Not for a 30 s SoundCloud preview (its stems would be useless), nor for a
+// very long track (a DJ mix: many minutes of separation and gigabytes of
+// memory) — VOX/DRM/INST still separate those on request
+const AUTO_STEMS_MAX_S = 15 * 60;
 function autoPrepareStems(i) {
   if (localStorage.getItem('autoStems') === '0') return;
+  const d = engine.decks[i];
+  if (!d.track || d.track.snippet || (d.duration || 0) > AUTO_STEMS_MAX_S) return;
   stemAutoQueue.add(i);
   pumpStemQueue();
 }
@@ -1930,9 +1945,13 @@ function padFxPress(i, idx, on) {
 // --- SAMPLER: one sound per pad, bank SHARED by the 4 decks ---
 // Empty pad: choose one or more files (they fill the following pads).
 // Filled pad: plays it immediately (press again = restart). Right-click: removes.
-// Paths are remembered (localStorage) and reloaded at startup.
-const samplerBank = Array(PAD_COUNT).fill(null); // { path, name, buffer }
+// Paths are remembered (localStorage) and reloaded at startup. A sample
+// whose file can't be read then (USB drive not plugged in, NAS off…) keeps
+// its pad, shown as missing ({ path, name, buffer: null, missing: true }),
+// and is tried again (see samplerRetryMissing): only right-click removes it.
+const samplerBank = Array(PAD_COUNT).fill(null); // { path, name, buffer, missing? }
 let samplerGain = null;
+const sampleName = (path) => String(path).replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
 
 function samplerSave() {
   try {
@@ -1940,16 +1959,24 @@ function samplerSave() {
   } catch { /* non-blocking */ }
 }
 
-async function samplerLoadSlot(idx, path) {
+async function samplerDecode(path) {
+  const raw = await window.api.readFile(path);
+  if (!raw) throw new Error('unreadable');
+  const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  return engine.ctx.decodeAudioData(ab);
+}
+
+// restoring: the bank at launch — a file that can't be read stays on its
+// pad as missing. Otherwise (a file just picked) the pad stays empty.
+async function samplerLoadSlot(idx, path, restoring = false) {
   try {
-    const raw = await window.api.readFile(path);
-    const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-    const buffer = await engine.ctx.decodeAudioData(ab);
-    const name = String(path).replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
-    samplerBank[idx] = { path, name, buffer };
+    const buffer = await samplerDecode(path);
+    if (restoring && samplerBank[idx]) return false; // a sample was put there meanwhile
+    samplerBank[idx] = { path, name: sampleName(path), buffer };
     return true;
   } catch {
-    samplerBank[idx] = null;
+    if (restoring && samplerBank[idx]) return false;
+    samplerBank[idx] = restoring ? { path, name: sampleName(path), buffer: null, missing: true } : null;
     return false;
   }
 }
@@ -1958,10 +1985,40 @@ async function samplerInit() {
   let paths = null;
   try { paths = JSON.parse(localStorage.getItem('samplerBank')); } catch { /* nothing */ }
   if (!Array.isArray(paths)) return;
-  await Promise.all(paths.slice(0, PAD_COUNT).map((p, idx) => (p ? samplerLoadSlot(idx, p) : null)));
-  samplerSave(); // purges files that no longer exist
+  await Promise.all(paths.slice(0, PAD_COUNT).map((p, idx) => (typeof p === 'string' && p ? samplerLoadSlot(idx, p, true) : null)));
+  samplerRetryAt = Date.now(); // (they were just tried)
+  samplerSave();
   deckUI.forEach((_, d) => { if (deckUI[d].padMode === 'smp') renderPads(d); });
 }
+
+// One missing sample tried again (one read at a time per pad) → true when
+// it's back. Removed or replaced meanwhile: left as it is now.
+async function samplerRetrySlot(idx) {
+  const s = samplerBank[idx];
+  if (!s || !s.missing || s.retrying) return false;
+  s.retrying = true;
+  try {
+    const buffer = await samplerDecode(s.path);
+    if (samplerBank[idx] !== s) return false;
+    samplerBank[idx] = { path: s.path, name: s.name, buffer };
+    return true;
+  } catch {
+    return false;
+  } finally {
+    s.retrying = false;
+  }
+}
+// Every missing sample tried again — when OpenMix gets the focus back (a
+// drive plugged in meanwhile) and when a deck shows its sampler pads; at
+// most every 5 s
+let samplerRetryAt = 0;
+async function samplerRetryMissing() {
+  if (!samplerBank.some((s) => s && s.missing) || Date.now() - samplerRetryAt < 5000) return;
+  samplerRetryAt = Date.now();
+  const back = await Promise.all(samplerBank.map((s, idx) => (s && s.missing ? samplerRetrySlot(idx) : false)));
+  if (back.some(Boolean)) deckUI.forEach((_, d) => { if (deckUI[d].padMode === 'smp') renderPads(d); });
+}
+window.addEventListener('focus', () => { samplerRetryMissing(); });
 
 async function samplerAssign(idx) {
   const paths = await window.api.pickSamples();
@@ -1980,6 +2037,14 @@ function samplerPress(i, idx) {
   const slot = samplerBank[idx];
   if (!slot) {
     samplerAssign(idx);
+    return;
+  }
+  if (!slot.buffer) {
+    // its file isn't there: tried again now (it plays at the next press)
+    samplerRetrySlot(idx).then((back) => {
+      if (back) deckUI.forEach((_, d) => { if (deckUI[d].padMode === 'smp') renderPads(d); });
+      flashStatus(t(back ? 'sampler_back_status' : 'sampler_missing_status', { name: slot.name }));
+    });
     return;
   }
   engine.resume();
@@ -2790,13 +2855,29 @@ const rowByTrack = new Map();
 
 function flashStatus(msg) {
   libStatus.textContent = msg;
+  libStatus.title = msg; // le tooltip donne le message ENTIER (barre trop étroite)
   clearTimeout(statusTimer);
   // after 4 s we RESTORE the last library status (an analysis in
   // progress must not be wiped out by a passing flash)
   statusTimer = setTimeout(() => {
-    libStatus.textContent = libLastMsg || (library ? t('lib_tracks_count', { n: library.tracks.length }) : '');
+    const back = libLastMsg || (library ? t('lib_tracks_count', { n: library.tracks.length }) : '');
+    libStatus.textContent = back;
+    libStatus.title = back;
   }, 4000);
 }
+
+// La barre de statut est SÉLECTIONNABLE, et un clic copie le message entier
+// dans le presse-papiers (les erreurs y sont tronquées par la largeur)
+libStatus.addEventListener('click', () => {
+  const msg = libStatus.textContent;
+  if (!msg) return;
+  navigator.clipboard.writeText(msg).then(() => {
+    const keep = msg;
+    libStatus.textContent = t('status_copied');
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => { libStatus.textContent = keep; }, 1200);
+  }).catch(() => {});
+});
 
 const library = new Library(engine.ctx, {
   onListChanged: renderLibrary,
@@ -2819,7 +2900,27 @@ const library = new Library(engine.ctx, {
       }
     });
   },
-  onStatus: (msg) => { libLastMsg = msg; libStatus.textContent = msg; }
+  onStatus: (msg) => { libLastMsg = msg; libStatus.textContent = msg; },
+  // The library file couldn't be read as it is (see readJsonSafe in
+  // main.js): the DJ is told what happened, once, at launch
+  onCacheIssue: (issue) => {
+    const when = issue.backupAt ? new Date(issue.backupAt).toLocaleString(getLang()) : '?';
+    const aside = issue.aside ? t('library_damaged_kept', { name: issue.aside }) : '';
+    const key = issue.status === 'restored' ? 'library_restored'
+      : issue.status === 'corrupt' ? 'library_damaged' : 'library_unreadable';
+    askChoice(t(`${key}_title`), t(`${key}_text`, { date: when }) + aside,
+      [{ id: 'ok', label: t('ok'), primary: true, focus: true }]);
+  },
+  // A save failed (on: true) or works again (false): said in the status
+  // line, which keeps it until the next library message
+  onSaveError: (on) => {
+    if (!on) {
+      flashStatus(t('library_save_ok_again'));
+      return;
+    }
+    libLastMsg = t('library_save_failed');
+    libStatus.textContent = libLastMsg;
+  }
 });
 
 // PREVIEW cell: artwork (small square) + waveform. The waveform appears
@@ -2986,7 +3087,7 @@ function renderLibrary() {
       tr.addEventListener('dblclick', () => openScLikes(track.acctIdx));
     } else if (track.scAccountRow) {
       // SoundCloud account row (b2b): enter = ITS playlists, right-click =
-      // remove the account from the list
+      // remove the account from the list, or mark it as the DJ's own
       tr.addEventListener('dblclick', () => openScAccount(track.acctIdx));
       tr.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -3105,17 +3206,20 @@ function showPlaylistMenu(e, p) {
       return;
     }
     flashStatus(t('export_preparing', { name: p.name }));
-    // SoundCloud tracks without a local copy are downloaded first
-    for (const ref of p.tracks) {
-      if (ref.sc && !ref.path) {
-        flashStatus(t('downloading_track', { name: ref.name }));
-        await ensureLocalCopy(ref);
-      }
-    }
+    // SoundCloud tracks are streamed, never exported (main leaves them out
+    // and counts them: skippedSc)
     const items = p.tracks.map(ref => library.exportData(ref));
     const res = await window.api.exportPlaylist(p.name, items);
     if (res.ok) {
-      flashStatus(t('export_done', { name: p.name, count: res.count, skipped: res.skipped ? t('export_done_skipped', { n: res.skipped }) : '', dir: res.dir }));
+      const sc = res.skippedSc ? t('export_sc_skipped', { n: res.skippedSc }) : '';
+      const msg = t('export_done', { name: p.name, count: res.count, skipped: res.skipped ? t('export_done_skipped', { n: res.skipped }) : '', dir: res.dir }) + sc;
+      // (kept on the status line: it must be read before unplugging the drive)
+      if (sc) {
+        libLastMsg = msg;
+        libStatus.textContent = msg;
+      } else {
+        flashStatus(msg);
+      }
     } else if (!res.canceled) {
       flashStatus(t('playlist_export_error', { error: res.error }));
     }
@@ -3135,31 +3239,48 @@ function showPlaylistMenu(e, p) {
 }
 
 // Right-click menu on a 👤 SoundCloud account row: remove the account
-// (end of the b2b — the friend's tokens don't stay on the PC)
+// (end of the b2b — the friend's token and their traces in the cache
+// don't stay on the PC; main.js sc-remove-account), or mark it as the
+// DJ's own (main.js sc-set-owner)
 function showScAccountMenu(e, acctRow) {
   ctxMenu.textContent = '';
-  const d = document.createElement('div');
-  d.className = 'ctx-item';
-  d.textContent = t('remove_account_label', { name: String(acctRow.name || '').replace(/^👤 /, '') });
-  d.addEventListener('click', async () => {
-    hideCtxMenu();
-    const r = await window.api.scRemoveAccount(acctRow.acctIdx);
+  const name = String(acctRow.name || '').replace(/^👤 /, '');
+  const addItem = (label, fn) => {
+    const d = document.createElement('div');
+    d.className = 'ctx-item';
+    d.textContent = label;
+    d.addEventListener('click', () => { hideCtxMenu(); fn(); });
+    ctxMenu.appendChild(d);
+  };
+  if (!acctRow.owner && acctRow.acctId) {
+    addItem(t('sc_owner_menu'), async () => {
+      const r = await window.api.scSetOwner(acctRow.acctId).catch(() => null);
+      if (!r || !r.ok) return;
+      flashStatus(t('sc_owner_set', { name }));
+      if (library.scAccountsView) library.loadScAccounts();
+    });
+  }
+  addItem(t('remove_account_label', { name }), async () => {
+    const r = await window.api.scRemoveAccount(acctRow.acctId || acctRow.acctIdx);
     if (!r.ok) {
       flashStatus(t('sc_error', { error: r.error }));
       return;
     }
     flashStatus(t('sc_account_removed'));
     // The account indexes have shifted (splice): the view's per-account
-    // caches are worthless now, and the tree must start from scratch
+    // caches and its position are worthless now (searches and pasted
+    // links name the view's account by id: a removed one falls back to
+    // the owner's), and the tree must start from scratch
     library.scPlaylistsByAcct = {};
     library.scPlaylists = null;
+    library.scAcctIdx = null;
+    if (library.scAcctId === acctRow.acctId) library.scAcctId = null;
     await refreshScStatus();
     buildTree();
     openSoundCloud(); // re-dispatch: prompt / playlists / account list
   });
-  ctxMenu.appendChild(d);
   ctxMenu.style.left = `${Math.min(e.clientX, window.innerWidth - 260)}px`;
-  ctxMenu.style.top = `${Math.min(e.clientY, window.innerHeight - 50)}px`;
+  ctxMenu.style.top = `${Math.min(e.clientY, window.innerHeight - ctxMenu.childElementCount * 30 - 20)}px`;
   ctxMenu.classList.remove('hidden');
 }
 
@@ -3364,7 +3485,9 @@ async function loadTrackToDeck(i, track, autoplay = false) {
   if (ui.loading) {
     const prev = ui.loading;
     prev.cancelled = true;
-    if (prev.track && prev.track.sc && !prev.track.path && window.api.scCancel) window.api.scCancel(prev.track.scId);
+    // (a SoundCloud track from the history or a playlist may carry a path:
+    // it is downloading all the same — see loadForDeck)
+    if (prev.track && prev.track.sc && window.api.scCancel) window.api.scCancel(prev.track.scId);
     flashStatus(t('load_cancelled', { n: i + 1, old: prev.track.name, name: track.name }));
   }
   const job = { track, cancelled: false };
@@ -4006,7 +4129,7 @@ function gpSideLabel(st, side) {
   if (st.mode === 'fx') return `${p} ${PADFX[idx] ? PADFX[idx].label : 'FX'}`;
   if (st.mode === 'smp') {
     const s = samplerBank[idx];
-    return `${p} ${s ? s.name.slice(0, 7) : '+'}`;
+    return `${p} ${s ? `${s.missing ? '⚠' : ''}${s.name.slice(0, 7)}` : '+'}`;
   }
   const li = st.cur.r - 1; // left pad of the row: IN / OUT / ✕
   return side > 0
@@ -4169,7 +4292,7 @@ function gpPadLabel(mode, idx, scale) {
   if (mode === 'fx') return PADFX[idx] ? PADFX[idx].label : 'FX';
   if (mode === 'smp') {
     const s = samplerBank[idx];
-    return s ? s.name.slice(0, 8) : '+';
+    return s ? `${s.missing ? '⚠' : ''}${s.name.slice(0, 8)}` : '+';
   }
   if (LOOP_BEATS[idx] == null) return idx === 0 ? 'IN' : idx === 1 ? 'OUT' : '✕';
   const b = LOOP_BEATS[idx] * (scale || 1);
@@ -6043,7 +6166,7 @@ function ledTick() {
       for (let p = 0; p < 8; p++) {
         let on = true;
         if (ui.padMode === 'hotcue') on = !!(d.hotCues && d.hotCues[p] != null);
-        else if (ui.padMode === 'smp') on = !!samplerBank[p];
+        else if (ui.padMode === 'smp') on = !!(samplerBank[p] && samplerBank[p].buffer); // (missing: dark)
         else if (fxHeld != null) on = MIDI_HW_PAD_MAP.fx[p] === fxHeld;
         midi.setLed(LED_PAD_CH[i], base + p, on);
       }
@@ -6126,6 +6249,13 @@ btnDeckCount.insertAdjacentElement('afterend', btnGuests);
 const guestPanel = document.createElement('div');
 guestPanel.id = 'guest-panel';
 guestPanel.className = 'hidden';
+// Two parts: the head (link, network chooser, QR code) changes only with
+// the network info (refreshGuestNet), the list (requests, messages) with
+// each 'guest-req' push. Votes coming in several times a second no longer
+// close the network dropdown under the DJ's cursor.
+const guestPanelHead = document.createElement('div');
+const guestPanelList = document.createElement('div');
+guestPanel.append(guestPanelHead, guestPanelList);
 document.body.appendChild(guestPanel);
 
 // Everything in a request comes from a phone on the network: shown as
@@ -6138,6 +6268,26 @@ const guestArt = (v) => (typeof v.art === 'string' && GUEST_ART_RE.test(v.art) ?
 function guestBpmText(raw) {
   const b = Number(raw);
   return raw != null && raw !== '' && Number.isFinite(b) && b > 0 ? String(Math.round(b * 10) / 10) : '';
+}
+// The DJ's own tracks by request name: the scanned folder, the playlists
+// and the SoundCloud view (everything the guests' library tab can list),
+// plus the history, whose names the guests heard. Names are cut the way
+// main.js stores them. Any phone can attach a SoundCloud link and a cover
+// to a request, even to one for the DJ's own track: for those, the panel
+// ignores what the phones sent. Only matched here, never sent to phones.
+const guestKey = (n) => String(n ?? '').trim().slice(0, 200);
+function guestOwnTracks() {
+  const byName = new Map();
+  const add = (tr) => {
+    if (!tr || !tr.name || !(tr.path || tr.scId) || tr.scPlaylist || tr.scAccountRow) return;
+    const k = guestKey(tr.name);
+    if (!byName.has(k)) byName.set(k, tr);
+  };
+  library.tracks.forEach(add);
+  (library.playlists || []).forEach((p) => ((p && p.tracks) || []).forEach(add));
+  (library.history || []).forEach(add);
+  library.scTracks.forEach(add);
+  return byName;
 }
 
 // Phone / guest server: address, networks, startup error (remote-start).
@@ -6166,6 +6316,7 @@ function remoteNetSelect(info, onChange) {
   sel.addEventListener('change', async () => {
     const r = await window.api.remoteSetIface(sel.value || null).catch(() => null);
     if (r) onChange(r);
+    else sel.value = info.iface || ''; // not saved: shows the network still in use
   });
   return sel;
 }
@@ -6179,23 +6330,38 @@ async function refreshGuestNet(info) {
     guestQrUrl = url;
     guestQrData = qr;
   }
-  renderGuestPanel();
+  renderGuestHead();
 }
 
 function guestCount() {
   return guestData.votes.reduce((s, v) => s + (Number(v.votes) || 0), 0) + guestData.msgs.length;
 }
 function renderGuestPanel() {
-  const cnt = document.getElementById('guest-count');
-  if (cnt) cnt.textContent = String(guestCount());
+  renderGuestHead();
+  renderGuestList();
+}
+let guestHeadKey = '';
+function renderGuestHead() {
   if (guestPanel.classList.contains('hidden')) return;
-  guestPanel.textContent = '';
+  const guestUrl = guestNet && guestNet.ok ? `${guestNet.url}/guest` : '';
+  const qrShown = guestQrData && guestQrUrl === guestUrl ? guestQrUrl : '';
+  // Same address, networks and QR code as on screen: nothing is rebuilt (a
+  // dropdown the DJ has open stays open)
+  const key = JSON.stringify([guestNet && guestNet.ok, guestNet && guestNet.error, guestUrl,
+    guestNet && guestNet.iface, guestNet && guestNet.candidates, qrShown]);
+  if (key === guestHeadKey) return;
+  guestHeadKey = key;
+  // Rebuilt after the DJ's own change: the focus stays on the chooser (left
+  // on the page, the next key, Space for one, would drive the active deck)
+  const focused = document.activeElement;
+  const refocus = !!focused && focused.tagName === 'SELECT' && guestPanelHead.contains(focused);
+  guestPanelHead.textContent = '';
   const head = document.createElement('div');
   head.className = 'gp-head';
   const title = document.createElement('b');
   title.textContent = t('guest_panel_title');
   head.appendChild(title);
-  const guestUrl = guestNet && guestNet.ok ? `${guestNet.url}/guest` : '';
+  let netSel = null;
   if (guestUrl) {
     // CLICKABLE LINK: opens the guest page in the browser (to test
     // or send it), right-click = copy to the clipboard
@@ -6217,22 +6383,22 @@ function renderGuestPanel() {
     });
     head.appendChild(u);
     if (guestNet.candidates && guestNet.candidates.length > 1) {
-      const sel = remoteNetSelect(guestNet, (r) => refreshGuestNet(r));
-      sel.className = 'gp-net';
-      head.appendChild(sel);
+      netSel = remoteNetSelect(guestNet, (r) => refreshGuestNet(r));
+      netSel.className = 'gp-net';
+      head.appendChild(netSel);
     }
   }
   const bClear = document.createElement('button');
   bClear.textContent = t('guest_clear_label');
   bClear.addEventListener('click', async () => {
     guestData = await window.api.guestClear();
-    renderGuestPanel();
+    renderGuestList();
   });
   const bClose = document.createElement('button');
   bClose.textContent = '✕';
   bClose.addEventListener('click', () => guestPanel.classList.add('hidden'));
   head.append(bClear, bClose);
-  guestPanel.appendChild(head);
+  guestPanelHead.appendChild(head);
   // QR CODE: guests scan the screen and land straight on /guest
   const qrWrap = document.createElement('div');
   qrWrap.className = 'gp-qr';
@@ -6245,7 +6411,7 @@ function renderGuestPanel() {
     retry.textContent = t('remote_retry');
     retry.addEventListener('click', () => refreshGuestNet());
     qrWrap.append(msg, retry);
-  } else if (guestQrData && guestQrUrl === guestUrl) {
+  } else if (qrShown) {
     const img = document.createElement('img');
     img.src = guestQrData;
     img.alt = t('guest_qr_alt');
@@ -6253,27 +6419,40 @@ function renderGuestPanel() {
     span.textContent = t('guest_scan_prompt');
     qrWrap.append(img, span);
   }
-  if (qrWrap.childNodes.length) guestPanel.appendChild(qrWrap);
+  if (qrWrap.childNodes.length) guestPanelHead.appendChild(qrWrap);
+  if (refocus && netSel) netSel.focus({ preventScroll: true });
+}
+// Counter on the button, then the requests and messages
+function renderGuestList() {
+  const cnt = document.getElementById('guest-count');
+  if (cnt) cnt.textContent = String(guestCount());
+  if (guestPanel.classList.contains('hidden')) return;
+  guestPanelList.textContent = '';
   if (!guestData.votes.length && !guestData.msgs.length) {
     const e = document.createElement('div');
     e.className = 'gp-empty';
     e.textContent = t('guest_no_requests_yet');
-    guestPanel.appendChild(e);
+    guestPanelList.appendChild(e);
   }
   // Section titles: requests are clearly separated from messages
   const gpSection = (txt) => {
     const s = document.createElement('div');
     s.className = 'gp-sect';
     s.textContent = txt;
-    guestPanel.appendChild(s);
+    guestPanelList.appendChild(s);
   };
   if (guestData.votes.length) {
     gpSection(t('guest_requests_section', { n: guestData.votes.length }));
   }
+  const own = guestData.votes.length ? guestOwnTracks() : null;
   guestData.votes.forEach((v) => {
-    const scUrl = guestScUrl(v);
-    const art = guestArt(v);
     const name = String(v.name ?? '');
+    // The DJ's own track comes first: its own BPM, its SoundCloud cover
+    // if it has one, and a click loads it. The link, cover and BPM a phone
+    // sent are only used when the DJ has no track with that name.
+    const mine = own.get(guestKey(name)) || null;
+    const scUrl = mine ? null : guestScUrl(v);
+    const art = mine ? (mine.sc ? guestArt({ art: mine.artwork }) : null) : guestArt(v);
     const row = document.createElement('div');
     row.className = 'gp-row';
     const votesEl = document.createElement('span');
@@ -6291,7 +6470,8 @@ function renderGuestPanel() {
     nameEl.className = 'gp-name';
     nameEl.textContent = name;
     row.appendChild(nameEl);
-    if (scUrl) {
+    // A SoundCloud track: the guests' link, or the DJ's own SoundCloud track
+    if (scUrl || (mine && mine.sc)) {
       const sc = document.createElement('span');
       sc.className = 'gp-sc';
       sc.textContent = 'SC';
@@ -6300,14 +6480,12 @@ function renderGuestPanel() {
     // Always present: markFailed puts its ⚠ in front of it
     const bpmEl = document.createElement('span');
     bpmEl.className = 'gp-bpm';
-    bpmEl.textContent = guestBpmText(v.bpm);
+    bpmEl.textContent = guestBpmText(mine ? mine.bpm : v.bpm);
     row.appendChild(bpmEl);
     row.title = scUrl
       ? t('guest_sc_request_title')
       : t('guest_click_load_title');
     row.addEventListener('click', async () => {
-      // Request coming from the guests' SOUNDCLOUD SEARCH: open the
-      // link in the library, then load the track on the active deck
       // A vote that fails must not vanish silently: the row stays,
       // flagged, with the reason — the DJ knows what to do
       const markFailed = (reason) => {
@@ -6320,6 +6498,16 @@ function renderGuestPanel() {
         row.title = reason;
         flashStatus(reason);
       };
+      // The DJ's own track first, looked up again (the library may have
+      // changed since the list was drawn)
+      const tr = guestOwnTracks().get(guestKey(name)) || mine;
+      if (tr) {
+        loadTrackToDeck(activeDeck, tr);
+        guestPanel.classList.add('hidden');
+        return;
+      }
+      // Request coming from the guests' SOUNDCLOUD SEARCH: open the
+      // link in the library, then load the track on the active deck
       if (scUrl) {
         flashStatus(t('guest_loading_sc', { name }));
         const ok = await library.loadScUrl(scUrl);
@@ -6334,23 +6522,16 @@ function renderGuestPanel() {
         markFailed(t('guest_sc_load_failed', { name }));
         return;
       }
-      const tr = [...library.tracks, ...library.scTracks].find(
-        (track) => !track.scPlaylist && !track.scAccountRow && track.name === name);
-      if (tr) {
-        loadTrackToDeck(activeDeck, tr);
-        guestPanel.classList.add('hidden');
-      } else {
-        markFailed(t('guest_track_not_found', { name }));
-      }
+      markFailed(t('guest_track_not_found', { name }));
     });
-    guestPanel.appendChild(row);
+    guestPanelList.appendChild(row);
   });
   if (guestData.msgs.length) gpSection(t('guest_messages_section', { n: guestData.msgs.length }));
   guestData.msgs.slice().reverse().forEach((m) => {
     const row = document.createElement('div');
     row.className = 'gp-msg';
     row.textContent = String(m.msg ?? '');
-    guestPanel.appendChild(row);
+    guestPanelList.appendChild(row);
   });
 }
 btnGuests.addEventListener('click', () => {
@@ -6369,11 +6550,11 @@ window.api.onGuestReq((d) => {
       ? t('guest_new_request', { name: top.name, votes: top.votes })
       : t('guest_new_message'));
   }
-  renderGuestPanel();
+  renderGuestList(); // the head (network dropdown) stays as it is
 });
 window.api.guestGet().then((d) => {
   guestData = d;
-  renderGuestPanel();
+  renderGuestList();
 });
 // The phone / guest server starts with the app: if it could not (port
 // taken by another program, OpenMix opened twice), say so right away
@@ -6842,6 +7023,9 @@ async function refreshRemoteSettings(info) {
   const r = info || await window.api.remoteStart().catch(() => null);
   if (!r) return;
   noteRemoteStatus(r);
+  // An open REQUESTS panel shows the same server: its link, QR code or
+  // error card follow (refreshGuestNet never calls back here)
+  if (!guestPanel.classList.contains('hidden')) refreshGuestNet(r);
   const urlEl = document.getElementById('set-remote-url');
   urlEl.textContent = r.ok ? t('remote_url_label', { url: r.url }) : remoteErrorText(r.error);
   urlEl.classList.toggle('set-warn', !r.ok);
@@ -6849,10 +7033,7 @@ async function refreshRemoteSettings(info) {
   const netEl = document.getElementById('set-remote-net');
   netEl.textContent = '';
   if (r.ok && r.candidates && r.candidates.length > 1) {
-    netEl.appendChild(remoteNetSelect(r, (r2) => {
-      refreshRemoteSettings(r2);
-      if (!guestPanel.classList.contains('hidden')) refreshGuestNet(r2);
-    }));
+    netEl.appendChild(remoteNetSelect(r, (r2) => refreshRemoteSettings(r2)));
   }
   netEl.classList.toggle('hidden', !netEl.childNodes.length);
 }
@@ -6863,6 +7044,7 @@ document.getElementById('btn-settings').addEventListener('click', () => {
   refreshDevices();
   renderMidiTable();
   refreshRemoteSettings();
+  refreshYtAccount(); // a sign-in YouTube ended since shows up here
 });
 document.getElementById('btn-close-settings').addEventListener('click', () => {
   midi.cancelLearn();
@@ -7394,6 +7576,9 @@ async function dropIntoFolder(dest, dt) {
 
 function folderLabel(p) { return isNativeRoot(p) ? t('dl_native_root') : `📁 ${String(p).split(/[\\/]/).pop()}`; }
 
+// Why dl-place refused ('not_audio' is a code from main.js)
+const placeFailedText = (error) => (error === 'not_audio' ? t('dl_place_not_audio') : t('dl_place_failed', { error }));
+
 async function placeFiles(paths, dest, track) {
   let ok = 0;
   let lastErr = '';
@@ -7409,7 +7594,7 @@ async function placeFiles(paths, dest, track) {
     followDeckPath(p, r.path);
   }
   if (!ok) {
-    flashStatus(t('dl_place_failed', { error: lastErr }));
+    flashStatus(placeFailedText(lastErr));
     return;
   }
   flashStatus(paths.length === 1
@@ -7548,41 +7733,120 @@ const btnYt = document.getElementById('btn-ytdlp');
 
 // YOUTUBE ACCOUNT: age-restricted videos ("Sign in to confirm your age")
 // and YouTube's bot checks need a signed-in Google account — see yt-login
-// in main.js. yt-dlp then downloads with that account's cookies.
-const YT_AUTH_RE = /sign in|confirm your age|age[- ]restricted|inappropriate for some users|--cookies|login required|members[- ]only/i;
+// in main.js. Two routes, each explained and asked the first time (main.js
+// remembers the answer and refuses either route without a yes; ⚙ changes
+// it): the default browser's session, or an OpenMix sign-in window.
+// Members-only videos are not retried: the sign-in isn't meant for them.
+const YT_AUTH_RE = /sign in|confirm your age|age[- ]restricted|inappropriate for some users|--cookies|login required/i;
 // yt-dlp couldn't read the browser's cookies (database locked while the
 // browser is open, Chrome/Edge app-bound encryption on Windows…)
 // (yt-dlp: "Could not copy Chrome cookie database", "Failed to decrypt with
 // DPAPI", "could not find firefox cookies database"…). Not the "Sign in…
 // use --cookies" message, which also contains the word "cookies".
 const YT_COOKIE_READ_RE = /could not copy .*cookie|failed to decrypt|dpapi|app.bound|cookies? database|could not find .*cookies/i;
-const ytAuthRetried = new Map(); // url → { browser, window }: routes already tried
+const ytAuthRetried = new Map(); // url → { account, browser, window }: routes already retried with
+// YouTube's own links: the only ones a YouTube sign-in can help (main.js
+// gives no cookies to any other site)
+function isYouTubeUrl(u) {
+  try {
+    return /(^|\.)(youtube\.com|youtu\.be)$/i.test(new URL(u).hostname.replace(/\.$/, ''));
+  } catch {
+    return false;
+  }
+}
 
+// Last state from main.js: { signedIn, hasData, browser, browserCookies
+// (true / false / null: never asked), loginConsent }
+let ytAcct = null;
 async function refreshYtAccount() {
   if (!window.api.ytAccount) return false;
-  const st = await window.api.ytAccount().catch(() => ({ signedIn: false }));
+  const st = (await window.api.ytAccount().catch(() => null)) || { signedIn: false };
+  ytAcct = st;
   const el = document.getElementById('set-yt-account');
   if (el) {
-    el.textContent = st.signedIn
-      ? t('yt_account_on')
-      : (st.browser ? t('yt_account_browser', { browser: st.browser.name }) : t('yt_account_off'));
+    el.textContent = st.signedIn ? t('yt_account_on')
+      // a sign-in YouTube ended, or one this PC can't read: shown, with Sign out
+      : st.hasData ? t('yt_account_stale')
+        : (st.browser && st.browserCookies === true) ? t('yt_account_browser', { browser: st.browser.name })
+          : t('yt_account_off');
+    el.classList.toggle('set-warn', !st.signedIn && !!st.hasData);
   }
-  document.getElementById('set-yt-logout')?.classList.toggle('hidden', !st.signedIn);
+  // Sign out as soon as OpenMix holds anything for YouTube, even expired
+  document.getElementById('set-yt-logout')?.classList.toggle('hidden', !st.signedIn && !st.hasData);
+  // The browser route's switch (its yes, remembered by main.js)
+  document.getElementById('set-yt-browser-row')?.classList.toggle('hidden', !st.browser);
+  const box = document.getElementById('set-yt-browser');
+  if (box) box.checked = st.browserCookies === true;
+  const label = document.getElementById('set-yt-browser-label');
+  if (label && st.browser) label.textContent = t('yt_browser_cookies_label', { browser: st.browser.name });
   return !!st.signedIn;
 }
 
-async function ytLogin() {
+// The browser route, explained before yt-dlp reads anything (lead: why —
+// a video needs a sign-in — or none, from the ⚙ switch). The answer is
+// remembered by main.js. → 'browser' (yes), 'window' (the OpenMix window
+// instead: no to the browser) or null (cancelled, nothing remembered)
+async function ytAskBrowserConsent(browser, lead) {
+  const name = browser.name;
+  const choice = await askChoice(
+    t('yt_browser_consent_title', { browser: name }),
+    [lead, t('yt_browser_consent_body', { browser: name })].filter(Boolean).join('\n\n'),
+    [
+      { id: 'browser', label: t('yt_browser_consent_use', { browser: name }), primary: true },
+      ...(lead ? [{ id: 'window', label: t('yt_browser_consent_window') }] : []),
+      { id: null, label: t('cancel'), focus: true }
+    ]);
+  if (choice === 'browser' || choice === 'window') {
+    await window.api.ytSetConsent('browser', choice === 'browser').catch(() => null);
+  }
+  return choice;
+}
+
+// Before the OpenMix sign-in window: what happens, the first time (the
+// yes is remembered by main.js, Sign out asks again). lead: why (a video
+// needs a sign-in) — then the question is asked even once explained.
+// → true: open the window
+async function ytAskLogin(lead) {
+  const st = (await window.api.ytAccount().catch(() => null)) || {};
+  if (st.loginConsent && !lead) return true;
+  const text = [lead, st.loginConsent ? '' : t('yt_login_consent_body'), lead ? t('yt_login_resume_note') : '']
+    .filter(Boolean).join('\n\n');
+  const choice = await askChoice(
+    t(st.loginConsent ? 'yt_login_now_title' : 'yt_login_consent_title'),
+    text,
+    [{ id: 'login', label: t('yt_login_consent_ok'), primary: true }, { id: null, label: t('cancel'), focus: true }]);
+  if (choice !== 'login') return false;
+  if (st.loginConsent) return true;
+  return !!(await window.api.ytSetConsent('login', true).catch(() => null));
+}
+
+async function ytLogin(lead = '') {
+  if (!(await ytAskLogin(lead))) return false;
   flashStatus(t('yt_login_opening'));
-  const r = await window.api.ytLogin().catch(() => ({ ok: false }));
+  const r = (await window.api.ytLogin().catch(() => null)) || { ok: false };
   await refreshYtAccount();
   flashStatus(r.ok ? t('yt_login_ok') : t('yt_login_cancelled'));
   return !!r.ok;
 }
 document.getElementById('set-yt-login')?.addEventListener('click', () => ytLogin());
 document.getElementById('set-yt-logout')?.addEventListener('click', async () => {
-  await window.api.ytLogout();
+  await window.api.ytLogout().catch(() => null);
   await refreshYtAccount();
   flashStatus(t('yt_logout_done'));
+});
+// ⚙ switch of the browser route: ticking it is a yes (after the same
+// explanation as the dialog), unticking it a no — yt-dlp stops reading it
+document.getElementById('set-yt-browser')?.addEventListener('change', async (e) => {
+  const browser = ytAcct && ytAcct.browser;
+  if (browser && e.target.checked) {
+    if ((await ytAskBrowserConsent(browser, '')) === 'browser') {
+      flashStatus(t('yt_browser_cookies_on', { browser: browser.name }));
+    }
+  } else if (browser) {
+    await window.api.ytSetConsent('browser', false).catch(() => null);
+    flashStatus(t('yt_browser_cookies_off', { browser: browser.name }));
+  }
+  await refreshYtAccount();
 });
 refreshYtAccount();
 
@@ -7656,42 +7920,73 @@ async function ytDownload(url, deckIdx = null, destDir = null, opts = {}) {
     if (n) setTimeout(() => ytDownload(n.url, n.deck, n.dest, n.opts || {}), 50);
     ytUpdateButton();
   };
-  // Video that needs a SIGN-IN (age restriction, bot check):
-  //  1) retry right away with the session of the DEFAULT BROWSER, without
-  //     asking anything (the fastest route);
-  //  2) browser cookies unreadable (Chrome/Edge encrypt and lock them on
-  //     Windows) or still refused: offer the OpenMix sign-in window;
-  //  3) refused even with that account: the account isn't confirmed adult.
+  // YouTube video that needs a SIGN-IN (age restriction, bot check) — any
+  // other site just fails (main.js gives it no cookies). Every video is
+  // first tried without an account; then:
+  //  1) signed in to YouTube in OpenMix: retried right away with that
+  //     account — the only downloads it is used for;
+  //  2) not signed in: the session of the DEFAULT BROWSER, explained and
+  //     asked the first time (remembered, ⚙ to change), then retried;
+  //  3) browser cookies unreadable (Chrome/Edge encrypt and lock them on
+  //     Windows), refused, or still refused: offer the OpenMix sign-in
+  //     window (explained the first time too), then retried with it;
+  //  4) refused even with that account: the account isn't confirmed adult.
+  // The dialogs never block the page: decks and controllers keep running.
   const dest = destDir || dlDestPath();
-  const authErr = !res.ok && !res.cancelled && YT_AUTH_RE.test(res.error || '');
-  const cookieErr = !res.ok && !authErr && opts.browserCookies && YT_COOKIE_READ_RE.test(res.error || '');
+  const ytLink = isYouTubeUrl(url);
+  const authErr = ytLink && !res.ok && !res.cancelled && YT_AUTH_RE.test(res.error || '');
+  const cookieErr = ytLink && !res.ok && !authErr && opts.browserCookies && YT_COOKIE_READ_RE.test(res.error || '');
   if (authErr || cookieErr) {
+    // The routes really used for this link: a route counts once its retry
+    // is queued, never when its question was cancelled
     const tried = ytAuthRetried.get(url) || {};
-    ytAuthRetried.set(url, tried);
-    const acct = await window.api.ytAccount().catch(() => ({}));
-    if (!tried.browser && !acct.signedIn && acct.browser && !cookieErr) {
-      tried.browser = true;
+    const acct = (await window.api.ytAccount().catch(() => null)) || {};
+    let route = null; // 'account' | 'browser' | 'window' | 'stop' (cancelled) | null (all tried)
+    let lead = cookieErr
+      ? t('yt_browser_cookies_unreadable_lead', { browser: (acct.browser && acct.browser.name) || '?' })
+      // (still signed in after a retry with the account: that account is refused)
+      : acct.signedIn && (tried.account || opts.useAccount) ? t('yt_account_refused_lead') : t('yt_auth_needed_lead');
+    if (acct.signedIn && !tried.account && !opts.useAccount) {
+      route = 'account';
+    } else if (!tried.browser && !acct.signedIn && acct.browser && !cookieErr && acct.browserCookies !== false) {
+      route = acct.browserCookies === true
+        ? 'browser'
+        : ((await ytAskBrowserConsent(acct.browser, lead)) || 'stop');
+      lead = ''; // already said: the sign-in window doesn't repeat it
+    } else if (!tried.window) {
+      route = 'window';
+    }
+    if (route === 'account') {
+      ytAuthRetried.set(url, { ...tried, account: true });
+      flashStatus(t('yt_using_account'));
+      ytQueue.unshift({ url, deck: deckIdx, dest, opts: { ...opts, useAccount: true, browserCookies: false } });
+      next();
+      return;
+    }
+    if (route === 'browser') {
+      ytAuthRetried.set(url, { ...tried, browser: true });
       flashStatus(t('yt_using_browser_cookies', { browser: acct.browser.name }));
       ytQueue.unshift({ url, deck: deckIdx, dest, opts: { ...opts, browserCookies: true } });
       next();
       return;
     }
-    if (!tried.window) {
-      tried.window = true;
-      const ask = cookieErr
-        ? t('yt_browser_cookies_unreadable_confirm', { browser: (acct.browser && acct.browser.name) || '?' })
-        : t('yt_auth_needed_confirm');
-      if (window.confirm(ask) && (await ytLogin())) {
-        ytQueue.unshift({ url, deck: deckIdx, dest, opts: { ...opts, browserCookies: false } });
-        next();
-        return;
-      }
-    } else {
+    if (route === 'window' && (await ytLogin(lead))) {
+      // (retried with the account just signed in)
+      ytAuthRetried.set(url, { ...tried, window: true, account: true });
+      ytQueue.unshift({ url, deck: deckIdx, dest, opts: { ...opts, useAccount: true, browserCookies: false } });
+      next();
+      return;
+    }
+    if (route === null) {
       // already retried with an account: the account itself is refused
       flashStatus(t('yt_auth_still_blocked'));
       next();
       return;
     }
+    // Cancelled (a question, or the sign-in window closed without signing
+    // in): nothing counts as tried, the next try of this link asks again.
+    // The failure below.
+    ytAuthRetried.delete(url);
   }
   if (res.ok) ytAuthRetried.delete(url);
   if (!res.ok) {
@@ -7859,7 +8154,7 @@ async function wsSearch() {
   }
   if (useSc) {
     jobs.push((async () => {
-      const r = await window.api.scSearch(q, library.scAcctIdx ?? 0).catch((e) => ({ ok: false, error: String(e) }));
+      const r = await window.api.scSearch(q, library.scViewAcct()).catch((e) => ({ ok: false, error: String(e) }));
       const items = r.ok ? (r.tracks || []).map((tr) => {
         const sep = (tr.name || '').indexOf(' - ');
         return {
@@ -7956,6 +8251,68 @@ function askText(title, def = '') {
     cancelBtn.addEventListener('click', onCancel);
     input.addEventListener('keydown', onKey);
   });
+}
+
+// --- Small choice dialog, in the page (window.confirm would freeze the
+// whole page, MIDI controllers included, until answered). One at a time:
+// a second one waits for the first. buttons: [{ id, label, primary?,
+// focus? }] — focus: the button selected at first (the safe answer).
+// Resolves the id of the button pressed, or null (Escape). While it is
+// open, the keyboard only drives the dialog: Space never starts a deck.
+let choiceQueue = Promise.resolve();
+function askChoice(title, text, buttons) {
+  const show = () => new Promise((resolve) => {
+    const ov = document.getElementById('choice-overlay');
+    const bar = document.getElementById('choice-actions');
+    if (!ov || !bar) {
+      resolve(null);
+      return;
+    }
+    document.getElementById('choice-title').textContent = title;
+    document.getElementById('choice-text').textContent = text;
+    bar.textContent = '';
+    const before = document.activeElement;
+    const els = buttons.map((b) => {
+      const el = document.createElement('button');
+      el.textContent = b.label;
+      if (b.primary) el.className = 'choice-primary';
+      el.addEventListener('click', () => done(b.id ?? null));
+      bar.appendChild(el);
+      return el;
+    });
+    const onKey = (e) => {
+      e.stopPropagation(); // never reaches the deck shortcuts
+      if (e.type !== 'keydown') return;
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const i = els.indexOf(document.activeElement);
+        els[(i + (e.shiftKey ? els.length - 1 : 1)) % els.length].focus();
+        return;
+      }
+      e.preventDefault();
+      if (e.repeat) return;
+      if (e.key === 'Escape') done(null);
+      else if ((e.key === 'Enter' || e.key === ' ') && els.includes(document.activeElement)) document.activeElement.click();
+    };
+    let answered = false;
+    function done(id) {
+      if (answered) return;
+      answered = true;
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keyup', onKey, true);
+      ov.classList.add('hidden');
+      bar.textContent = '';
+      try { before?.focus?.({ preventScroll: true }); } catch { /* gone */ }
+      resolve(id);
+    }
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('keyup', onKey, true);
+    ov.classList.remove('hidden');
+    (els[buttons.findIndex((b) => b.focus)] || els[els.length - 1])?.focus();
+  });
+  const next = choiceQueue.then(show, show);
+  choiceQueue = next.catch(() => null);
+  return next;
 }
 
 // --- Playlists: action bar ---
@@ -8077,20 +8434,6 @@ btnPlPlay.addEventListener('click', () => {
   flashStatus(t('playlist_first_track_queue', { name: p.name, n: i + 1, count: p.tracks.length - 1 }));
 });
 
-// Downloads a playlist's SoundCloud tracks to disk (Music/TurboMix)
-async function ensureLocalCopy(ref) {
-  if (!ref || !ref.sc || !ref.scId) return;
-  // The track's original account goes with the request (private/Go+)
-  const r = await window.api.scDownloadTo(ref.scId, ref.name, ref.acctIdx);
-  if (r.ok) {
-    ref.path = r.path;
-    library.savePlaylists();
-    flashStatus(t('track_downloaded_hard', { name: ref.name }));
-  } else {
-    flashStatus(t('download_error', { error: r.error }));
-  }
-}
-
 // --- Right-click menu on a track: add to a playlist, remove… ---
 const ctxMenu = document.getElementById('ctx-menu');
 
@@ -8110,10 +8453,11 @@ function showTrackMenu(e, track, idx) {
   };
   library.playlists.forEach((p) => {
     addItem(t('add_to_playlist_label', { name: p.name }), () => {
+      // (a SoundCloud track stays a reference: streamed when loaded, never
+      // saved as a file)
       const ref = library.addToPlaylist(p, track);
       if (ref) {
         flashStatus(t('added_to_playlist', { track: track.name, playlist: p.name }));
-        if (ref.sc && !ref.path) ensureLocalCopy(ref);
       } else {
         flashStatus(t('already_in_playlist'));
       }
@@ -8136,7 +8480,7 @@ function showTrackMenu(e, track, idx) {
     const place = async (destDir) => {
       const r = await window.api.dlPlace(track.path, destDir);
       if (!r.ok) {
-        flashStatus(t('dl_place_failed', { error: r.error }));
+        flashStatus(placeFailedText(r.error));
         return;
       }
       library.relocateTrack(track, r);
@@ -8189,8 +8533,7 @@ function showTrackMenu(e, track, idx) {
     const name = await askText(t('new_playlist_name_prompt'), `Playlist ${library.playlists.length + 1}`);
     if (!name) return;
     const p = library.createPlaylist(name);
-    const ref = library.addToPlaylist(p, track);
-    if (ref && ref.sc && !ref.path) ensureLocalCopy(ref);
+    library.addToPlaylist(p, track);
     flashStatus(t('added_to_new_playlist', { track: track.name, playlist: name }));
   });
   if (library.mode === 'pl' && library.plOpen) {
@@ -8199,9 +8542,78 @@ function showTrackMenu(e, track, idx) {
       if (real >= 0) library.removeFromPlaylist(library.plOpen, real);
     });
   }
+  if (library.mode === 'hist') {
+    addItem(t('history_remove_label'), () => {
+      if (library.removeFromHistory(track)) flashStatus(t('history_removed', { name: track.name }));
+    });
+    addItem(t('history_clear_label'), () => confirmClearHistory());
+  }
   ctxMenu.style.left = `${Math.min(e.clientX, window.innerWidth - 260)}px`;
   ctxMenu.style.top = `${Math.min(e.clientY, window.innerHeight - ctxMenu.childElementCount * 30 - 10)}px`;
   ctxMenu.classList.remove('hidden');
+}
+
+// Erases the whole play history (History right-click, ⚙ Privacy & data)
+async function confirmClearHistory() {
+  if (!library.history.length) {
+    flashStatus(t('history_empty'));
+    return false;
+  }
+  const choice = await askChoice(t('history_clear_title'), t('history_clear_text', { n: library.history.length }), [
+    { id: 'clear', label: t('history_clear_ok'), primary: true },
+    { id: null, label: t('cancel'), focus: true }
+  ]);
+  if (choice !== 'clear') return false;
+  library.clearHistory();
+  flashStatus(t('history_cleared'));
+  return true;
+}
+
+// --- ⚙ Privacy & data: the flows behind the screen's buttons ---
+// (also: confirmClearHistory above, the sizes with window.api.dataUsage(),
+// the SoundCloud and stems caches with window.api.dataClear(kind), files
+// that are gone with library.pruneMissing())
+
+// Every sign-in on this PC (all the SoundCloud accounts, YouTube) is
+// forgotten; the library and the settings stay
+async function forgetAllSignIns() {
+  const choice = await askChoice(t('privacy_forget_signins_title'), t('privacy_forget_signins_text'), [
+    { id: 'forget', label: t('privacy_forget_signins_ok'), primary: true },
+    { id: null, label: t('cancel'), focus: true }
+  ]);
+  if (choice !== 'forget') return false;
+  const r = await window.api.dataClear('signins').catch(() => null);
+  if (!r || !r.ok) return false;
+  await refreshScStatus().catch(() => {});
+  buildTree(); // (the SoundCloud node loses its account nodes)
+  refreshYtAccount();
+  flashStatus(t('privacy_forget_signins_done'));
+  return true;
+}
+
+// "Delete all my OpenMix data": main asks itself (a native dialog) and
+// erases what it can at once; this page's own storage goes too, nothing is
+// saved any more, and OpenMix restarts — the rest is erased at that launch,
+// before anything opens it. The portable build closes instead: the user
+// starts it again.
+async function wipeAllData() {
+  const r = await window.api.dataWipeAll({
+    title: t('privacy_wipe_title'),
+    detail: t('privacy_wipe_detail'),
+    ok: t('privacy_wipe_ok'),
+    cancel: t('cancel')
+  }).catch(() => null);
+  if (!r || !r.ok) return false;
+  sessionReady = false; // the deck session is not saved any more
+  library.stopSaving();
+  try {
+    localStorage.clear();
+    sessionStorage.clear();
+  } catch { /* erased at the next launch anyway */ }
+  if (r.relaunch) flashStatus(t('privacy_wipe_restarting'));
+  else await askChoice(t('privacy_title'), t('privacy_wipe_manual'), [{ id: 'ok', label: t('ok'), primary: true, focus: true }]);
+  await window.api.dataWipeRestart().catch(() => null);
+  return true;
 }
 
 async function scLoad() {
@@ -8244,10 +8656,32 @@ btnScLogin.addEventListener('click', async () => {
     await refreshScStatus();
     buildTree(); // the SoundCloud node changes shape (👤 nodes per account)
     library.loadScMine(r.index ?? 0);
+    if (r.askOwner && r.id) scAskOwner(r.id, r.name || 'SoundCloud', r.ownerName);
   } else {
     flashStatus(t('sc_error', { error: r.error }));
   }
 });
+
+// After a sign-in, main.js asks whether this account is the DJ's own: no
+// account is any more (theirs was removed), or a new one joins the one
+// marked as theirs (ownerName: on a fresh install, a friend may have
+// signed in first). Theirs serves whatever names no account (pasted
+// links, older history entries). No: nothing changes; the account row's
+// right-click menu can change it later.
+async function scAskOwner(id, name, ownerName = null) {
+  const body = typeof ownerName === 'string'
+    ? t('sc_owner_body_switch', { name, owner: ownerName || t('sc_owner_unnamed') })
+    : t('sc_owner_body', { name });
+  const choice = await askChoice(t('sc_owner_title', { name }), body, [
+    { id: 'yes', label: t('sc_owner_yes'), primary: true },
+    { id: null, label: t('sc_owner_no'), focus: true }
+  ]);
+  if (choice !== 'yes') return;
+  const r = await window.api.scSetOwner(id).catch(() => null);
+  if (!r || !r.ok) return;
+  flashStatus(t('sc_owner_set', { name }));
+  if (library.scAccountsView) library.loadScAccounts(); // (the rows' right-click menus)
+}
 
 // "My playlists" goes through openSoundCloud: in b2b it first shows WHO
 // (the account list), solo it keeps its direct behavior
@@ -8435,16 +8869,21 @@ function vstShortName(name) {
   return n.length > 9 ? `${n.slice(0, 8)}…` : n;
 }
 
-// Why the VST3 inserts can't be used. 'disabled' = VST3 mode is off (⚙)
+// Why the VST3 inserts can't be used. Codes from main.js: 'disabled' = VST3
+// mode is off (⚙), 'missing' = this build has no VST3 host
 function vstUnavailableText(inSettings) {
   if (vstHost.error === 'disabled') return t(inSettings ? 'vst_off_status' : 'vst_off_hint');
+  if (vstHost.error === 'missing') return t('vst_not_included');
   return t('vst_unavailable', { reason: vstHost.error || '…' });
 }
 
 // VST3 mode as main.js reports it: { supported, enabled (saved choice),
-// active (this launch) }. A choice not applied yet waits for a restart.
+// active (this launch), relaunch (false: OpenMix can't restart itself, the
+// portable build) }. A choice not applied yet waits for a restart.
 let vstModeState = null;
 const vstRestartPending = () => !!vstModeState && !!vstModeState.enabled !== !!vstModeState.active;
+// the portable build: the user closes OpenMix and starts it again
+const vstRestartManual = () => !!vstModeState && vstModeState.relaunch === false;
 
 function updateVstButtons() {
   stripUI.forEach((s, i) => {
@@ -8461,7 +8900,7 @@ function updateVstButtons() {
   const st = document.getElementById('set-vst-status');
   if (st) {
     st.textContent = vstRestartPending()
-      ? t('vst_restart_pending')
+      ? t(vstRestartManual() ? 'restart_manual' : 'vst_restart_pending')
       : vstHost.available ? t('vst_settings_status', { n: vstHost.plugins.length }) : vstUnavailableText(true);
     st.classList.toggle('set-warn', vstRestartPending());
   }
@@ -8540,7 +8979,8 @@ document.getElementById('set-vst-folder')?.addEventListener('click', async () =>
 
 // ⚙ VST3 MODE, off by default: plugins run inside OpenMix, so only those
 // who turn it on give up the window's Chromium sandbox (see main.js). The
-// choice applies at the next start, which is offered right away.
+// choice applies at the next start, which is offered right away (except in
+// the portable build: the user restarts it).
 const setVstEnabled = document.getElementById('set-vst-enabled');
 const setVstRestart = document.getElementById('set-vst-restart');
 function renderVstMode(m) {
@@ -8549,13 +8989,21 @@ function renderVstMode(m) {
     setVstEnabled.checked = !!vstModeState.enabled;
     setVstEnabled.disabled = !vstModeState.supported;
   }
-  setVstRestart?.classList.toggle('hidden', !vstRestartPending());
+  setVstRestart?.classList.toggle('hidden', !vstRestartPending() || vstRestartManual());
   updateVstButtons();
 }
 window.api.vstMode?.().then(renderVstMode).catch(() => {});
 setVstEnabled?.addEventListener('change', async () => {
   let m = null;
-  try { m = await window.api.vstSetEnabled(setVstEnabled.checked); } catch { /* not saved */ }
+  // Turning it on: main asks for confirmation in a native dialog, with this
+  // wording. Cancelled, the box unticks itself (renderVstMode).
+  const texts = {
+    title: t('vst_enable_confirm_title'),
+    detail: t('vst_enable_confirm_detail'),
+    ok: t('vst_enable_confirm_ok'),
+    cancel: t('cancel')
+  };
+  try { m = await window.api.vstSetEnabled(setVstEnabled.checked, texts); } catch { /* not saved */ }
   renderVstMode(m);
   if (!m) {
     const st = document.getElementById('set-vst-status');
@@ -8564,20 +9012,56 @@ setVstEnabled?.addEventListener('change', async () => {
 });
 setVstRestart?.addEventListener('click', () => restartOpenMix());
 
-// Restarts OpenMix (VST3 mode switched in ⚙): the decks come back paused
-// where they were. Never while a deck plays or the mix is being recorded.
+// Restarts OpenMix to apply a VST3 mode change (⚙), the only restart main
+// accepts: the decks come back paused where they were. Never while a deck
+// plays or the mix is being recorded, and never in the portable build (no
+// button there: the user restarts it).
+let appRestarting = false;
+const restartBlocked = () => engine.decks.some((d) => d.playing) || !!recorder;
 async function restartOpenMix() {
-  if (engine.decks.some((d) => d.playing) || recorder) {
+  if (appRestarting || !vstRestartPending() || vstRestartManual()) return;
+  const say = (key) => {
     const st = document.getElementById('set-vst-status');
-    if (st) st.textContent = t('restart_wait');
-    flashStatus(t('restart_wait'));
+    if (st) st.textContent = t(key);
+    flashStatus(t(key));
+  };
+  if (restartBlocked()) {
+    say('restart_wait');
     return;
   }
-  saveSession();
-  library.flushSave();
+  const resume = (key) => {
+    appRestarting = false;
+    if (setVstRestart) setVstRestart.disabled = false;
+    updateVstButtons();
+    say(key);
+  };
+  appRestarting = true;
+  if (setVstRestart) setVstRestart.disabled = true;
+  say('restart_now');
   // the plugins' own settings are saved, then the plugins unloaded cleanly
+  // (a few seconds at most)…
   try { await vstHost.shutdown?.(); } catch { /* host already gone */ }
-  window.api.appRestart?.();
+  // …a deck started meanwhile is never cut
+  if (restartBlocked()) {
+    resume('restart_wait');
+    return;
+  }
+  // the session and the library last, so nothing changed during that wait
+  // (a background analysis) is lost. Main lets a library write still in
+  // progress finish before it exits.
+  saveSession();
+  try { await library.flushSaveQueued(); } catch { /* main still finishes the writes in progress */ }
+  let r = false;
+  try { r = await window.api.appRestart(); } catch { /* not restarted */ }
+  if (r && r.manual) {
+    // main won't restart the portable build: the choice applies when the
+    // user starts it again
+    vstModeState = { ...vstModeState, relaunch: false };
+    renderVstMode();
+    resume('restart_manual');
+  } else if (r !== true) {
+    resume('restart_failed');
+  }
 }
 
 vstHost.init().then(async (ok) => {

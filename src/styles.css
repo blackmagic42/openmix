@@ -790,6 +790,13 @@ body.waves-lg .wave-row canvas { height: 70px; }
 }
 /* Set with the mouse / old cue on a split pad: simple neutral outline */
 .pads .pad.set-any { outline: 1px solid #8a94ae; }
+/* Sampler pad whose file isn't there right now (drive unplugged): kept,
+   dimmed, dashed — tried again on press */
+.pads .pad.missing {
+  border-style: dashed;
+  border-color: #59627a;
+  color: var(--text-faint);
+}
 /* Only one player on the deck: their pads take a tint of THEIR color */
 .pads .pad.pad-tinted {
   background: color-mix(in srgb, var(--pt) 16%, #1c212c);
@@ -1746,6 +1753,8 @@ body.waves-lg .wave-row canvas { height: 70px; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  user-select: text; /* message sélectionnable */
+  cursor: copy;      /* clic = copier le message entier */
 }
 #lib-search + #lib-status { flex: 0 1 auto; }
 
@@ -1920,6 +1929,34 @@ tr.reorder-target td { border-top: 2px solid var(--accent) !important; }
 .prompt-actions { display: flex; gap: 8px; justify-content: flex-end; }
 #prompt-ok { border-color: var(--accent); color: var(--accent); }
 #prompt-ok:hover { background: var(--accent); color: #0b0d12; }
+
+/* Choice dialog (askChoice): above Settings, which can open it */
+#choice-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 6, 10, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 95;
+}
+#choice-panel {
+  background: var(--panel-2);
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-lg);
+  padding: 18px 22px;
+  width: 460px;
+  max-width: calc(100vw - 32px);
+  max-height: 86vh;
+  overflow-y: auto;
+  box-shadow: var(--shadow-pop);
+}
+#choice-panel h3 { font-size: 13px; margin-bottom: 10px; letter-spacing: 0.3px; }
+#choice-text { font-size: 12px; line-height: 1.5; white-space: pre-line; margin-bottom: 14px; color: var(--text); }
+#choice-actions { flex-wrap: wrap; }
+.choice-primary { border-color: var(--accent); color: var(--accent); }
+.choice-primary:hover { background: var(--accent); color: #0b0d12; }
 
 /* ==========================================================================
    SETTINGS & HELP

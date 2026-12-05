@@ -9,17 +9,22 @@ const api = {
   pickFolder: () => ipcRenderer.invoke('pick-folder'),
   pickSamples: () => ipcRenderer.invoke('pick-samples'),
   pickXml: () => ipcRenderer.invoke('pick-xml'),
+  // { files, truncated, max } (truncated: part of the folder was left out)
   scanFolder: (dir) => ipcRenderer.invoke('scan-folder', dir),
   readFile: (p) => ipcRenderer.invoke('read-file', p),
   readCover: (src) => ipcRenderer.invoke('read-cover', src),
+  // the library; __loadError when it couldn't be read as it is (see
+  // readJsonSafe in main.js)
   cacheLoad: () => ipcRenderer.invoke('cache-load'),
-  cacheSave: (o) => ipcRenderer.invoke('cache-save', o),
-  cacheSaveSync: (o) => ipcRenderer.sendSync('cache-save-sync', o),
+  // → true once on disk. opts.backup: its backup gets the same content
+  cacheSave: (o, opts) => ipcRenderer.invoke('cache-save', o, opts),
+  cacheSaveSync: (o, opts) => ipcRenderer.sendSync('cache-save-sync', o, opts),
   rbGrids: () => ipcRenderer.invoke('rb-grids'),
-  // acctIdx: index of the SoundCloud account to use (b2b) — absent = account 0
-  scResolve: (url, acctIdx) => ipcRenderer.invoke('sc-resolve', url, acctIdx),
-  scFetchTrack: (scId, acctIdx) => ipcRenderer.invoke('sc-fetch-track', scId, acctIdx),
-  scDownloadTo: (scId, name, acctIdx) => ipcRenderer.invoke('sc-download-to', scId, name, acctIdx),
+  // acct: the SoundCloud account to use (b2b) — its position in the list
+  // (views on screen), its id (saved references) or 'legacy:<n>' (see
+  // scAcctRef in library.js); absent = the PC owner's account
+  scResolve: (url, acct) => ipcRenderer.invoke('sc-resolve', url, acct),
+  scFetchTrack: (scId, acct) => ipcRenderer.invoke('sc-fetch-track', scId, acct),
   stemsSeparate: (p) => ipcRenderer.invoke('stems-separate', p),
   stemsInfo: () => ipcRenderer.invoke('stems-info'),
   scWaveform: (url) => ipcRenderer.invoke('sc-waveform', url),
@@ -37,11 +42,15 @@ const api = {
   saveRecording: (data, name) => ipcRenderer.invoke('save-recording', data, name),
   exportPlaylist: (name, items) => ipcRenderer.invoke('export-playlist', name, items),
   scLogin: () => ipcRenderer.invoke('sc-login'),
-  scRemoveAccount: (acctIdx) => ipcRenderer.invoke('sc-remove-account', acctIdx),
+  scRemoveAccount: (acct) => ipcRenderer.invoke('sc-remove-account', acct),
+  // "This is my account": that account becomes the PC owner's (the one
+  // used for whatever names no account)
+  scSetOwner: (acct) => ipcRenderer.invoke('sc-set-owner', acct),
+  // { connected, accounts: [{ id, name, expired, owner }] } — never a token
   scStatus: () => ipcRenderer.invoke('sc-status'),
-  scMyPlaylists: (acctIdx) => ipcRenderer.invoke('sc-my-playlists', acctIdx),
-  scMyLikes: (acctIdx) => ipcRenderer.invoke('sc-my-likes', acctIdx),
-  scSearch: (q, acctIdx) => ipcRenderer.invoke('sc-search', q, acctIdx),
+  scMyPlaylists: (acct) => ipcRenderer.invoke('sc-my-playlists', acct),
+  scMyLikes: (acct) => ipcRenderer.invoke('sc-my-likes', acct),
+  scSearch: (q, acct) => ipcRenderer.invoke('sc-search', q, acct),
   remoteWave: (d, payload) => ipcRenderer.send('remote-wave', d, payload),
   remoteLib: (data) => ipcRenderer.send('remote-lib', data),
   guestGet: () => ipcRenderer.invoke('guest-get'),
@@ -60,11 +69,18 @@ const api = {
   vstAddFolder: () => ipcRenderer.invoke('vst-add-folder'),
   // VST3 mode (⚙): { supported, enabled (saved choice), active (this launch) }
   vstMode: () => ipcRenderer.invoke('vst-mode'),
-  vstSetEnabled: (on) => ipcRenderer.invoke('vst-set-enabled', on),
-  // restarts OpenMix (the page saves its state first); the decks come back
+  // texts: wording of main's confirmation when turning it on
+  vstSetEnabled: (on, texts) => ipcRenderer.invoke('vst-set-enabled', on, texts),
+  // restarts OpenMix to apply a VST3 mode change, and only then (the page
+  // saves its state first); the decks come back
   appRestart: () => ipcRenderer.invoke('app-restart'),
   ytLogout: () => ipcRenderer.invoke('yt-logout'),
+  // { signedIn, hasData, browser, browserCookies (true / false / null),
+  // loginConsent }
   ytAccount: () => ipcRenderer.invoke('yt-account'),
+  // answer of a consent dialog: route 'browser' (true / false) or 'login'
+  // (true); null = ask again. Returns the new ytAccount state.
+  ytSetConsent: (route, value) => ipcRenderer.invoke('yt-set-consent', route, value),
   dlInfo: () => ipcRenderer.invoke('dl-info'),
   dlMkdir: (rel, parent) => ipcRenderer.invoke('dl-mkdir', rel, parent),
   dlMoveDir: (src, destDir) => ipcRenderer.invoke('dl-move-dir', src, destDir),
@@ -74,7 +90,23 @@ const api = {
   pathForFile: (f) => { try { return webUtils.getPathForFile(f) || ''; } catch { return ''; } },
   dlChooseRoot: () => ipcRenderer.invoke('dl-choose-root'),
   dlPlace: (file, destDir) => ipcRenderer.invoke('dl-place', file, destDir),
-  onYtdlpProgress: (cb) => ipcRenderer.on('ytdlp-progress', (_e, d) => cb(d))
+  onYtdlpProgress: (cb) => ipcRenderer.on('ytdlp-progress', (_e, d) => cb(d)),
+  // --- ⚙ Privacy & data (see main.js) ---
+  // sizes (bytes) and counts: library, settings, scCache, stems, browser,
+  // logs, accounts
+  dataUsage: () => ipcRenderer.invoke('data-usage'),
+  // kind: 'sc-cache' | 'stems' | 'signins' → { ok, freed? }
+  dataClear: (kind) => ipcRenderer.invoke('data-clear', kind),
+  dataSetStemsCap: (gb) => ipcRenderer.invoke('data-set-stems-cap', gb),
+  // texts: { title, detail, ok, cancel } of main's own confirmation →
+  // { ok, relaunch } — then the page clears its storage and calls
+  // dataWipeRestart
+  dataWipeAll: (texts) => ipcRenderer.invoke('data-wipe-all', texts),
+  dataWipeRestart: () => ipcRenderer.invoke('data-wipe-restart'),
+  // → { missing: [paths whose folder is there but not the file], unknown }
+  pathsCheck: (list) => ipcRenderer.invoke('paths-check', list),
+  // length (s) from the file's headers, or null
+  mediaDuration: (p) => ipcRenderer.invoke('media-duration', p)
 };
 
 // Only OpenMix's own page, a local file, gets the bridge. The window can't

@@ -58,7 +58,7 @@ Bugs and ideas are welcome in the [Issues](https://github.com/blackmagic42/openm
 - **Library**: waveform previews without loading, sort by BPM / key /
   duration, tracks already played during the night shown in green,
   drag-and-drop organizing into "My OpenMix music"
-- **VST®3 plugins** as channel inserts (Windows)
+- **VST®3 plugins** as channel inserts (Windows; optional, off by default)
 - **Download by link** (yt-dlp) — optional and off by default, for what you
   are allowed to download: see [Downloads by link](#downloads-by-link-optional)
 - Mix recording, 2- or 4-deck mode
@@ -142,12 +142,19 @@ npm run dist:portable  # → portable version, no installation needed
 ```
 
 Before packaging, `npm run dist` builds the VST3 host (`npm run build:vst`,
-see below) and regenerates [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
-(`npm run notices`); it stops if a bundled package's licence isn't on the
-allowlist in `tools/gen-notices.js`.
+which needs Visual Studio 2022: see below) and regenerates
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) (`npm run notices`); it
+stops if a bundled package's licence isn't on the allowlist in
+`tools/gen-notices.js`, or if `node_modules` doesn't match
+`package-lock.json` (run `npm ci`).
 
 > ⚠️ If the window doesn't open: make sure the `ELECTRON_RUN_AS_NODE`
 > environment variable isn't set in your terminal.
+
+> To look into a bug: the developer tools (F12) work when OpenMix runs from
+> source; an installed OpenMix turns them on only when started with
+> `--devtools` (in PowerShell:
+> `& "$env:LOCALAPPDATA\Programs\turbo-mix\OpenMix.exe" --devtools`).
 
 ## VST®3 plugins (Windows)
 
@@ -155,24 +162,34 @@ allowlist in `tools/gen-notices.js`.
      src/img/ (unaltered, at least 76 px wide): see the VST usage guidelines
      shipped with the SDK (VST3_Usage_Guidelines.pdf, sections 1-4 and 14). -->
 
-Every mixer channel has a **VST** button under its fader: pick an installed
-VST3 effect and it is inserted on that deck, after the EQ and the filter (the
+**Off by default**: turn them on in ⚙ Settings → VST3 plugins → "Enable VST3
+plugins", then restart OpenMix. Plugins run inside OpenMix with the same
+access to your PC, and this mode turns off Chromium's sandbox for the OpenMix
+window: only use plugins you trust.
+
+Once they are on, the **VST** button under each mixer channel's fader inserts
+an installed VST3 effect on that deck, after the EQ and the filter (the
 headphone cue hears it too). Click the button again to open the plugin's own
 editor, bypass it, swap it or remove it. The plugin and its settings are kept
 per deck and come back at the next launch.
 
-- Plugins are searched in `C:\Program Files\Common Files\VST3` and in the
-  folders added in ⚙ Settings.
+- OpenMix lists the plugins when you ask: "Scan for VST3 plugins" (in the
+  VST button's menu or in ⚙ Settings) looks in
+  `C:\Program Files\Common Files\VST3` and in the folders you add, and the
+  list is kept for the next launches.
 - The insert adds a fixed latency (about 17 ms), compensated like the keylock:
   the beat grid, SYNC and cues stay exactly on time.
 - Tempo-synced effects (delays, LFOs…) receive the deck's BPM.
-- A plugin that crashes is switched off instead of taking OpenMix down with
-  it, and a plugin that crashed OpenMix is not reloaded automatically.
+- A plugin that crashes is usually just switched off, without taking OpenMix
+  down with it; one that crashed OpenMix while loading, saving its settings
+  or opening its editor is not reloaded automatically at the next launch.
 
 Building the native host from source: `npm run build:vst` (Visual Studio 2022
 with the C++ workload, CMake and git; Steinberg's VST 3 SDK, MIT license, is
-downloaded the first time). `OPENMIX_VST_PATH` adds plugin folders (separated
-by `;`) for testing.
+downloaded the first time). Without Visual Studio, set `OPENMIX_NO_VST=1` (in
+PowerShell: `$env:OPENMIX_NO_VST = "1"`): `npm run dist` then builds an
+installer without VST3 inserts. `OPENMIX_VST_PATH` adds plugin folders
+(separated by `;`) for testing.
 
 VST is a registered trademark of Steinberg Media Technologies GmbH.
 
@@ -185,8 +202,9 @@ VST is a registered trademark of Steinberg Media Technologies GmbH.
   friend's → "Remove this account"; see [PRIVACY.md](PRIVACY.md).
 - Tracks are streamed. So that a track reloads instantly, OpenMix keeps a
   temporary cache that empties itself (limited in size and age, least
-  recently used first); subscription-only (Go+) tracks are never kept after
-  the session. SoundCloud tracks can't be exported to USB.
+  recently used first); subscription-only (Go+) tracks, and stems made from
+  them, are never kept after the session. SoundCloud tracks can't be exported
+  to USB.
 - SoundCloud tracks are credited to SoundCloud, with links to the track's
   page and to the artist.
 - Streams that SoundCloud delivers encrypted (DRM) are flagged 🔒 and are
@@ -222,10 +240,14 @@ Downloaded files go to `Music\OpenMix` (changeable in ⚙ Settings).
 ## Phone console
 
 The server starts automatically with the app (port **8722**), so phones and
-guests connect with no pairing: **every device on the same network can open
-the console and the guest page.** Use it on a network you trust (your own
-router or phone hotspot). On first launch, Windows Firewall may ask: allow
-private networks.
+guests connect with no pairing: **every device on a network your PC is
+connected to (Wi-Fi, Ethernet, a VPN such as Tailscale) can open the console
+and the guest page.** Use it on a network you trust (your own router or phone
+hotspot). On first launch, Windows Firewall may ask: allow private networks,
+and make sure Windows treats the network you mix on as private (Settings →
+Network & internet → Wi-Fi or Ethernet → that network → Network profile type
+→ Private network). By default, Windows marks new networks, phone hotspots
+included, as public, and the firewall then keeps phones away from OpenMix.
 
 - **Browser**: open `http://PC_IP:8722` on the phone (same Wi-Fi)
 - **Android app**: a fullscreen landscape WebView; it asks for the PC's IP on
@@ -313,7 +335,7 @@ your own remotes, bots or integrations:
 | `/guest` | GET | Guest page: votes + messages (HTML) |
 | `/state` | GET | Full mix state (JSON, ~400 ms freshness): decks (title, BPM, position, tempo, volume, filter, EQ, loop, cues, master, sync), crossfader, master BPM, master volume |
 | `/wave?d=N` | GET | Compact waveform of deck N (24 pts/s, 3 bands 0-255) |
-| `/lib` | GET | Current library (names + BPM) |
+| `/lib` | GET | The library view open on the PC (names + BPM) |
 | `/guest/lib` | GET | What guests see of the library: playable tracks only (names + BPM) |
 | `/requests` | GET | Guest votes (JSON); guests' messages are only included for requests made from the PC itself |
 | `/cmd` | POST | JSON command — see below |
@@ -462,9 +484,9 @@ OpenMix stands on the shoulders of others — thank you:
 
 MIT — free to use, modify and share (see [LICENSE](LICENSE)). Third-party
 components keep their own licences: see
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The MIT license covers
-OpenMix's code only: it grants no rights to the trademarks and logos below
-(including Steinberg's VST Compatible logo).
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The MIT license grants
+no rights to the trademarks listed below or to their logos (including
+Steinberg's VST Compatible logo).
 **OpenMix: free the mix.**
 
 ## Trademarks
