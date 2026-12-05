@@ -8,11 +8,15 @@
     "start": "electron .",
     "icon": "electron tools/make-icon.js",
     "build:vst": "node tools/build-vst.js",
+    "build:engine": "node tools/build-engine.js",
+    "engine:snapshot": "node tools/engine-snapshot.js",
     "notices": "node tools/gen-notices.js",
-    "predist": "npm run build:vst && node tools/gen-notices.js --check",
+    "predist": "npm run build:vst && npm run build:engine && node tools/gen-notices.js --check",
     "dist": "electron-builder --win --publish never",
-    "predist:portable": "npm run build:vst && node tools/gen-notices.js --check",
-    "dist:portable": "electron-builder --win portable --publish never"
+    "predist:portable": "npm run build:vst && npm run build:engine && node tools/gen-notices.js --check",
+    "dist:portable": "electron-builder --win portable --publish never",
+    "build:goldens": "node tools/make-goldens.js",
+    "test:engine": "node tools/build-engine.js --tests"
   },
   "author": "David (blackmagic42)",
   "license": "MIT",
@@ -34,10 +38,14 @@
       "preload.js",
       "src/**/*",
       "package.json",
-      "native/vsthost/build/Release/openmix_vsthost.node"
+      "native/vsthost/build/Release/openmix_vsthost.node",
+      "engine-host.js",
+      "engine-main.js",
+      "native/engine/build/Release/openmix_engine.node"
     ],
     "asarUnpack": [
-      "native/vsthost/build/Release/openmix_vsthost.node"
+      "native/vsthost/build/Release/openmix_vsthost.node",
+      "native/engine/build/Release/openmix_engine.node"
     ],
     "extraResources": [
       {

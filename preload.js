@@ -109,6 +109,23 @@ const api = {
   mediaDuration: (p) => ipcRenderer.invoke('media-duration', p)
 };
 
-// Only OpenMix's own page, a local file, gets the bridge. The window can't
+// --- OpenMix native engine (native/engine/SPEC.md §6.5): additive block ---
+const omEngine = {
+  info: () => ipcRenderer.invoke('engine-info'),
+  connect: () => ipcRenderer.invoke('engine-connect'),
+  kill: () => ipcRenderer.invoke('engine-kill'),
+  onExit: (cb) => ipcRenderer.on('engine-exit', (_e, d) => cb(d)),
+  vstScan: (files) => ipcRenderer.invoke('engine-vst-scan', files),
+  saveRecording: (path, name) => ipcRenderer.invoke('engine-save-recording', path, name),
+  revealFile: (path) => ipcRenderer.invoke('engine-reveal-file', path),
+  shadowDecode: (job) => ipcRenderer.invoke('engine-shadow-decode', job),
+  memoryInfo: () => process.getProcessMemoryInfo()   // renderer RAM KPI (§17.8)
+};
+
+// Only OpenMix's own page, a local file, gets the bridges. The window can't
 // navigate anywhere else, and main.js answers no other page anyway.
-if (location.protocol === 'file:') contextBridge.exposeInMainWorld('api', api);
+if (location.protocol === 'file:') {
+  contextBridge.exposeInMainWorld('api', api);
+  contextBridge.exposeInMainWorld('omEngine', omEngine);
+  ipcRenderer.on('engine-ports', (e) => window.postMessage('openmix-engine-ports', '*', e.ports));
+}

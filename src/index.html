@@ -15,6 +15,7 @@
       <button id="btn-deckcount" data-i18n="label_4decks" data-i18n-title="toggle_deckcount">4 DECKS</button>
       <button id="btn-rec" data-i18n-title="save_mix">REC</button>
       <span id="rec-time" class="hidden">0:00</span>
+      <button id="btn-studio" data-i18n-title="studio_btn_title">STUDIO</button>
       <i class="tb-sep"></i>
       <div id="midi-status" class="pad-off" data-i18n="no_controller">No controller</div>
       <div id="pad-status" class="pad-off" data-i18n="no_gamepad">No gamepad</div>
@@ -96,6 +97,9 @@
         </div>
       </div>
     </section>
+
+    <!-- STUDIO (js/studio/): the composition view, over the decks and the library while it is open -->
+    <div id="studio" class="hidden"></div>
 
     <div id="ctx-menu" class="hidden"></div>
 
@@ -194,6 +198,19 @@
         <div class="set-row">
           <label data-i18n="audio_output">Mix audio output</label>
           <select id="set-output"><option value="" data-i18n="default_output">Default output</option></select>
+        </div>
+        <div class="set-row">
+          <label data-i18n="settings_audio_engine">Audio engine</label>
+          <div class="set-inline">
+            <select id="set-engine">
+              <option value="web" data-i18n="engine_web">Standard (Web Audio)</option>
+              <option value="native" data-i18n="engine_native">Native (beta)</option>
+              <option value="native-exclusive" data-i18n="engine_native_exclusive">Native (beta, exclusive mode)</option>
+            </select>
+            <span id="set-engine-status" class="set-info"></span>
+          </div>
+          <div class="set-inline" style="margin-top:6px"><input type="checkbox" id="set-keylock-precision"> <span class="set-info" data-i18n="keylock_precision_label" data-i18n-title="keylock_precision_title" title="Aligns the keylock grains to a fraction of a sample. Off (default): exactly the same sound as the standard engine, which can be up to 1.5 cents off on some keys.">Precise keylock (native engine): finer grain alignment, pitch within half a cent</span>
+            <span id="set-keylock-precision-hint" class="set-info"></span></div>
         </div>
         <div class="set-row">
           <label data-i18n="phones_output">Headphone output (CUE pre-listen)</label>
