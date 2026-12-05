@@ -8,6 +8,7 @@
 
 export { createAudioEngine, NativeEngine, ENGINE_KEY, KEYLOCK_PRECISION_KEY, rememberOutputDevices } from './native-engine/core.js';
 export { NativeVstHost, SUSPECTS_KEY } from './native-engine/vst-host.js';
+export { NativeSequencer, SEQ_CHANNELS, SEQ_TICKS_PER_BEAT } from './native-engine/sequencer.js';
 export { NativeDeck } from './native-engine/deck.js';
 export { NativeFxUnit } from './native-engine/fx.js';
 export { recordingStamp, stopAndSaveRecording, revealRecording } from './native-engine/recording.js';

@@ -97,7 +97,7 @@ namespace {
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-constexpr int kMaxSlots = 32;  // 8 VstHost instances x 4 decks
+constexpr int kMaxSlots = 8 * kNumInsertSlots;  // 8 VstHost instances x (4 decks + the master insert)
 constexpr UINT WM_OM_TASK = WM_APP + 1;     // a task was queued
 constexpr UINT WM_OM_PING = WM_APP + 2;     // the host thread answers again
 constexpr UINT WM_OM_CRASHED = WM_APP + 3;  // wParam = slot whose plugin faulted
@@ -881,7 +881,7 @@ BSlot gSlots[kMaxSlots];
 std::atomic<Inst*> gPendingRelease[kMaxSlots];
 std::atomic<bool> gPendingAbandon[kMaxSlots];
 std::mutex gSlotAlloc;
-bool gGroupUsed[kMaxSlots / kNumDecks] = {};
+bool gGroupUsed[kMaxSlots / kNumInsertSlots] = {};
 IPtr<HostApplication> gHostApp;
 std::atomic<bool> gHostStarted{false};
 std::vector<Inst*> gAbandoned;  // host thread
@@ -1770,7 +1770,9 @@ std::string openEditorOnHost(BSlot& s, Inst* in, HWND owner) {
   if (!ok) return crashed();
   if (!err.empty()) return err;
   registerEditorClass();
-  const std::string utf8 = in->name + " \xE2\x80\x94 OpenMix deck " + std::to_string(s.deck + 1);
+  // (the slot after the decks' is the master insert, SPEC.md §13.8)
+  const std::string utf8 = in->name + (s.deck == kMasterInsert ? std::string(" \xE2\x80\x94 OpenMix master")
+                                                               : " \xE2\x80\x94 OpenMix deck " + std::to_string(s.deck + 1));
   const std::wstring title = widen(utf8);
   const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | (owner ? 0 : WS_MINIMIZEBOX);
   bool remembered = false;
@@ -2188,11 +2190,11 @@ class SdkBackend final : public Backend {
   bool start(SlotControl* ctl, double, int, std::string* err) override {
     if (!startHost(err)) return false;
     std::lock_guard<std::mutex> lk(gSlotAlloc);
-    for (int g = 0; g < kMaxSlots / kNumDecks; g++) {
+    for (int g = 0; g < kMaxSlots / kNumInsertSlots; g++) {
       if (gGroupUsed[g]) continue;
       gGroupUsed[g] = true;
-      base_ = g * kNumDecks;
-      for (int d = 0; d < kNumDecks; d++) {
+      base_ = g * kNumInsertSlots;
+      for (int d = 0; d < kNumInsertSlots; d++) {
         BSlot& s = gSlots[base_ + d];
         s.ctl = ctl;
         s.deck = d;
@@ -2213,7 +2215,7 @@ class SdkBackend final : public Backend {
     const auto r = host().call(
         [base, started](HostThread::Job&) {
           started->store(true);
-          for (int d = 0; d < kNumDecks; d++) {
+          for (int d = 0; d < kNumInsertSlots; d++) {
             BSlot& s = gSlots[base + d];
             if (s.inst) abandonInst(s, s.inst);
             s.inst = nullptr;
@@ -2223,7 +2225,7 @@ class SdkBackend final : public Backend {
         gTimeouts.shortOp.load() * 2);
     if (r != HostThread::kDone && !started->load()) {
       // a stalled host thread: what is left is abandoned from the top of its loop once it answers
-      for (int d = 0; d < kNumDecks; d++) {
+      for (int d = 0; d < kNumInsertSlots; d++) {
         BSlot& s = gSlots[base + d];
         if (Inst* in = s.inst) {
           gPendingAbandon[s.index].store(true);
@@ -2462,7 +2464,7 @@ class SdkBackend final : public Backend {
   void release() {
     if (base_ < 0) return;
     std::lock_guard<std::mutex> lk(gSlotAlloc);
-    gGroupUsed[base_ / kNumDecks] = false;
+    gGroupUsed[base_ / kNumInsertSlots] = false;
     base_ = -1;
   }
   int base_ = -1;

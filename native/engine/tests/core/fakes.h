@@ -444,17 +444,17 @@ class FakeVst final : public om::IVstHost {
     double rate = 0;
     std::string lastPath, lastState;
     uintptr_t lastOwner = 0, ownerSet = 0;
-    std::atomic<int> latency[om::kNumDecks] = {};
-    std::atomic<uint8_t> events[om::kNumDecks] = {};
-    std::atomic<float> mix[om::kNumDecks] = {};
+    std::atomic<int> latency[om::kNumInsertSlots] = {};
+    std::atomic<uint8_t> events[om::kNumInsertSlots] = {};
+    std::atomic<float> mix[om::kNumInsertSlots] = {};
     std::atomic<int64_t> transports{0};
     std::atomic<double> lastBeatPos{0};
     std::atomic<int> loadLatency{0};
     std::atomic<int> loadSleepMs{0};      // a slow plugin load (quit-order test): load() takes this long
     std::atomic<int> loads{0};
     std::atomic<int64_t> lastLoadEndNs{0};  // steady_clock time the last load() returned
-    std::atomic<uint8_t> insert[om::kNumDecks] = {};  // insertState() answers (OM_INSERT_*)
-    std::atomic<uint64_t> insertLate[om::kNumDecks] = {};
+    std::atomic<uint8_t> insert[om::kNumInsertSlots] = {};  // insertState() answers (OM_INSERT_*)
+    std::atomic<uint64_t> insertLate[om::kNumInsertSlots] = {};
     std::string blob = "VlNUMwBzdGF0Zf8B";  // base64 text, as VstHost::getState returns it
   };
   explicit FakeVst(std::shared_ptr<Shared> s) : s_(std::move(s)) {}

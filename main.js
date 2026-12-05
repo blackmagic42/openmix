@@ -980,13 +980,15 @@ function vstModulePath() {
   return path.join(__dirname, 'native', 'vsthost', 'build', 'Release', 'openmix_vsthost.node')
     .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 }
-// Standard VST3 folder + the folders added in ⚙
+// Standard VST3 folders (system-wide and per-user) + the folders added in ⚙
 function vstFolders() {
   const std = path.join(process.env.CommonProgramFiles || 'C:\\Program Files\\Common Files', 'VST3');
+  // per-user installs (e.g. TDR Kotelnikov): the same folder engine-main.js trusts
+  const user = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Common', 'VST3') : null;
   const extra = Array.isArray(settings.vstFolders) ? settings.vstFolders : [];
   // OPENMIX_VST_PATH (folders separated by ;) — developers, test plugins
   const env = (process.env.OPENMIX_VST_PATH || '').split(';').filter(Boolean);
-  return [...new Set([std, ...extra, ...env].filter(Boolean))];
+  return [...new Set([std, user, ...extra, ...env].filter(Boolean))];
 }
 
 ipcMain.handle('vst-info', async () => {

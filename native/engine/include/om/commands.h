@@ -48,6 +48,8 @@ enum class Cmd : uint16_t {
   VstGetState,     // vst.getState    vst
   VstSetState,     // vst.setState    vst
   VstStatus,       // vst.status      inline (non-blocking)
+  SeqSequence,     // seq.sequence    inline (builds the Studio's immutable Sequence)
+  SeqSynth,        // seq.synth       inline (a synth patch for one channel)
 
   // ---- audio thread: mixer -----------------------------------------------------
   MasterVolume,    // master.volume
@@ -69,6 +71,11 @@ enum class Cmd : uint16_t {
   SamplerPlay,     // sampler.play
   SamplerStop,     // sampler.stop
   VstMix,          // vst.mix
+  SeqChannel,      // seq.channel    (one instrument of the Studio's channel rack)
+  SeqConfig,       // seq.config     (the free-running tempo)
+  SeqPlay,         // seq.play       (start / stop)
+  SeqLocate,       // seq.locate     (moves the position)
+  SeqNote,         // seq.note       (one note now: audition)
 
   // ---- audio thread: deck ------------------------------------------------------
   DeckPlay,        // deck.play
@@ -114,6 +121,8 @@ enum class Cmd : uint16_t {
   AttachFxUnit,      // u.attach.ptr = IFxProcessor* (pad / master unit created by the control thread), u.attach.unit
   AttachFxChain,     // u.attach.ptr = FxChain* for unit u.attach.unit, type u.attach.type (lazy chain)
   AttachColorChain,  // u.attach.ptr = FxChain* of the Color FX bus, color type u.attach.type
+  AttachSequence,    // u.attach.ptr = const Sequence* (nullptr = none)
+  AttachSynthPatch,  // u.attach.ptr = const SynthPatch* (copied, then retired), u.attach.slot = channel
   SetInsertLatency,  // u.latency.frames (VST plugin latency of the deck)
   SetRouting,        // u.routing (output channels of master / cue)
   SetVstDeadline,    // u.deadline.fraction (engine.config {vstDeadline})
@@ -138,7 +147,7 @@ struct RtCommand {
     struct { double t; } seek;                       // DeckSeek, DeckCuePoint (heard position, s)
     struct { double r; } tempo;                      // DeckTempo
     struct { int32_t semi; } key;                    // DeckKey
-    struct { uint8_t on; } flag;                     // DeckKeylock, DeckPfl, ColorEnabled, SyncJogHold, SyncArm, SyncPrecision, KeylockPrecision, DeckStemsOn
+    struct { uint8_t on; } flag;                     // DeckKeylock, DeckPfl, ColorEnabled, SyncJogHold, SyncArm, SyncPrecision, KeylockPrecision, DeckStemsOn, SeqPlay
     struct { double start, end; } loop;              // DeckLoop (track seconds)
     struct { double beats; } loopBeats;              // DeckLoopBeats (NaN = null)
     struct { double beats, mix; uint8_t immediate; } roll;  // DeckRoll, DeckRollMix, DeckRollStop, DeckPadRoll (beats <= 0 = null)
@@ -164,6 +173,10 @@ struct RtCommand {
     struct { int32_t frames; } latency;              // SetInsertLatency
     struct { int8_t masterL, masterR, cueL, cueR; } routing;  // SetRouting
     struct { float mix; } vstMix;                    // VstMix
+    struct { float gain, pan; int8_t slot; uint8_t channel, kind, root, flags; } seqChannel;  // SeqChannel (flags: 1 mute, 2 choke, 4 oneShot)
+    struct { double bpm; } seqConfig;                // SeqConfig
+    struct { double tick; } seqLocate;               // SeqLocate
+    struct { float vel, dur; uint8_t channel, pitch; } seqNote;  // SeqNote (dur in seconds)
     struct { float fraction; } deadline;             // SetVstDeadline
     struct { uint32_t epoch; } reset;                // EngineReset
     double raw[4];
@@ -198,7 +211,7 @@ static_assert(std::is_trivially_copyable<RtEvent>::value, "RtEvent must be trivi
 // An object the audio thread no longer uses; the control thread destroys it
 // (or releases it to its owner, e.g. the PCM store).
 struct Retired {
-  enum Kind : uint8_t { Grid = 0, Stems = 1, Track = 2, Sample = 3, FxUnit = 4, FxChain = 5 };
+  enum Kind : uint8_t { Grid = 0, Stems = 1, Track = 2, Sample = 3, FxUnit = 4, FxChain = 5, Sequence = 6, SynthPatch = 7 };
   uint8_t kind = Grid;
   const void* ptr = nullptr;
 };

@@ -32,13 +32,23 @@ struct CommandSpec {
   const char* name;  // JSON "cmd"
   Cmd cmd;
   Route route;
-  bool deckScoped;   // needs "deck": 0..3
+  bool deckScoped;   // needs "deck": 0..3 (vst.*: an insert slot, 0..4, 4 = the master insert)
   bool replies;      // answers {"ev":"reply","id":...} when the message has an "id"
 };
 
 // Every command with a JSON name (internal commands have none).
 const CommandSpec* commandSpecs(int* count) noexcept;
 const CommandSpec* findCommandSpec(std::string_view name) noexcept;
+
+// The Studio's sequence of seq.sequence {length, loopStart?, loopEnd?, notes:
+// [[tick, dur, channel, pitch, velocity], ...]} (SPEC.md §10.10): validated,
+// sorted by tick. nullptr and *err on a bad body. The caller owns it.
+struct Sequence;
+struct SynthPatch;
+Sequence* buildSequence(const json::Value& body, std::string* err);
+// The synth patch of seq.synth (SPEC.md §10.11): missing fields keep their
+// default, every value is clamped. The caller owns it.
+SynthPatch* buildSynthPatch(const json::Value& body);
 const char* commandName(Cmd c) noexcept;  // nullptr for internal commands
 
 struct ParsedCommand {

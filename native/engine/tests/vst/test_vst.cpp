@@ -1348,3 +1348,44 @@ OM_TEST(vst_scan_in_child_process) {
   OM_CHECK(code == 0);
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// The master insert slot (SPEC.md §13.8): slot kMasterInsert works like a deck
+// slot, with its own deadline counted from the moment it is handed its block
+// (the deck inserts have used the callback's first deadline by then).
+// ---------------------------------------------------------------------------
+OM_TEST(vst_master_insert_slot_has_its_own_deadline) {
+  const double rate = 48000;
+  const int frames = 480;  // a 10 ms period
+  VstHost host;
+  std::string err;
+  host.start(rate, kMaxBlockFrames, &err);
+  host.setDeadline(0.35f);  // the decks' deadline: 3.5 ms after the callback start
+  auto fx = std::make_shared<GainFx>(0.5f, 1000000);  // 1 ms of plugin work per block
+  OM_CHECK(host.attachProcessor(kMasterInsert, fx, 0, "master gain").ok);
+  OM_CHECK(!host.attachProcessor(kNumInsertSlots, fx, 0, "no such slot").ok);
+  std::vector<float> in(static_cast<size_t>(frames)), l(static_cast<size_t>(frames)), r(static_cast<size_t>(frames));
+  for (int i = 0; i < frames; i++) in[static_cast<size_t>(i)] = 0.25f + 1e-4f * static_cast<float>(i);
+  int wet = 0, dry = 0;
+  const int blocks = 100;
+  for (int b = 0; b < blocks; b++) {
+    host.startCallback(frames / rate);
+    spinNs(4000000);  // the deck phase: already past the decks' deadline
+    l = in;
+    r = in;
+    OM_CHECK(host.begin(kMasterInsert, l.data(), r.data(), frames));
+    host.end(kMasterInsert, l.data(), r.data(), frames);
+    if (l[10] == in[10] * 0.5f && r[10] == in[10] * 0.5f) wet++;
+    else if (l[10] == in[10]) dry++;
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+  }
+  const VstSlotStatus st = host.status(kMasterInsert);
+  std::printf("  [info] master insert, 1 ms plugin handed 4 ms into a 10 ms callback: on time %d, late %d of %d blocks\n",
+              wet, dry, blocks);
+  OM_CHECK(wet + dry == blocks);  // the plugin output or the dry, nothing else
+  OM_CHECK(st.loaded && st.active && !st.hung && !st.crashed);
+  OM_CHECK(static_cast<uint64_t>(dry) == st.lateBlocks);
+  OM_CHECK(wet >= blocks * 8 / 10);  // with the decks' deadline every block would be late (shared, busy PC: 80 %)
+  host.unload(kMasterInsert);
+  host.stop();
+}

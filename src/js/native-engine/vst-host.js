@@ -3,7 +3,11 @@
 // openEditor, setMix, save, saveAll, restore, status, underruns, slots,
 // plugins, available, error, lastCrash) on top of the engine's vst.*
 // commands: in native mode the VST3 plugins run INSIDE the engine (per-deck
-// real-time workers, latency compensated by reading ahead).
+// real-time workers, latency compensated by reading ahead). One more slot
+// after the decks' is the MASTER insert (masterSlot, native/engine/SPEC.md
+// §13.8): one plugin on the whole mix, after the master filter and before
+// the limiter. It exists in the native engine only: after a fallback the
+// Web engine's host has the deck slots alone (masterAvailable is false).
 //
 // Crash safety: before each vst.load the plugin is recorded as a SUSPECT in
 // localStorage.nativeVstSuspects and cleared when the load succeeds;
@@ -29,6 +33,9 @@ export class NativeVstHost {
     this._error = null;
     this._plugins = engine.env.storage.getJson(LIST_KEY, []) || [];
     this._slots = engine.decks.map(() => null);   // { plugin, mix, latency }
+    this._slots.push(null);                         // the master insert
+    this.masterSlot = engine.decks.length;
+    this._masterLate = { last: 0, total: 0 };       // its late counter, unwrapped (the engine keeps it modulo 65536)
     this._lastCrash = null;
     this._web = null;                               // vst.js VstHost after a fallback
     this._toWebP = null;
@@ -39,6 +46,8 @@ export class NativeVstHost {
   get _store() { return this.engine.env.storage; }
 
   get available() { return this._web ? this._web.available : this._available; }
+  /** The master insert slot can be used (native engine running, no fallback). */
+  get masterAvailable() { return !this._web && this._available && this.engine.status === 'native'; }
   get error() { return this._web ? this._web.error : this._error; }
   get slots() { return this._web ? this._web.slots : this._slots; }
   get plugins() { return this._web ? this._web.plugins : this._plugins; }
@@ -150,6 +159,7 @@ export class NativeVstHost {
       late: 0
     };
     this._slots[deckIdx] = slot;
+    if (deckIdx === this.masterSlot) this._masterLate = { last: 0, total: 0 };  // a new instance: its counter restarts
     if (slot.mix !== 1) this.engine._send({ cmd: 'vst.mix', deck: deckIdx, mix: slot.mix });
     this.save(deckIdx);
     return { ok: true, name: slot.plugin.name, latency: slot.latency };
@@ -248,6 +258,17 @@ export class NativeVstHost {
     const st = this.engine._lastState;
     const d = st && Array.isArray(st.decks) ? st.decks[deckIdx] : null;
     const slot = this._slots[deckIdx];
+    if (deckIdx === this.masterSlot) {
+      // the master insert: the mixer part of the snapshot, a 16-bit counter
+      const m = st && st.mixer ? st.mixer.masterInsert : null;
+      if (slot && m && (m.state | 0) !== 0) {
+        const cur = m.late & 0xFFFF;
+        this._masterLate.total += (cur - this._masterLate.last) & 0xFFFF;
+        this._masterLate.last = cur;
+        return this._masterLate.total;
+      }
+      return slot ? slot.late | 0 : 0;
+    }
     // The snapshot's insert counter (every late block since the plugin was
     // loaded, SPEC.md §15.5) while it reports a plugin on this deck; the
     // vst.late events counted here only before the first such snapshot (the
@@ -266,7 +287,8 @@ export class NativeVstHost {
         this._addSuspect(i, slot.plugin.path);
         slot.dead = ev.ev === 'vst.crashed' ? 'crashed' : 'hung';
       }
-      this.engine.env.log.warn?.(`[engine] VST on deck ${i + 1} ${ev.ev === 'vst.crashed' ? 'crashed' : 'hung'}: bypassed for the session`);
+      const where = i === this.masterSlot ? 'the master' : `deck ${i + 1}`;
+      this.engine.env.log.warn?.(`[engine] VST on ${where} ${ev.ev === 'vst.crashed' ? 'crashed' : 'hung'}: bypassed for the session`);
     } else if (ev.ev === 'vst.late') {
       if (slot) slot.late = (slot.late || 0) + (ev.count || 1);
     } else if (ev.ev === 'vst.latency') {

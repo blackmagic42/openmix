@@ -1046,3 +1046,56 @@ OM_TEST(mixer_cpu_per_block_benchmark) {
     h.m.setInsert(nullptr);
   }
 }
+
+// The master insert (SPEC.md §13.8): slot kMasterInsert sits after the master
+// filter and before the meter and the limiter; a late plugin gives the
+// latency-aligned dry; the cue bus is delayed by the insert's latency (the
+// decks read ahead by it, so cue and master stay aligned).
+OM_TEST(mixer_master_insert_gain_late_dry_and_cue_delay) {
+  // 1) an active master "plugin" (x 0.5) halves the master output; the cue bus does not go through it
+  double master[2] = {0, 0}, cue[2] = {0, 0}, peak[2] = {0, 0};
+  for (int pass = 0; pass < 2; pass++) {
+    Harness h;
+    mixtest::FakeInsert ins;
+    ins.active[kMasterInsert] = pass == 1;
+    ins.gain[kMasterInsert] = 0.5f;
+    h.m.setInsert(&ins);
+    h.dcL[0] = h.dcR[0] = 0.1f;
+    h.m.setDeckPfl(0, true);
+    h.run(24000);
+    master[pass] = h.outL[23999];
+    cue[pass] = h.cueL[23999];
+    OM_CHECK(ins.inL[kMasterInsert][0] != 0.0f);  // begin() is handed the master bus
+    om_mixer_state st;
+    h.m.snapshot(st);
+    peak[pass] = st.master_peak;
+    h.m.setInsert(nullptr);
+  }
+  OM_CHECK(master[0] > 0.01);
+  OM_CHECK(near(master[1], 0.5 * master[0], 1e-4, "master insert gain"));
+  OM_CHECK(near(peak[1], 0.5 * peak[0], 1e-4, "the master meter is post-insert"));
+  OM_CHECK(cue[0] != 0.0 && cue[1] == cue[0]);
+  // 2) a late master plugin with 100 frames of latency: the dry, 100 frames later; the cue 100 frames later too
+  for (int pass = 0; pass < 2; pass++) {
+    Harness h;
+    mixtest::FakeInsert ins;
+    const int lat = pass == 1 ? 100 : 0;
+    ins.active[kMasterInsert] = pass == 1;
+    ins.late[kMasterInsert] = true;
+    ins.latency[kMasterInsert] = lat;
+    h.m.setInsert(&ins);
+    std::vector<float> marker(48000, 0.0f);
+    marker[30000] = 0.2f;
+    h.sigL[0] = h.sigR[0] = &marker;
+    h.m.setDeckPfl(0, true);
+    h.run(48000);
+    int64_t firstOut = -1, firstCue = -1;
+    for (int64_t i = 0; i < 48000 && (firstOut < 0 || firstCue < 0); i++) {
+      if (firstOut < 0 && h.outL[static_cast<size_t>(i)] != 0.0f) firstOut = i;
+      if (firstCue < 0 && h.cueL[static_cast<size_t>(i)] != 0.0f) firstCue = i;
+    }
+    OM_CHECK(firstOut == 30000 + lat + 288);  // insert latency + limiter look-ahead
+    OM_CHECK(firstCue == 30000 + lat);        // the cue delay line follows the master insert's latency
+    h.m.setInsert(nullptr);
+  }
+}

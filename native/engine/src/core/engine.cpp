@@ -39,6 +39,7 @@
 #include "om/mixer.h"
 #include "om/protocol.h"
 #include "om/rt.h"
+#include "om/sequencer.h"
 #include "om/spsc_queue.h"
 #include "om/sync.h"
 #include "om/triple_buffer.h"
@@ -120,6 +121,7 @@ struct Engine::Impl {
   std::unique_ptr<Deck> decks[kNumDecks];
   Mixer mixer;
   SyncEngine sync;
+  Sequencer seq;  // the Studio's sequencer on the mixer's sampler and synth (audio thread only)
   PcmStore pcm;
   std::unique_ptr<IVstHost> vst;
   std::unique_ptr<IRecorder> recorder;
@@ -193,8 +195,8 @@ struct Engine::Impl {
   uint32_t lastEndedCount[kNumDecks] = {};
   uint64_t xrunEvents = 0;    // callback overruns seen by the control thread
   std::chrono::steady_clock::time_point lastIteration{};
-  EngineTime lastVstLate[kNumDecks] = {-1e9, -1e9, -1e9, -1e9};
-  uint32_t vstLateCount[kNumDecks] = {};
+  EngineTime lastVstLate[kNumInsertSlots] = {-1e9, -1e9, -1e9, -1e9, -1e9};
+  uint32_t vstLateCount[kNumInsertSlots] = {};
 
   // ---- ops and vst-ops threads (blocking jobs) ----
   struct Job {
@@ -447,6 +449,8 @@ struct Engine::Impl {
       case Cmd::AttachFxChain:
       case Cmd::AttachColorChain: FxChainDeleter()(static_cast<FxChain*>(const_cast<void*>(c.u.attach.ptr))); break;
       case Cmd::AttachGrid: delete static_cast<const BeatGrid*>(c.u.attach.ptr); break;
+      case Cmd::AttachSequence: delete static_cast<const Sequence*>(c.u.attach.ptr); break;
+      case Cmd::AttachSynthPatch: delete static_cast<const SynthPatch*>(c.u.attach.ptr); break;
       case Cmd::AttachStems:
         if (const auto* set = static_cast<const StemSet*>(c.u.attach.ptr)) {
           for (const TrackBuffer* tb : set->stems)
@@ -782,6 +786,47 @@ struct Engine::Impl {
         c.u.attach.slot = slot;
         if (!pushLocked(c)) {
           if (tb) pcm.release(tb.get());
+          reply(pc, false, json::Value(), "queue full");
+          return;
+        }
+        reply(pc, true);
+        return;
+      }
+      case Cmd::SeqSequence: {
+        // The Studio's sequence (SPEC.md §10.10): built here, swapped on the audio thread.
+        std::string why;
+        Sequence* s = buildSequence(b, &why);
+        if (!s) {
+          replyCode(pc, why, "invalid");
+          return;
+        }
+        const double count = static_cast<double>(s->notes.size());
+        RtCommand c = pc.rt;
+        c.type = Cmd::AttachSequence;
+        c.u.attach.ptr = s;
+        if (!pushLocked(c)) {
+          delete s;
+          reply(pc, false, json::Value(), "queue full");
+          return;
+        }
+        json::Value f = json::Value::object();
+        f.set("notes", json::Value::number(count));
+        reply(pc, true, f);
+        return;
+      }
+      case Cmd::SeqSynth: {
+        const double ch = b["channel"].asNumber(-1);
+        if (!(ch >= 0 && ch < kSeqChannels) || ch != std::floor(ch)) {
+          replyCode(pc, "seq.synth: \"channel\" out of range", "invalid");
+          return;
+        }
+        SynthPatch* patch = buildSynthPatch(b);
+        RtCommand c = pc.rt;
+        c.type = Cmd::AttachSynthPatch;
+        c.u.attach.ptr = patch;
+        c.u.attach.slot = static_cast<int32_t>(ch);
+        if (!pushLocked(c)) {
+          delete patch;
           reply(pc, false, json::Value(), "queue full");
           return;
         }
@@ -1523,7 +1568,7 @@ struct Engine::Impl {
   void runVstJob(const Job& j) {
     if (j.kind == Job::UnloadAllVst) {
       if (vst->running())
-        for (int d = 0; d < kNumDecks; d++) vst->unload(d);
+        for (int d = 0; d < kNumInsertSlots; d++) vst->unload(d);  // the decks and the master insert
       return;
     }
     if (j.kind == Job::VstReconfigure) {
@@ -1670,6 +1715,8 @@ struct Engine::Impl {
       case Cmd::AttachFxChain:
       case Cmd::AttachColorChain: retire(Retired::FxChain, c.u.attach.ptr); break;
       case Cmd::AttachGrid: retire(Retired::Grid, c.u.attach.ptr); break;
+      case Cmd::AttachSequence: retire(Retired::Sequence, c.u.attach.ptr); break;
+      case Cmd::AttachSynthPatch: retire(Retired::SynthPatch, c.u.attach.ptr); break;
       case Cmd::AttachStems: retire(Retired::Stems, c.u.attach.ptr); break;
       case Cmd::AttachTrack: retire(Retired::Track, c.u.attach.ptr); break;
       case Cmd::AttachSample: retire(Retired::Sample, c.u.attach.ptr); break;
@@ -1703,7 +1750,7 @@ struct Engine::Impl {
   void apply(const RtCommand& c, const BlockClock& clk, bool late = false) noexcept {
     if (opt.applyHook) opt.applyHook(opt.applyHookUser, c);
     const int d = c.deck;
-    Deck* dk = d >= 0 ? decks[d].get() : nullptr;
+    Deck* dk = d >= 0 && d < kNumDecks ? decks[d].get() : nullptr;  // (vst.mix may carry kMasterInsert)
     switch (c.type) {
       // ---- mixer ----
       case Cmd::MasterVolume: mixer.setMasterVolume(c.u.level.v); break;
@@ -1737,6 +1784,40 @@ struct Engine::Impl {
       case Cmd::SamplerPlay: mixer.sampler().play(c.u.sampler.slot, c.u.sampler.voice, c.u.sampler.gain, clk); break;
       case Cmd::SamplerStop: mixer.sampler().stop(c.u.sampler.voice); break;
       case Cmd::VstMix: vst->setMix(d, c.u.vstMix.mix); break;
+      // ---- the Studio's sequencer (SPEC.md §10.10) ----
+      case Cmd::SeqChannel: {
+        SeqChannel sc;
+        sc.kind = static_cast<SeqChannelKind>(c.u.seqChannel.kind);
+        sc.slot = c.u.seqChannel.slot;
+        sc.root = c.u.seqChannel.root;
+        sc.mute = (c.u.seqChannel.flags & 1) != 0;
+        sc.choke = (c.u.seqChannel.flags & 2) != 0;
+        sc.oneShot = (c.u.seqChannel.flags & 4) != 0;
+        sc.gain = c.u.seqChannel.gain;
+        sc.pan = c.u.seqChannel.pan;
+        seq.setChannel(c.u.seqChannel.channel, sc);
+        break;
+      }
+      case Cmd::SeqConfig: seq.setTempo(c.u.seqConfig.bpm); break;
+      case Cmd::SeqPlay:
+        seq.setPlaying(c.u.flag.on != 0);
+        if (!c.u.flag.on) mixer.synth().allNotesOff(-1);  // held synth notes are released
+        break;
+      case Cmd::SeqLocate: seq.locate(c.u.seqLocate.tick); break;
+      case Cmd::SeqNote:
+        seq.noteNow(c.u.seqNote.channel, c.u.seqNote.pitch, c.u.seqNote.vel,
+                    static_cast<int64_t>(std::llround(static_cast<double>(c.u.seqNote.dur) * clk.sampleRate)), clk,
+                    mixer.sampler(), mixer.synth());
+        break;
+      case Cmd::AttachSequence:
+        retire(Retired::Sequence, seq.attach(static_cast<const Sequence*>(c.u.attach.ptr)));
+        break;
+      case Cmd::AttachSynthPatch:
+        if (const auto* patch = static_cast<const SynthPatch*>(c.u.attach.ptr)) {
+          mixer.synth().setPatch(c.u.attach.slot, *patch);  // copied: the object goes back at once
+          retire(Retired::SynthPatch, patch);
+        }
+        break;
       // ---- deck ----
       case Cmd::DeckPlay: dk->play(c.at, clk); break;
       case Cmd::DeckPause: dk->pause(c.at, clk); break;
@@ -1819,6 +1900,8 @@ struct Engine::Impl {
           sync.onTrackLoaded(k);
         }
         for (int s = 0; s < kMaxSamplerSlots; s++) retire(Retired::Sample, mixer.sampler().attach(s, nullptr));
+        retire(Retired::Sequence, seq.attach(nullptr));  // a new page: the sequencer stopped and empty
+        seq.reset();
         mixer.resetToDefaults();
         sync.resetToDefaults();  // keeps sync.precision (an engine setting, like keylock.precision on the decks)
         sync.setGlobalGridOffset(0);
@@ -1899,13 +1982,38 @@ struct Engine::Impl {
     FxRackView fv;
     mixer.fxRackView(fv);
     sync.tick(sub, mv, fv);
-    for (int u = 0; u < kNumFxUnits; u++) mixer.setFxBeatClock(panelUnit(u), sync.panelBeatClock(u));
-    for (int k = 0; k < kNumDecks; k++) mixer.setFxBeatClock(padUnit(k), sync.padBeatClock(k));
-    mixer.setFxBeatClock(masterUnit(), sync.masterBeatClock());
+    // The master insert's latency (SPEC.md §13.8): every deck reads ahead by
+    // it too, so the mix leaves the master plugin on time. What the FX units
+    // process is then heard Lm frames later: their beat clocks lead by it.
+    const int Lm = vst->latencyFrames(kMasterInsert);
+    const double leadM = Lm / sub.sampleRate;
+    const auto led = [Lm, leadM](BeatClock bc) noexcept {
+      if (Lm > 0) bc.beatPos += leadM * bc.beatsPerSec;
+      return bc;
+    };
+    for (int u = 0; u < kNumFxUnits; u++) mixer.setFxBeatClock(panelUnit(u), led(sync.panelBeatClock(u)));
+    for (int k = 0; k < kNumDecks; k++) mixer.setFxBeatClock(padUnit(k), led(sync.padBeatClock(k)));
+    mixer.setFxBeatClock(masterUnit(), led(sync.masterBeatClock()));
+    {
+      // The master insert's transport: the mix's beat clock at its INPUT.
+      const BeatClock bc = sync.masterBeatClock();
+      VstTransport t;
+      t.playing = bc.playing;
+      t.tempoBpm = bc.valid && bc.beatDur > 0 ? 60.0 / bc.beatDur : 0.0;
+      t.beatPos = bc.beatPos + leadM * bc.beatsPerSec;
+      t.barStartBeat = std::floor(t.beatPos / 4.0) * 4.0;
+      t.samplePos = sub.frame + Lm;
+      vst->setTransport(kMasterInsert, t);
+    }
+    // The step sequencer (SPEC.md §10.10) starts its sampler hits for this
+    // block on the master's beat clock. Its hits go through the master
+    // insert, so it follows the clock leading by that latency, like the FX.
+    seq.process(led(sync.masterBeatClock()), sub, n, mixer.sampler(), mixer.synth());
     DeckInput in[kNumDecks];
     for (int k = 0; k < kNumDecks; k++) {
-      // Plugin latency joins the deck's read-ahead (SPEC.md §9.9, §13.3).
-      const int L = vst->latencyFrames(k);
+      // Plugin latency joins the deck's read-ahead (SPEC.md §9.9, §13.3):
+      // the deck's own insert plus the master insert.
+      const int L = vst->latencyFrames(k) + Lm;
       if (L != insertLatency[k]) {
         insertLatency[k] = L;
         decks[k]->setInsertLatency(L);
@@ -2010,7 +2118,7 @@ struct Engine::Impl {
     }
 
     // 3) events and snapshot
-    for (int k = 0; k < kNumDecks; k++) {
+    for (int k = 0; k < kNumInsertSlots; k++) {  // the decks, then the master insert
       const uint8_t vev = vst->takeEvents(k);
       if (vev) {
         RtEvent e;
@@ -2040,6 +2148,14 @@ struct Engine::Impl {
     }
     sync.snapshot(s.sync);
     mixer.snapshot(s.mixer);
+    s.seq.beat = seq.positionBeats();
+    s.seq.playing = seq.playing() ? 1 : 0;
+    s.seq.following = seq.following() ? 1 : 0;
+    {
+      uint64_t late = 0;  // the master insert (SPEC.md §13.8), same lock-free accessor
+      s.mixer.master_insert_state = vst->insertState(kMasterInsert, &late);
+      s.mixer.master_insert_late = static_cast<uint16_t>(late & 0xFFFF);
+    }
     const double load = (EngineClock::now() - t0) * clk.sampleRate / std::max(1, frames);
     if (load > 1.0) {
       overruns++;
@@ -2167,6 +2283,8 @@ struct Engine::Impl {
   void releaseRetired(const Retired& r) {
     switch (r.kind) {
       case Retired::Grid: delete static_cast<const BeatGrid*>(r.ptr); break;
+      case Retired::Sequence: delete static_cast<const Sequence*>(r.ptr); break;
+      case Retired::SynthPatch: delete static_cast<const SynthPatch*>(r.ptr); break;
       case Retired::Stems: {
         const auto* set = static_cast<const StemSet*>(r.ptr);
         for (const TrackBuffer* tb : set->stems)
@@ -2211,8 +2329,8 @@ struct Engine::Impl {
           f.set("deck", json::Value::number(d));
           if (bits & kVstCrashed) emit(eventJson("vst.crashed", f));
           if (bits & kVstHung) emit(eventJson("vst.hung", f));
-          if ((bits & kVstLate) && d >= 0 && d < kNumDecks) {
-            // At most one "vst.late" per second and deck, with the count.
+          if ((bits & kVstLate) && d >= 0 && d < kNumInsertSlots) {
+            // At most one "vst.late" per second and slot (deck or master insert), with the count.
             vstLateCount[d]++;
             const EngineTime t = now();
             if (t - lastVstLate[d] >= 1.0) {

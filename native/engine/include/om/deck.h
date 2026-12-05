@@ -85,7 +85,7 @@ class Deck final : public IDeckControl {
   // Stems become READY (not on). Returns the previous set (to retire).
   const StemSet* attachStems(const StemSet* s) noexcept;
   void setGlobalGridOffset(double sec) noexcept;        // engine.js GLOBAL_GRID_OFFSET (roll slices)
-  void setInsertLatency(int frames) noexcept;           // VST plugin latency (<= kMaxInsertLatencySec): joins the read-ahead
+  void setInsertLatency(int frames) noexcept;           // deck insert + master insert latency (<= kMaxReadAheadSec): joins the read-ahead
   void setInterpolation(InterpQuality q) noexcept;      // Linear (default, Chromium parity) / later A/B
   void setKeylockRatioSource(KeylockRatioSource s) noexcept;  // dev A/B, Worklet by default
   // Keylock precision (the engine's keylock.precision, OFF by default): the

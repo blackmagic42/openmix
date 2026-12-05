@@ -9,6 +9,7 @@ import { gridIndexFracAt, gridTimeAtIndex, gridPeriodAt, setGlobalGridOffset, ge
 import { camelotLabel, keyName, keyDistance, heardKey, shiftKey } from './key.js';
 import { t, getLang, setLang, applyStaticTranslations } from './i18n.js';
 import { VstHost } from './vst.js';
+import { initStudio } from './studio/studio.js';
 
 // Translate everything carrying data-i18n / data-i18n-title / data-i18n-placeholder
 // before building the rest of the interface (decks, mixer…), so that
@@ -2246,7 +2247,19 @@ function buildMixer() {
   bPlus.addEventListener('click', () => masterBpmNudge(1));
   bpmWrap.append(bMinus, bVal, bPlus);
   uiRefs.master.bpmVal = bVal;
-  masterRow.append(mLabel, mfKnob.el, mvKnob.el, bpmWrap, mMeter);
+  // VST3 plugin on the MASTER (native engine only): one plugin on the whole mix, after
+  // the master filter and before the limiter. Same menu as the channels' buttons.
+  const mVst = document.createElement('button');
+  mVst.id = 'master-vst';
+  mVst.className = 'strip-vst';
+  mVst.textContent = 'VST';
+  mVst.title = t('vst_master_btn_title');
+  mVst.addEventListener('click', (e) => {
+    e.stopPropagation();
+    showVstMenu(e, VST_MASTER);
+  });
+  uiRefs.master.vstBtn = mVst;
+  masterRow.append(mLabel, mfKnob.el, mvKnob.el, mVst, bpmWrap, mMeter);
   mixer.appendChild(masterRow);
   masterMeterFill = mMeter.querySelector('#master-meter-fill');
   masterMeterClip = mMeter.querySelector('#master-meter-clip');
@@ -6475,6 +6488,25 @@ setActiveDeck(0);
 applyDeckCount(deckCount, true);
 deckUI.forEach((_, i) => renderPads(i));
 samplerInit(); // reloads the samples assigned to the pads (stored paths)
+// STUDIO (js/studio/): the built-in composition tool, played by the native engine locked to
+// the master deck. A failure there must never break the decks.
+try {
+  // (window.openmixStudio: a handle for debugging and automation)
+  window.openmixStudio = initStudio({
+    engine,
+    samplerBank,
+    flashStatus,
+    // the master deck's heard BPM (0 = no master)
+    getMasterBpm: () => {
+      const mi = engine.masterIdx != null ? engine.masterIdx : engine.autoMasterIdx;
+      const m = mi != null ? engine.decks[mi] : null;
+      return m && m.bpm && m.playing ? m.bpm * (m.tempo || 1) : 0;
+    },
+    getWaveWindow: () => waveWindowSec
+  });
+} catch (err) {
+  console.error('[studio] init failed:', err);
+}
 // Closing: synchronously writes any grid alignment still pending
 window.addEventListener('beforeunload', () => library.flushSave());
 renderHelp();
@@ -8397,17 +8429,28 @@ function vstShortName(name) {
   return n.length > 9 ? `${n.slice(0, 8)}…` : n;
 }
 
+// The MASTER insert: the slot after the 4 channels', native engine only (the Web
+// engine's host has none: its button then explains it instead of offering plugins).
+const VST_MASTER = 4;
+function vstMasterOk() { return !!vstHost.masterAvailable; }
+// Every VST button with its slot: the 4 channels, then the master
+function vstButtons() {
+  const list = stripUI.map((s, i) => ({ b: s.vstBtn, i }));
+  if (uiRefs.master.vstBtn) list.push({ b: uiRefs.master.vstBtn, i: VST_MASTER });
+  return list;
+}
+
 function vstButtonTitle(i) {
   const slot = vstHost.slots[i];
   if (!vstHost.available) return t('vst_unavailable', { reason: vstHost.error || '…' });
-  if (!slot) return t('vst_btn_title');
+  if (i === VST_MASTER && !vstMasterOk()) return t('vst_master_native_only');
+  if (!slot) return t(i === VST_MASTER ? 'vst_master_btn_title' : 'vst_btn_title');
   const title = t('vst_btn_loaded_title', { name: slot.plugin.name });
   return vstLate[i] && vstLate[i].visible ? `${title}\n${t('vst_late_title')}` : title;
 }
 
 function updateVstButtons() {
-  stripUI.forEach((s, i) => {
-    const b = s.vstBtn;
+  vstButtons().forEach(({ b, i }) => {
     if (!b) return;
     const slot = vstHost.slots[i];
     b.textContent = slot ? vstShortName(slot.plugin.name) : 'VST';
@@ -8428,8 +8471,7 @@ function updateVstButtons() {
 // discreet badge while late blocks keep coming (debounced by LateBadge: no flicker),
 // for both engines (the native snapshot's late counter, or the Web bridge's underruns).
 setInterval(() => {
-  stripUI.forEach((s, i) => {
-    const b = s.vstBtn;
+  vstButtons().forEach(({ b, i }) => {
     if (!b) return;
     if (!vstLate[i]) vstLate[i] = new LateBadge();
     const slot = vstHost.slots[i];
@@ -8454,11 +8496,12 @@ async function vstScan() {
 }
 
 async function vstLoad(i, plugin) {
-  flashStatus(t('vst_loading', { name: plugin.name, n: i + 1 }));
+  const master = i === VST_MASTER;
+  flashStatus(master ? t('vst_loading_master', { name: plugin.name }) : t('vst_loading', { name: plugin.name, n: i + 1 }));
   const r = await vstHost.load(i, plugin).catch((e) => ({ ok: false, error: String(e.message || e) }));
   updateVstButtons();
   flashStatus(r.ok
-    ? t('vst_loaded', { name: r.name, n: i + 1 })
+    ? (master ? t('vst_loaded_master', { name: r.name }) : t('vst_loaded', { name: r.name, n: i + 1 }))
     : t('vst_load_failed', { name: plugin.name, error: r.error }));
 }
 
@@ -8473,6 +8516,8 @@ function showVstMenu(e, i) {
   };
   if (!vstHost.available) {
     addItem(t('vst_unavailable', { reason: vstHost.error || '…' }), null, 'ctx-info');
+  } else if (i === VST_MASTER && !vstMasterOk()) {
+    addItem(t('vst_master_native_only'), null, 'ctx-info');
   } else {
     const slot = vstHost.slots[i];
     if (slot) {
@@ -8487,7 +8532,7 @@ function showVstMenu(e, i) {
       addItem(t('vst_menu_remove'), async () => {
         await vstHost.unload(i);
         updateVstButtons();
-        flashStatus(t('vst_removed', { n: i + 1 }));
+        flashStatus(i === VST_MASTER ? t('vst_removed_master') : t('vst_removed', { n: i + 1 }));
       });
     }
     if (!vstHost.plugins.length) addItem(t('vst_menu_none'), null, 'ctx-info');

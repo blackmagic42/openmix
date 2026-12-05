@@ -20,6 +20,7 @@ import { NativeDeck, Gate, STEMS } from './deck.js';
 import { NativeFxUnit, engineFxType, COLOR_TYPES } from './fx.js';
 import { ContextShim, BusShim } from './context.js';
 import { SamplerBank } from './sampler.js';
+import { NativeSequencer } from './sequencer.js';
 import { ShadowDecoder } from './shadow.js';
 import { NativeVstHost } from './vst-host.js';
 import { runFallback } from './fallback.js';
@@ -145,6 +146,7 @@ export class NativeEngine {
       whenFailed: (s, err) => this._onPcmFail(s, err)
     });
     this.sampler = new SamplerBank(this);
+    this.seq = new NativeSequencer(this);   // the Studio's sequencer: sampler sounds and the synth (SPEC.md §10.10)
     this.shadow = new ShadowDecoder(this);
     this._vstHosts = [];
     this._rec = null;
@@ -237,6 +239,7 @@ export class NativeEngine {
       this._resync();
       this._settle('native');
       this.sampler.onReady();
+      this.seq.onReady();
       this._listRecordings();
       this._emit({ type: 'native-active', info: this.nativeInfo() });
       env.log.log?.(`[engine] native engine active: ${this._describeDevice()}`);

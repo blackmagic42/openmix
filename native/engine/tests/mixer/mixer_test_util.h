@@ -76,7 +76,9 @@ struct FakeColor final : om::IColorProcessor {
 // Two-phase insert fake (SPEC.md §10.6, §13.2): records every call in
 // order; an active deck's "plugin" multiplies by `gain`; a LATE deck
 // returns its dry delayed by `latency` frames (the latency-aligned dry);
-// `nanAt` >= 0 makes the plugin output a NaN at that absolute frame.
+// `nanAt` >= 0 makes the plugin output a NaN at that absolute frame. Slot
+// kMasterInsert is the master insert (SPEC.md §13.8); its calls are not
+// recorded in `calls`, which keeps the deck order of the two phases.
 struct FakeInsert final : om::IInsert {
   struct Call {
     char what;  // 'b' begin, 'e' end
@@ -84,16 +86,16 @@ struct FakeInsert final : om::IInsert {
   };
   Call calls[4096];
   int ncalls = 0;
-  bool active[om::kNumDecks] = {false, false, false, false};
-  bool late[om::kNumDecks] = {false, false, false, false};
-  float gain[om::kNumDecks] = {1, 1, 1, 1};
-  int latency[om::kNumDecks] = {0, 0, 0, 0};
-  int64_t nanAt[om::kNumDecks] = {-1, -1, -1, -1};
-  std::vector<float> dryL[om::kNumDecks], dryR[om::kNumDecks];  // delay lines (pre-sized)
-  int64_t written[om::kNumDecks] = {0, 0, 0, 0};
-  std::vector<float> inL[om::kNumDecks], inR[om::kNumDecks];    // block given to begin()
+  bool active[om::kNumInsertSlots] = {false, false, false, false, false};
+  bool late[om::kNumInsertSlots] = {false, false, false, false, false};
+  float gain[om::kNumInsertSlots] = {1, 1, 1, 1, 1};
+  int latency[om::kNumInsertSlots] = {0, 0, 0, 0, 0};
+  int64_t nanAt[om::kNumInsertSlots] = {-1, -1, -1, -1, -1};
+  std::vector<float> dryL[om::kNumInsertSlots], dryR[om::kNumInsertSlots];  // delay lines (pre-sized)
+  int64_t written[om::kNumInsertSlots] = {0, 0, 0, 0, 0};
+  std::vector<float> inL[om::kNumInsertSlots], inR[om::kNumInsertSlots];    // block given to begin()
   FakeInsert() {
-    for (int d = 0; d < om::kNumDecks; d++) {
+    for (int d = 0; d < om::kNumInsertSlots; d++) {
       dryL[d].assign(1 << 16, 0.0f);
       dryR[d].assign(1 << 16, 0.0f);
       inL[d].assign(om::kMaxBlockFrames, 0.0f);
@@ -101,7 +103,7 @@ struct FakeInsert final : om::IInsert {
     }
   }
   bool begin(int d, const float* l, const float* r, int n) noexcept override {
-    if (ncalls < 4096) calls[ncalls++] = {'b', d};
+    if (d < om::kNumDecks && ncalls < 4096) calls[ncalls++] = {'b', d};
     for (int i = 0; i < n; i++) {
       inL[d][static_cast<size_t>(i)] = l[i];
       inR[d][static_cast<size_t>(i)] = r[i];
@@ -113,7 +115,7 @@ struct FakeInsert final : om::IInsert {
     return active[d];
   }
   void end(int d, float* l, float* r, int n) noexcept override {
-    if (ncalls < 4096) calls[ncalls++] = {'e', d};
+    if (d < om::kNumDecks && ncalls < 4096) calls[ncalls++] = {'e', d};
     const int64_t start = written[d] - n;
     if (late[d]) {
       for (int i = 0; i < n; i++) {

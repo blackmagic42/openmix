@@ -15,6 +15,7 @@
       <button id="btn-deckcount" data-i18n="label_4decks" data-i18n-title="toggle_deckcount">4 DECKS</button>
       <button id="btn-rec" data-i18n-title="save_mix">REC</button>
       <span id="rec-time" class="hidden">0:00</span>
+      <button id="btn-studio" data-i18n-title="studio_btn_title">STUDIO</button>
       <i class="tb-sep"></i>
       <div id="midi-status" class="pad-off" data-i18n="no_controller">No controller</div>
       <div id="pad-status" class="pad-off" data-i18n="no_gamepad">No gamepad</div>
@@ -96,6 +97,9 @@
         </div>
       </div>
     </section>
+
+    <!-- STUDIO (js/studio/): the composition view, over the decks and the library while it is open -->
+    <div id="studio" class="hidden"></div>
 
     <div id="ctx-menu" class="hidden"></div>
 

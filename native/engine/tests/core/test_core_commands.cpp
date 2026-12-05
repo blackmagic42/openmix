@@ -97,6 +97,8 @@ OM_TEST(core_every_command_reaches_its_route_and_module) {
       {"deck.grid", Route::Inline, R"({"cmd":"deck.grid","deck":0,"bpm":124,"beatOffset":0.1,"gridShift":0,"barAnchor":0)"},
       {"sampler.load", Route::Inline, R"({"cmd":"sampler.load","slot":3,"loadId":905)"},
       {"sampler.clear", Route::Inline, R"({"cmd":"sampler.clear","slot":4)"},
+      {"seq.sequence", Route::Inline, R"({"cmd":"seq.sequence","length":384,"notes":[[0,24,0,60,100]])"},
+      {"seq.synth", Route::Inline, R"({"cmd":"seq.synth","channel":1,"wave1":"saw","cutoff":900)"},
       {"rec.start", Route::Ops, R"({"cmd":"rec.start","name":"set 1","format":"wav24")"},
       {"rec.stop", Route::Ops, R"({"cmd":"rec.stop")"},
       {"rec.status", Route::Inline, R"({"cmd":"rec.status")"},
@@ -128,6 +130,11 @@ OM_TEST(core_every_command_reaches_its_route_and_module) {
       {"sampler.play", Route::Audio, R"({"cmd":"sampler.play","slot":3,"voice":7,"gain":1)"},
       {"sampler.stop", Route::Audio, R"({"cmd":"sampler.stop","voice":7)"},
       {"vst.mix", Route::Audio, R"({"cmd":"vst.mix","deck":1,"mix":0.25)"},
+      {"seq.channel", Route::Audio, R"({"cmd":"seq.channel","channel":0,"kind":"sample","slot":3,"root":60,"gain":0.8,"pan":0)"},
+      {"seq.config", Route::Audio, R"({"cmd":"seq.config","bpm":128)"},
+      {"seq.play", Route::Audio, R"({"cmd":"seq.play","on":true)"},
+      {"seq.locate", Route::Audio, R"({"cmd":"seq.locate","tick":96)"},
+      {"seq.note", Route::Audio, R"({"cmd":"seq.note","channel":1,"pitch":60,"vel":0.8,"dur":0.2)"},
       // ---- audio thread: deck ----
       {"deck.play", Route::Audio, R"({"cmd":"deck.play","deck":0)"},
       {"deck.pause", Route::Audio, R"({"cmd":"deck.pause","deck":0)"},
@@ -471,7 +478,7 @@ OM_TEST(core_vst_commands_policy_base64_events_latency_and_transport) {
   const int unloads = t.fb.vst->unloads;
   t.cmd(R"({"cmd":"hello","id":8,"reset":true})");
   t.e->pump();
-  OM_CHECK(t.fb.vst->unloads == unloads + kNumDecks);
+  OM_CHECK(t.fb.vst->unloads == unloads + kNumInsertSlots);  // the decks and the master insert
   // The device rate change reconfigures the plugins.
   standardDevices(t.fb.world);
   t.cmd(R"({"cmd":"device.open","id":9,"name":"DDJ-FLX6"})");
@@ -624,4 +631,111 @@ OM_TEST(core_retired_backlog_is_retried_and_never_freed_on_the_audio_thread) {
     t.e->pump();
   }
   OM_CHECK(t.state().health.retired_backlog == 0);
+}
+
+// The master insert (SPEC.md §13.8): the vst.* commands accept slot 4, the
+// deck commands do not; its latency joins every deck's read-ahead; its state
+// is in the mixer part of the snapshot; its events carry "deck": 4.
+OM_TEST(core_master_insert_slot_commands_latency_state_and_events) {
+  TestEngine t(true);
+  EnginePolicy pol;
+  std::string err;
+  OM_CHECK(parsePolicy(R"({"vstRoots":["C:\\Program Files\\Common Files\\VST3"],"vstFiles":["D:\\Plugins\\Fake.vst3"]})", pol, &err));
+  t.e->setPolicy(pol);
+  t.fb.vst->loadLatency = 256;
+  t.cmd(R"({"cmd":"vst.load","deck":4,"id":1,"path":"D:\\Plugins\\Fake.vst3","uid":""})");
+  t.e->pump();
+  OM_CHECK(t.reply(1)["ok"].asBool() && t.reply(1)["latency"].asNumber(0) == 256);
+  OM_CHECK(t.fb.vst->latency[kMasterInsert] == 256);
+  // not a deck: only the vst.* commands take the master slot
+  std::string perr;
+  t.cmd(R"({"cmd":"deck.play","deck":4})", &perr);
+  OM_CHECK(perr.find("0..3") != std::string::npos);
+  perr.clear();
+  t.cmd(R"({"cmd":"vst.unload","deck":5})", &perr);
+  OM_CHECK(perr.find("0..4") != std::string::npos);
+  // every deck reads ahead by the master insert's latency, plus its own insert's
+  t.fb.vst->latency[1] = 100;
+  t.e->render(nullptr, 256);
+  auto st = t.state();
+  OM_CHECK(std::fabs(st.decks[0].proc_latency - 256.0 / 48000.0) < 1e-9);
+  OM_CHECK(std::fabs(st.decks[1].proc_latency - 356.0 / 48000.0) < 1e-9);
+  // the snapshot and the state JSON (the late counter is kept modulo 65536)
+  t.fb.vst->insert[kMasterInsert] = OM_INSERT_LATE;
+  t.fb.vst->insertLate[kMasterInsert] = 65536 + 7;
+  t.e->render(nullptr, 256);
+  st = t.state();
+  OM_CHECK(st.mixer.master_insert_state == OM_INSERT_LATE && st.mixer.master_insert_late == 7);
+  json::Value v;
+  OM_CHECK(json::parse(stateJson(st), v, &err));
+  OM_CHECK(v["mixer"]["masterInsert"]["state"].asNumber(0) == OM_INSERT_LATE);
+  OM_CHECK(v["mixer"]["masterInsert"]["late"].asNumber(0) == 7);
+  // its events carry the slot, and vst.mix reaches it on the audio thread
+  t.fb.vst->events[kMasterInsert] = kVstCrashed | kVstLate;
+  t.e->render(nullptr, 256);
+  t.e->pump();
+  OM_CHECK(t.find("vst.crashed")["deck"].asNumber(-1) == kMasterInsert);
+  OM_CHECK(t.find("vst.late")["deck"].asNumber(-1) == kMasterInsert);
+  t.cmd(R"({"cmd":"vst.mix","deck":4,"mix":0.25})");
+  t.e->render(nullptr, 256);
+  OM_CHECK(t.fb.vst->mix[kMasterInsert].load() == 0.25f);
+}
+
+// The Studio's sequencer through the protocol (SPEC.md §10.10, §10.11): the
+// sequence and the patches are built by the control thread and reach the
+// audio thread, bad bodies are refused, the snapshot and the state JSON carry
+// the position, and a renderer reload stops and empties it.
+OM_TEST(core_sequencer_commands_and_state) {
+  TestEngine t(true);
+  std::string perr;
+  t.cmd(R"({"cmd":"seq.channel","channel":64,"kind":"synth"})", &perr);
+  OM_CHECK(perr.find("channel") != std::string::npos);
+  perr.clear();
+  t.cmd(R"({"cmd":"seq.channel","channel":0,"kind":"piano"})", &perr);
+  OM_CHECK(perr.find("kind") != std::string::npos);
+  perr.clear();
+  t.cmd(R"({"cmd":"seq.play"})", &perr);
+  OM_CHECK(perr.find("on") != std::string::npos);
+  // bad sequences are refused by the builder (nothing reaches the audio thread)
+  t.cmd(R"({"cmd":"seq.sequence","id":1,"length":384,"notes":[[0,24,99,60,100]]})");
+  OM_CHECK(!t.reply(1)["ok"].asBool() && t.reply(1)["code"].asString() == "invalid");
+  t.cmd(R"({"cmd":"seq.sequence","id":2,"length":384,"notes":"none"})");
+  OM_CHECK(!t.reply(2)["ok"].asBool());
+  t.cmd(R"({"cmd":"seq.synth","id":3,"channel":99})");
+  OM_CHECK(!t.reply(3)["ok"].asBool());
+  // a synth channel, its patch, a one-bar sequence; free running at 150 BPM (no deck leads)
+  t.cmd(R"({"cmd":"seq.synth","id":4,"channel":1,"wave1":"square","wave2":"saw","mix2":0.5,"cutoff":1500,"resonance":0.3,"sustain":0.8,"release":0.05})");
+  OM_CHECK(t.reply(4)["ok"].asBool());
+  t.cmd(R"({"cmd":"seq.sequence","id":5,"length":384,"notes":[[192,48,1,64,100],[0,48,1,60,110],[96,48,1,62,90]]})");
+  OM_CHECK(t.reply(5)["ok"].asBool() && t.reply(5)["notes"].asNumber(0) == 3);
+  t.cmd(R"([{"cmd":"seq.channel","channel":1,"kind":"synth","gain":0.9,"pan":-0.2},{"cmd":"seq.config","bpm":150},{"cmd":"seq.play","on":true}])");
+  t.e->render(nullptr, 256);
+  auto st = t.state();
+  OM_CHECK(st.seq.playing == 1 && st.seq.following == 0);
+  for (int i = 0; i < 40; i++) t.e->render(nullptr, 256);  // 10496 frames at 150 BPM = 0.5467 beat
+  st = t.state();
+  OM_CHECK(st.seq.playing == 1 && std::fabs(st.seq.beat - 10496.0 * 2.5 / 48000.0) < 1e-6);
+  json::Value v;
+  std::string err;
+  OM_CHECK(json::parse(stateJson(st), v, &err));
+  OM_CHECK(v["seq"]["playing"].asNumber(0) == 1 && v["seq"]["following"].asNumber(1) == 0);
+  OM_CHECK(std::fabs(v["seq"]["beat"].asNumber(0) - st.seq.beat) < 1e-9);
+  // locate, an audition note, stop
+  t.cmd(R"([{"cmd":"seq.locate","tick":192},{"cmd":"seq.note","channel":1,"pitch":72,"vel":0.5,"dur":0.1}])");
+  t.e->render(nullptr, 256);
+  st = t.state();
+  OM_CHECK(st.seq.beat >= 2.0 && st.seq.beat < 2.1);
+  t.cmd(R"({"cmd":"seq.play","on":false})");
+  t.e->render(nullptr, 256);
+  OM_CHECK(t.state().seq.playing == 0);
+  // a renderer reload: stopped, empty, back at the start
+  t.cmd(R"({"cmd":"seq.play","on":true})");
+  t.e->render(nullptr, 256);
+  OM_CHECK(t.state().seq.playing == 1);
+  t.cmd(R"({"cmd":"hello","id":8,"reset":true})");
+  t.e->pump();
+  t.e->render(nullptr, 256);
+  st = t.state();
+  OM_CHECK(st.seq.playing == 0);
+  OM_CHECK(st.health.retired_backlog == 0 && st.health.retired_lost == 0);
 }

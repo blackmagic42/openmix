@@ -36,6 +36,17 @@ class Sampler {
   // first chunk is missing (<= kArmedStartMaxSec on the sample clock). When
   // all voices are busy the oldest one is stolen (5 ms fade).
   void play(int slot, uint32_t voice, float gain, const BlockClock& clk) noexcept;
+  // The same, with the sound starting `delayFrames` frames into the block
+  // being rendered (0 = on its first frame): the step sequencer's hits
+  // (sequencer.h), sample-exact inside a block.
+  void playAt(int slot, uint32_t voice, float gain, int delayFrames, const BlockClock& clk) noexcept;
+  // A NOTE of the sequencer on the sound of `slot`: playback rate `rate`
+  // (1 = the sound's own pitch, 2 = one octave up: the buffer rate is
+  // multiplied by it, same linear interpolation), released with a 10 ms
+  // fade after `gateFrames` frames of sound (< 0: the whole sound), pan
+  // -1 .. 1 (constant power, unity at the centre).
+  void playNote(int slot, uint32_t voice, float gain, int delayFrames, double rate, int64_t gateFrames, float pan,
+                const BlockClock& clk) noexcept;
   void stop(uint32_t voice) noexcept;       // AudioBufferSourceNode.stop(): ends the voice (2 ms fade)
   void stopAll() noexcept;                  // hello {reset}
   bool loaded(int slot) const noexcept;

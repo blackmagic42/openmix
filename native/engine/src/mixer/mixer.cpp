@@ -6,8 +6,10 @@
 // updateFxSends on the live assign matrix) and the pad send, dryOut with the
 // per-deck FX dry cut. Master: masterGain -> dryComp -> post bus <- fxReturn
 // (panel / pad wets + 0.85 x Color FX bus, gain = master volume) <- master FX
-// wet (fed by masterGain) <- sampler voices; master filter -> master meter
-// -> limiter -> master 1/2 (+ recorder); cue bus -> 3/4 or the phones card.
+// wet (fed by masterGain) <- sampler voices; master filter -> master insert
+// (one VST3 plugin on the whole mix, IInsert slot kMasterInsert) -> master
+// meter -> limiter -> master 1/2 (+ recorder); cue bus (delayed by the
+// master insert's latency) -> 3/4 or the phones card.
 // FX seam: the units are IFxProcessor / IColorProcessor pointers attached
 // by the core; their parameters live in mirrors here (a unit attached later
 // gets them at once; fxRackView never depends on a unit). Every engine.js
@@ -115,6 +117,7 @@ struct Mixer::Impl {
   MeterWindow masterMeter, cueMeter;
   Limiter limiter;
   Sampler sampler;
+  Synth synth;
   OutputRouting routing;
   std::vector<float> noiseBuf;  // engine.js noiseSrc: 2 s of Math.random() * 2 - 1, looped from frame 0
 
@@ -146,6 +149,10 @@ struct Mixer::Impl {
   float* zero = nullptr;   // silence for units without a send
   float* scratch = nullptr;
   bool insertActive[kNumDecks] = {};
+  // Cue delay line (SPEC.md §13.8): the decks read ahead by the master
+  // insert's latency, so what the cue bus taps is that much early.
+  std::vector<float> cueDlyL, cueDlyR;
+  int64_t cueDlyPos = 0, cueDlyMask = 0;
 
   Impl() {
     for (int u = 0; u < kNumFxUnits; u++) units[u].requested = true;  // the 4 panel units always exist
@@ -347,6 +354,28 @@ struct Mixer::Impl {
     return b;
   }
 
+  // Delays the cue bus by the master insert's latency: cue and master stay
+  // aligned in the headphones. The line is always written, so a plugin loaded
+  // later finds a valid history.
+  void delayCue(int n) noexcept {
+    if (cueDlyL.empty()) return;
+    for (int i = 0; i < n; i++) {
+      const size_t k = static_cast<size_t>((cueDlyPos + i) & cueDlyMask);
+      cueDlyL[k] = cueL[i];
+      cueDlyR[k] = cueR[i];
+    }
+    int64_t lat = insert != nullptr ? insert->latencyFrames(kMasterInsert) : 0;
+    if (lat > cueDlyMask + 1 - n) lat = cueDlyMask + 1 - n;
+    if (lat > 0) {
+      for (int i = 0; i < n; i++) {
+        const size_t k = static_cast<size_t>((cueDlyPos + i - lat) & cueDlyMask);
+        cueL[i] = cueDlyL[k];
+        cueR[i] = cueDlyR[k];
+      }
+    }
+    cueDlyPos += n;
+  }
+
   void process(const DeckInput in[kNumDecks], int n, const BlockClock& clk) noexcept {
     const int64_t f0 = frame;
     const size_t bytes = sizeof(float) * static_cast<size_t>(n);
@@ -411,6 +440,7 @@ struct Mixer::Impl {
       strip[d].back(postL[d], postR[d], xfL[d], xfR[d], n, f0, busesFor(d, cueOn, colorOn, fxOn, padOn, pulled, noiseSrc));
     }
     sampler.render(mstL, mstR, n, clk);  // post bus: after the master volume, before the master filter
+    synth.render(mstL, mstR, n);         // the Studio's synth voices: the same bus
     // phase 3: collect the plugin outputs (or their latency-aligned dry) and finish those strips
     for (int d = 0; d < kNumDecks; d++) {
       if (!insertActive[d]) continue;
@@ -483,8 +513,16 @@ struct Mixer::Impl {
     else
       advance(fxReturn, n, f0);
 
-    // post bus -> master filter -> master meter -> limiter
+    // post bus -> master filter -> master insert -> master meter -> limiter
     masterFilter.process(mstL, mstR, n);
+    // Master insert (SPEC.md §13.8): one VST3 plugin on the whole mix. Its
+    // worker runs while this thread waits, at most until the insert's own
+    // deadline; late, hung, crashed or bypassed = the latency-aligned dry.
+    if (insert != nullptr && insert->begin(kMasterInsert, mstL, mstR, n)) {
+      insert->end(kMasterInsert, mstL, mstR, n);
+      sanitize(mstL, n);  // plugin output: never let a NaN / Inf into the meter, the limiter or the device
+      sanitize(mstR, n);
+    }
     masterMeter.process(mstL, mstR, n);
     limiter.process(mstL, mstR, n);
     // a non-finite sample must never reach the device, the phones or the recording
@@ -494,6 +532,7 @@ struct Mixer::Impl {
       sanitize(cueL, n);
       sanitize(cueR, n);
     }
+    delayCue(n);
     cueMeter.process(cueL, cueR, n);
     frame += n;
   }
@@ -517,7 +556,14 @@ void Mixer::prepare(double sampleRate, int maxBlockFrames) {
   m.cueMeter.prepare(m.sampleRate, kMeterWindowSec, 128);
   m.limiter.prepare(m.sampleRate);
   m.sampler.prepare(m.sampleRate, n);
+  m.synth.prepare(m.sampleRate);
   m.allocate(n);
+  int64_t dly = 1;
+  while (dly < static_cast<int64_t>(std::ceil(kMaxInsertLatencySec * m.sampleRate)) + n + 1) dly <<= 1;
+  m.cueDlyL.assign(static_cast<size_t>(dly), 0.0f);
+  m.cueDlyR.assign(static_cast<size_t>(dly), 0.0f);
+  m.cueDlyMask = dly - 1;
+  m.cueDlyPos = 0;
 }
 
 void Mixer::setInsert(IInsert* insert) noexcept { impl_->insert = insert; }
@@ -704,9 +750,11 @@ void Mixer::resetToDefaults() noexcept {
   m.cueMeter.reset();
   if (m.color) m.color->setType(m.colorType);
   m.sampler.stopAll();
+  m.synth.reset();
 }
 
 Sampler& Mixer::sampler() noexcept { return impl_->sampler; }
+Synth& Mixer::synth() noexcept { return impl_->synth; }
 
 void Mixer::process(const DeckInput in[kNumDecks], int frames, const BlockClock& clk) noexcept {
   Impl& m = *impl_;

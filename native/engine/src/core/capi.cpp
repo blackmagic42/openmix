@@ -26,7 +26,8 @@ static_assert(sizeof(om_sync_state) == 152, "om_sync_state layout changed");
 static_assert(sizeof(om_mixer_state) == 64, "om_mixer_state layout changed");
 static_assert(sizeof(om_device_state) == 56, "om_device_state layout changed");
 static_assert(sizeof(om_health_state) == 48, "om_health_state layout changed");
-static_assert(sizeof(om_state) == 1064, "om_state layout changed");
+static_assert(sizeof(om_seq_state) == 16, "om_seq_state layout changed");
+static_assert(sizeof(om_state) == 1080, "om_state layout changed");
 
 struct om_engine {
   om::Engine engine;

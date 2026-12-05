@@ -24,6 +24,7 @@ constexpr int kExtraVoices = 8;  // fading tails of stopped / stolen voices
 constexpr int kVoiceSlots = kMaxSamplerVoices + kExtraVoices;
 constexpr double kStopFadeSec = 0.002;
 constexpr double kStealFadeSec = 0.005;
+constexpr double kReleaseFadeSec = 0.010;  // end of a gated note (playNote)
 
 enum class VoiceState : uint8_t { Free = 0, Armed, Playing, Fading };
 
@@ -39,6 +40,10 @@ struct Voice {
   int fadeLen = 1;
   SampleTime armedAt = 0.0;
   uint64_t order = 0;    // trigger order: the oldest voice has the smallest
+  int delay = 0;         // output frames to wait before the first frame (playAt)
+  double rateMul = 1.0;  // playNote: pitch as a playback-rate factor
+  int64_t gate = -1;     // playNote: output frames of sound before the release (< 0: none)
+  float panL = 1.0f, panR = 1.0f;  // playNote: pan gains (1 / 1 at the centre)
   int64_t cacheChunk = -1;  // last chunk checked for readiness
   bool cacheReady = false;
 };
@@ -52,6 +57,7 @@ struct Sampler::Impl {
   double deviceRate = 48000.0;
   int stopFrames = 96;    // 2 ms
   int stealFrames = 240;  // 5 ms
+  int releaseFrames = 480;  // 10 ms
 
   void startFade(Voice& v, int frames) noexcept {
     if (v.state == VoiceState::Armed) {
@@ -82,7 +88,7 @@ struct Sampler::Impl {
     v.state = VoiceState::Playing;
     v.tb = tb;
     v.pos = 0.0;
-    v.rate = deviceRate > 0 ? static_cast<double>(tb->sampleRate) / deviceRate : 1.0;
+    v.rate = (deviceRate > 0 ? static_cast<double>(tb->sampleRate) / deviceRate : 1.0) * v.rateMul;
     v.cacheChunk = -1;
     v.cacheReady = false;
     return true;
@@ -143,12 +149,12 @@ struct Sampler::Impl {
         g *= static_cast<float>(v.fadeLeft) / static_cast<float>(v.fadeLen);
         v.fadeLeft--;
       }
-      if (g == 1.0f) {
+      if (g == 1.0f && v.panL == 1.0f && v.panR == 1.0f) {
         l[i] += sl;
         r[i] += sr;
       } else {
-        l[i] += sl * g;
-        r[i] += sr * g;
+        l[i] += sl * g * v.panL;
+        r[i] += sr * g * v.panR;
       }
       v.pos += v.rate;
       if (fading && v.fadeLeft <= 0) {
@@ -167,9 +173,10 @@ void Sampler::prepare(double sampleRate, int) {
   m.deviceRate = sampleRate > 0 ? sampleRate : 48000.0;
   m.stopFrames = std::max(1, static_cast<int>(std::lround(kStopFadeSec * m.deviceRate)));
   m.stealFrames = std::max(1, static_cast<int>(std::lround(kStealFadeSec * m.deviceRate)));
+  m.releaseFrames = std::max(1, static_cast<int>(std::lround(kReleaseFadeSec * m.deviceRate)));
   for (auto& v : m.voices) {
     if (v.state == VoiceState::Playing || v.state == VoiceState::Fading)
-      v.rate = static_cast<double>(v.tb->sampleRate) / m.deviceRate;
+      v.rate = static_cast<double>(v.tb->sampleRate) / m.deviceRate * v.rateMul;
   }
 }
 
@@ -187,6 +194,15 @@ const TrackBuffer* Sampler::attach(int slot, const TrackBuffer* tb) noexcept {
 }
 
 void Sampler::play(int slot, uint32_t voice, float gain, const BlockClock& clk) noexcept {
+  playAt(slot, voice, gain, 0, clk);
+}
+
+void Sampler::playAt(int slot, uint32_t voice, float gain, int delayFrames, const BlockClock& clk) noexcept {
+  playNote(slot, voice, gain, delayFrames, 1.0, -1, 0.0f, clk);
+}
+
+void Sampler::playNote(int slot, uint32_t voice, float gain, int delayFrames, double rate, int64_t gateFrames, float pan,
+                       const BlockClock& clk) noexcept {
   if (slot < 0 || slot >= kMaxSamplerSlots) return;
   Impl& m = *impl_;
   // one id = one source: a reused id ends its previous voice
@@ -221,6 +237,14 @@ void Sampler::play(int slot, uint32_t voice, float gain, const BlockClock& clk) 
   v.gain = gain;
   v.order = ++m.counter;
   v.armedAt = clk.sampleTime;
+  v.delay = delayFrames > 0 ? delayFrames : 0;
+  v.rateMul = rate >= 1.0 / 64.0 ? (rate <= 64.0 ? rate : 64.0) : 1.0;  // (NaN -> 1)
+  v.gate = gateFrames;
+  if (pan != 0.0f && pan >= -1.0f && pan <= 1.0f) {
+    const double a = (static_cast<double>(pan) + 1.0) * kPi / 4.0;
+    v.panL = static_cast<float>(std::cos(a) * 1.4142135623730951);
+    v.panR = static_cast<float>(std::sin(a) * 1.4142135623730951);
+  }
   m.tryStart(v);
 }
 
@@ -255,12 +279,36 @@ void Sampler::render(float* l, float* r, int n, const BlockClock& clk) noexcept 
         if (clk.sampleTime - v.armedAt >= kArmedStartMaxSec) {
           v = Voice();
           m.dropped++;
+        } else {
+          v.delay = v.delay > n ? v.delay - n : 0;  // its start time passes while it waits for data
         }
         continue;
       }
       if (v.state == VoiceState::Free) continue;
     }
-    if (v.state == VoiceState::Playing || v.state == VoiceState::Fading) m.renderVoice(v, l, r, n);
+    if (v.state == VoiceState::Playing || v.state == VoiceState::Fading) {
+      int off = 0;
+      if (v.delay > 0) {  // playAt: the sound starts inside this block (or a later one)
+        off = v.delay < n ? v.delay : n;
+        v.delay -= off;
+        if (off >= n) continue;
+      }
+      const int left = n - off;
+      if (v.state == VoiceState::Playing && v.gate >= 0) {
+        if (v.gate < left) {  // playNote: the note's length ends inside this block: release
+          const int head = static_cast<int>(v.gate);
+          if (head > 0) m.renderVoice(v, l + off, r + off, head);
+          if (v.state == VoiceState::Playing) {  // (the sound may have ended before its gate)
+            v.gate = -1;
+            m.startFade(v, m.releaseFrames);
+          }
+          if (v.state == VoiceState::Fading) m.renderVoice(v, l + off + head, r + off + head, left - head);
+          continue;
+        }
+        v.gate -= left;
+      }
+      m.renderVoice(v, l + off, r + off, left);
+    }
   }
 }
 

@@ -24,6 +24,7 @@
 #include "om/meter.h"
 #include "om/om_state.h"
 #include "om/sampler.h"
+#include "om/synth.h"
 
 namespace om {
 
@@ -52,7 +53,7 @@ class Mixer {
   // Prepares strips, sampler, limiter, meters and the unit mirrors; keeps
   // every parameter value. The FX units are prepared by their creator.
   void prepare(double sampleRate, int maxBlockFrames);
-  void setInsert(IInsert* insert) noexcept;  // VST inserts (nullptr = none)
+  void setInsert(IInsert* insert) noexcept;  // VST inserts (nullptr = none): slots 0..3 = the decks, kMasterInsert = the master bus
 
   // ---- FX units (audio thread; also before the device starts) -------------------
   // Attaches the processor of a unit (nullptr = detach). The unit receives the
@@ -96,6 +97,7 @@ class Mixer {
   // engine.js defaults for everything above (hello {reset}); units stay attached.
   void resetToDefaults() noexcept;
 
+  Synth& synth() noexcept;                              // ... and the Studio's synth (same bus as the sampler)
   Sampler& sampler() noexcept;                          // the mixer owns the sampler
 
   // ---- processing (audio thread) ----------------------------------------------
@@ -111,7 +113,7 @@ class Mixer {
   // Planar buses of the last process() (valid until the next one).
   const float* masterL() const noexcept;  // post-limiter: what is heard and recorded
   const float* masterR() const noexcept;
-  const float* cueL() const noexcept;     // headphone bus (pre-fader PFL sum)
+  const float* cueL() const noexcept;     // headphone bus (pre-fader PFL sum, delayed by the master insert's latency)
   const float* cueR() const noexcept;
   // Latency of the master chain (limiter look-ahead), in frames: the core
   // adds it to presentTime so heard positions match the master output.

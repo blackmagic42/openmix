@@ -1,5 +1,8 @@
 // VST3 effect plugins as deck inserts, processed INLINE with the audio
-// callback (owner: decoder, library om_vst). SPEC.md §13.
+// callback (owner: decoder, library om_vst). SPEC.md §13. One more slot,
+// kMasterInsert, is the MASTER insert (SPEC.md §13.8): every `deck` argument
+// below is a slot index 0 .. kNumInsertSlots - 1. The master slot is handed
+// its block after the deck inserts finished and has its own deadline.
 //
 // Ported from the HARDENED native/vsthost/src/vsthost.cpp: the Win32 host
 // thread (message-only window + task queue: every VST3 call except

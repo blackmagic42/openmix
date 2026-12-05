@@ -48,6 +48,10 @@ constexpr uint32_t kIdle = 0, kReady = 1, kRunning = 2, kDone = 3;
 // latency-aligned dry and are counted (lateBlocks, vst.late, insert LATE).
 constexpr int64_t kHungNs = 2'000'000'000;
 constexpr int64_t kLateEventPeriodNs = 1'000'000'000;  // vst.late at most once per second per deck
+// The master insert is handed its block after the deck inserts finished: it
+// gets its own budget (the deadline fraction, from that moment), never
+// beyond this share of the period after the callback started (SPEC.md §13.8).
+constexpr double kMasterDeadlineCap = 0.8;
 constexpr double kMixTau = 0.01;                   // vst.js: mix.setTargetAtTime(mix, now, 0.01)
 
 inline int64_t steadyNs() noexcept {
@@ -294,7 +298,7 @@ bool base64Decode(const std::string& text, std::string& out) {
 
 // ===========================================================================
 struct VstHost::Impl final : public vstbk::SlotControl {
-  Slot slots[kNumDecks];
+  Slot slots[kNumInsertSlots];
   std::unique_ptr<vstbk::Backend> backend;              // vst-ops side
   std::atomic<vstbk::Backend*> backendRaw{nullptr};     // status() (any thread): never freed before ~VstHost
   std::vector<std::unique_ptr<vstbk::Backend>> oldBackends;
@@ -318,13 +322,15 @@ struct VstHost::Impl final : public vstbk::SlotControl {
   // ---- audio thread ----
   int64_t deadlineNs = 0;
   float deadlineFrac = 0.35f;
+  int64_t callbackNs = 0, periodNs = 0;  // this callback's start and period
+  int64_t masterDeadlineNs = 0;          // the master insert's deadline (set by its begin())
   double aRate = 48000.0;
   double mixCoef = 0.0;  // per-sample smoothing factor (tau 10 ms)
   int64_t aFramesSince = 0;  // deck 0's frames since the previous startCallback
   double aLastPeriod = 0.0;
 
   Impl() {
-    for (int d = 0; d < kNumDecks; d++) {
+    for (int d = 0; d < kNumInsertSlots; d++) {
       Slot& s = slots[d];
       s.deck = d;
       s.worker = std::make_shared<WorkerCtx>(d);
@@ -519,7 +525,7 @@ struct VstHost::Impl final : public vstbk::SlotControl {
       maxBlock = std::clamp(mb, 16, kMaxBlockFrames);
       resizeDryLocked(r);
     }
-    for (int d = 0; d < kNumDecks; d++) {
+    for (int d = 0; d < kNumInsertSlots; d++) {
       Slot& s = slots[d];
       void* inst;
       {
@@ -677,7 +683,7 @@ bool VstHost::start(double sampleRate, int maxBlockFrames, std::string* err) {
 void VstHost::stop() {
   Impl& m = *impl_;
   if (!m.runningFlag.load()) return;
-  for (int d = 0; d < kNumDecks; d++) m.unloadImpl(d);
+  for (int d = 0; d < kNumInsertSlots; d++) m.unloadImpl(d);
   std::lock_guard<std::mutex> lk(m.life);
   if (m.backend) {
     m.backend->stop();
@@ -727,7 +733,7 @@ void VstHost::reconfigure(double sampleRate, int maxBlockFrames) {
 VstLoadResult VstHost::load(int deck, const std::string& path, const std::string& uid, const std::string& stateBase64) {
   Impl& m = *impl_;
   VstLoadResult r;
-  if (deck < 0 || deck >= kNumDecks) {
+  if (deck < 0 || deck >= kNumInsertSlots) {
     r.error = "bad deck";
     return r;
   }
@@ -771,13 +777,13 @@ VstLoadResult VstHost::load(int deck, const std::string& path, const std::string
 }
 
 void VstHost::unload(int deck) {
-  if (deck < 0 || deck >= kNumDecks) return;
+  if (deck < 0 || deck >= kNumInsertSlots) return;
   impl_->unloadImpl(deck);
 }
 
 bool VstHost::setState(int deck, const std::string& stateBase64) {
   Impl& m = *impl_;
-  if (deck < 0 || deck >= kNumDecks || !m.backend) return false;
+  if (deck < 0 || deck >= kNumInsertSlots || !m.backend) return false;
   std::string blob;
   if (!base64Decode(stateBase64, blob)) return false;
   Slot& s = m.slots[deck];
@@ -802,7 +808,7 @@ bool VstHost::setState(int deck, const std::string& stateBase64) {
 
 std::string VstHost::getState(int deck) {
   Impl& m = *impl_;
-  if (deck < 0 || deck >= kNumDecks || !m.backend) return {};
+  if (deck < 0 || deck >= kNumInsertSlots || !m.backend) return {};
   Slot& s = m.slots[deck];
   void* inst;
   {
@@ -817,7 +823,7 @@ std::string VstHost::getState(int deck) {
 
 std::string VstHost::openEditor(int deck, uintptr_t ownerHwnd) {
   Impl& m = *impl_;
-  if (deck < 0 || deck >= kNumDecks) return "bad deck";
+  if (deck < 0 || deck >= kNumInsertSlots) return "bad deck";
   if (!m.backend) return "VST host not started";
   Slot& s = m.slots[deck];
   void* inst;
@@ -832,7 +838,7 @@ std::string VstHost::openEditor(int deck, uintptr_t ownerHwnd) {
 
 void VstHost::closeEditor(int deck) {
   Impl& m = *impl_;
-  if (deck < 0 || deck >= kNumDecks || !m.backend) return;
+  if (deck < 0 || deck >= kNumInsertSlots || !m.backend) return;
   Slot& s = m.slots[deck];
   void* inst;
   {
@@ -845,7 +851,7 @@ void VstHost::closeEditor(int deck) {
 VstLoadResult VstHost::attachProcessor(int deck, std::shared_ptr<IVstProcessor> proc, int latency, const std::string& name) {
   Impl& m = *impl_;
   VstLoadResult r;
-  if (deck < 0 || deck >= kNumDecks || !proc) {
+  if (deck < 0 || deck >= kNumInsertSlots || !proc) {
     r.error = "bad arguments";
     return r;
   }
@@ -875,7 +881,7 @@ VstLoadResult VstHost::attachProcessor(int deck, std::shared_ptr<IVstProcessor> 
 
 void VstHost::setProcessorLatency(int deck, int latency) {
   Impl& m = *impl_;
-  if (deck < 0 || deck >= kNumDecks) return;
+  if (deck < 0 || deck >= kNumInsertSlots) return;
   Slot& s = m.slots[deck];
   IVstProcessor* p;
   {
@@ -895,7 +901,7 @@ void VstHost::setProcessorLatency(int deck, int latency) {
 
 VstSlotStatus VstHost::status(int deck) const {
   VstSlotStatus st;
-  if (deck < 0 || deck >= kNumDecks) return st;
+  if (deck < 0 || deck >= kNumInsertSlots) return st;
   Impl& m = *impl_;
   Slot& s = m.slots[deck];
   WorkerCtx* w = s.workerRaw.load(std::memory_order_acquire);
@@ -930,7 +936,7 @@ VstSlotStatus VstHost::status(int deck) const {
 
 uint8_t VstHost::insertState(int deck, uint64_t* lateBlocks) const noexcept {
   if (lateBlocks) *lateBlocks = 0;
-  if (deck < 0 || deck >= kNumDecks) return OM_INSERT_NONE;
+  if (deck < 0 || deck >= kNumInsertSlots) return OM_INSERT_NONE;
   const Slot& s = impl_->slots[deck];
   if (!s.hasPlugin.load(std::memory_order_acquire)) return OM_INSERT_NONE;
   if (lateBlocks) *lateBlocks = s.late.load(std::memory_order_relaxed);
@@ -951,6 +957,9 @@ void VstHost::startCallback(double periodSeconds) noexcept {
   const int64_t now = steadyNs();
   const double period = periodSeconds > 0 ? periodSeconds : 0.0;
   m.deadlineNs = now + static_cast<int64_t>(m.deadlineFrac * period * 1e9);
+  m.callbackNs = now;
+  m.periodNs = static_cast<int64_t>(period * 1e9);
+  m.masterDeadlineNs = m.deadlineNs;
   if (m.aLastPeriod > 0.0 && m.aFramesSince > 0) {
     const double det = static_cast<double>(m.aFramesSince) / m.aLastPeriod;
     if (det >= 8000.0 && det <= 768000.0) m.detectedRate.store(static_cast<int>(std::llround(det)), std::memory_order_relaxed);
@@ -968,7 +977,7 @@ void VstHost::startCallback(double periodSeconds) noexcept {
 void VstHost::setDeadline(float f) noexcept { impl_->deadlineFrac = clampv(f, 0.1f, 0.6f); }
 
 void VstHost::setMix(int deck, float mix) noexcept {
-  if (deck < 0 || deck >= kNumDecks) return;
+  if (deck < 0 || deck >= kNumInsertSlots) return;
   Slot& s = impl_->slots[deck];
   const float v = (mix >= 0.0f) ? (mix <= 1.0f ? mix : 1.0f) : 0.0f;  // (NaN -> 0)
   s.aMixTarget = v;
@@ -976,16 +985,22 @@ void VstHost::setMix(int deck, float mix) noexcept {
 }
 
 void VstHost::setTransport(int deck, const VstTransport& t) noexcept {
-  if (deck < 0 || deck >= kNumDecks) return;
+  if (deck < 0 || deck >= kNumInsertSlots) return;
   impl_->slots[deck].transport = t;
 }
 
 bool VstHost::begin(int deck, const float* l, const float* r, int frames) noexcept {
-  if (deck < 0 || deck >= kNumDecks || frames <= 0 || !l || !r) return false;
+  if (deck < 0 || deck >= kNumInsertSlots || frames <= 0 || !l || !r) return false;
   Impl& m = *impl_;
   Slot& s = m.slots[deck];
   const int n = frames < kMaxBlockFrames ? frames : kMaxBlockFrames;
   if (deck == 0) m.aFramesSince += frames;
+  if (deck == kMasterInsert) {
+    // its own budget from now, capped; never earlier than the decks' deadline
+    const int64_t own = steadyNs() + static_cast<int64_t>(m.deadlineFrac * static_cast<double>(m.periodNs));
+    const int64_t cap = m.callbackNs + static_cast<int64_t>(kMasterDeadlineCap * static_cast<double>(m.periodNs));
+    m.masterDeadlineNs = std::max(m.deadlineNs, std::min(own, cap));
+  }
   s.handed = false;
   s.blockLate = false;
   s.blockPrime = 0;
@@ -1058,7 +1073,7 @@ bool VstHost::begin(int deck, const float* l, const float* r, int frames) noexce
 }
 
 void VstHost::end(int deck, float* l, float* r, int frames) noexcept {
-  if (deck < 0 || deck >= kNumDecks || frames <= 0 || !l || !r) return;
+  if (deck < 0 || deck >= kNumInsertSlots || frames <= 0 || !l || !r) return;
   Impl& m = *impl_;
   Slot& s = m.slots[deck];
   const int n = frames < kMaxBlockFrames ? frames : kMaxBlockFrames;
@@ -1068,8 +1083,9 @@ void VstHost::end(int deck, float* l, float* r, int frames) noexcept {
     s.handed = false;
     WorkerCtx& w = *s.aWorker;
     uint32_t st = w.state.load(std::memory_order_acquire);
+    const int64_t deadline = deck == kMasterInsert ? m.masterDeadlineNs : m.deadlineNs;
     while (st != kDone) {  // the one sanctioned wait: a bounded spin, no kernel call (SPEC.md §3.2)
-      if (steadyNs() >= m.deadlineNs) break;
+      if (steadyNs() >= deadline) break;
       OM_CPU_RELAX();
       st = w.state.load(std::memory_order_acquire);
     }
@@ -1148,12 +1164,12 @@ void VstHost::end(int deck, float* l, float* r, int frames) noexcept {
 }
 
 int VstHost::latencyFrames(int deck) const noexcept {
-  if (deck < 0 || deck >= kNumDecks) return 0;
+  if (deck < 0 || deck >= kNumInsertSlots) return 0;
   return impl_->slots[deck].aLatency;
 }
 
 uint8_t VstHost::takeEvents(int deck) noexcept {
-  if (deck < 0 || deck >= kNumDecks) return 0;
+  if (deck < 0 || deck >= kNumInsertSlots) return 0;
   return impl_->slots[deck].events.exchange(0);
 }
 

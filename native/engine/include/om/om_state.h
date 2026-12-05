@@ -106,7 +106,9 @@ typedef struct om_mixer_state {
   float fx_wet[OM_NUM_FX_UNITS];  /* panel units' wet gains (smoothed, engine.js u.wet.gain.value) */
   float pad_wet[OM_NUM_DECKS];    /* pad units' wet gains */
   uint32_t sampler_dropped;       /* sampler triggers dropped: no data within 250 ms (SPEC.md §10.9) */
-  uint32_t pad0;
+  uint8_t master_insert_state;    /* OM_INSERT_* of the master insert (SPEC.md §13.8) */
+  uint8_t pad0;
+  uint16_t master_insert_late;    /* its blocks that missed the deadline (dry used), modulo 65536 */
 } om_mixer_state;
 
 /* Output device. */
@@ -143,6 +145,14 @@ typedef struct om_health_state {
   uint32_t stalls;           /* audio stalls detected by the watchdog */
 } om_health_state;
 
+/* The Studio's sequencer (SPEC.md §10.10). */
+typedef struct om_seq_state {
+  double beat;             /* position in the sequence, beats (the playhead of the piano roll / arrangement) */
+  uint8_t playing;         /* running */
+  uint8_t following;       /* locked to the master deck's beat clock (0 = free-running at its own tempo) */
+  uint8_t pad0[6];
+} om_seq_state;
+
 typedef struct om_state {
   uint32_t struct_size;    /* sizeof(om_state) */
   uint32_t ack;            /* highest "seq" applied in arrival order ("when" commands excluded) */
@@ -156,6 +166,7 @@ typedef struct om_state {
   om_device_state device;
   om_health_state health;
   uint64_t pcm_bytes;      /* memory used by the PCM handed off (tracks, stems, samples) */
+  om_seq_state seq;        /* appended on 10 Nov 2026 (struct_size tells) */
 } om_state;
 
 #ifdef __cplusplus

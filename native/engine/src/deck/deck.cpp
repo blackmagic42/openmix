@@ -1060,8 +1060,8 @@ void Deck::prepare(double deviceRate, int maxBlockFrames) {
   const double pos = d.prepared ? d.contentNext() : d.pausedPos;
   d.fs = deviceRate > 0 ? deviceRate : 48000.0;
   d.maxBlock = std::max(1, std::min(maxBlockFrames, kMaxBlockFrames));
-  // content ring: insert latency (<= 1 s) + two blocks + margin, power of 2
-  const int64_t need = static_cast<int64_t>(std::ceil(kMaxInsertLatencySec * d.fs)) + 2 * kMaxBlockFrames + 1024;
+  // content ring: read-ahead (deck insert + master insert, <= 2 s) + two blocks + margin, power of 2
+  const int64_t need = static_cast<int64_t>(std::ceil(kMaxReadAheadSec * d.fs)) + 2 * kMaxBlockFrames + 1024;
   int64_t size = 1;
   while (size < need) size <<= 1;
   if (!d.cPos || d.cMask + 1 != size) {
@@ -1077,7 +1077,7 @@ void Deck::prepare(double deviceRate, int maxBlockFrames) {
   d.keyK.reset(d.keyK.value(), d.fs, kRatioTau);
   d.pitchTargets(true);
   d.qPhase = 0;
-  d.insLat = std::min(d.insLat, static_cast<int>(kMaxInsertLatencySec * d.fs));
+  d.insLat = std::min(d.insLat, static_cast<int>(kMaxReadAheadSec * d.fs));
   // A running transport restarts on the new device at its position (armed).
   if (d.prepared && d.playing && !d.armed && oldFs > 0) {
     d.armPos = d.clampPos(pos);
@@ -1206,7 +1206,7 @@ void Deck::setGlobalGridOffset(double sec) noexcept { impl_->globalGridOffset = 
 
 void Deck::setInsertLatency(int frames) noexcept {
   Impl& d = *impl_;
-  const int cap = static_cast<int>(kMaxInsertLatencySec * d.fs);
+  const int cap = static_cast<int>(kMaxReadAheadSec * d.fs);
   const int nl = clampv(frames, 0, cap);
   if (nl == d.insLat) return;
   const int old = d.insLat;

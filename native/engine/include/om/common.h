@@ -23,7 +23,7 @@ namespace om {
 // ---------------------------------------------------------------------------
 constexpr int kNumDecks = 4;
 constexpr int kNumFxUnits = 4;           // panel FX units (engine.js AudioEngine.fx)
-constexpr int kMaxSamplerSlots = 32;     // samples registered by the JS proxy (app.js has 10 pads)
+constexpr int kMaxSamplerSlots = 128;    // sounds registered by the JS proxy (the pads, the Studio's sample channels)
 constexpr int kMaxSamplerVoices = 16;    // sampler voices playing at once
 constexpr int kMaxBlockFrames = 2048;    // largest block a module ever receives (the core splits longer ones)
 constexpr int kRenderQuantum = 128;      // Web Audio render quantum: k-rate parameters change at this pace
@@ -35,6 +35,13 @@ constexpr double kTempoMax = 1.6;
 constexpr int kKeyMin = -7;              // engine.js setKey clamp (semitones)
 constexpr int kKeyMax = 7;
 constexpr double kMaxInsertLatencySec = 1.0;  // VST plugin latency cap (SPEC.md §13.3): refused above
+// VST insert slots (SPEC.md §13.8): one per deck, then the master insert (after
+// the master filter, before the master meter and the limiter). Every `deck`
+// argument of IInsert / VstHost is a slot index 0 .. kNumInsertSlots - 1.
+constexpr int kMasterInsert = kNumDecks;
+constexpr int kNumInsertSlots = kNumDecks + 1;
+// A deck reads ahead by its own insert's latency plus the master insert's.
+constexpr double kMaxReadAheadSec = 2.0 * kMaxInsertLatencySec;
 constexpr double kArmedStartMaxSec = 0.25;    // armed deck start / sampler voice: longest wait for data (§9.1)
 
 // Seconds on the ENGINE clock (see EngineClock): QueryPerformanceCounter

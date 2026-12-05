@@ -1444,6 +1444,95 @@ the voice starts at the first block where the chunk is ready, at most 250 ms
 (sample clock) later; after that the trigger is dropped and counted
 (`om_mixer_state.sampler_dropped`).
 
+`Sampler::playAt(slot, voice, gain, delayFrames, clk)` starts the sound
+`delayFrames` frames into the block being rendered (the step sequencer's
+hits, §10.10); `play` is `playAt` with 0.
+
+### 10.10 The Studio's sequencer (owner request of 10 Nov 2026: "a DAW locked to the master's BPM")
+
+`om/sequencer.h`, `src/mixer/sequencer.cpp`; native engine only (no Web
+Audio counterpart). The engine is an EVENT PLAYER locked to the master deck:
+the renderer owns the music (channels, patterns, the arrangement, swing) and
+flattens what must play into one **sequence**; the engine plays it on the
+exact frame and knows nothing else.
+
+- **Sequence.** `{lengthTicks, loop region [loopStart, loopEnd), notes sorted
+  by tick}` at `kSeqTicksPerBeat` = 96. A note = `{tick, dur, channel, pitch,
+  velocity}`. Immutable once attached: `seq.sequence` builds it on the control
+  thread (`buildSequence`: validated, at most `kSeqMaxNotes` = 65536 notes,
+  the loop region at least one beat long, sorted), the audio thread swaps the
+  pointer (`AttachSequence`) and retires the old one. The position continues
+  across a swap (an edit while playing): only the note cursor is found again.
+  Swing is applied by the renderer before sending.
+- **Channels** (`kSeqChannels` = 16): `none`, `sample` (a sampler slot, the
+  root pitch at which the sound is unchanged, `choke` = a new note ends the
+  channel's previous one, `oneShot` = the whole sound whatever the note's
+  length) or `synth` (the channel's patch, §10.11); gain 0..4, pan, mute.
+  Sample notes use `Sampler::playNote` (rate = 2^((pitch - root) / 12), gate,
+  pan); their voice ids are `kSeqVoiceBase` (0x80000000) and above, so they
+  never end a pad's voice.
+- **Clock.** Every rendered (sub-)block the core calls
+  `Sequencer::process(masterBeatClock, clk, frames, sampler, synth)` before
+  the mixer renders. While a deck leads (`sync.masterBeatClock()` valid and
+  playing) the position advances at the master's tempo and is kept in phase
+  with the master's BAR: position = master beat position modulo 4 beats, as
+  HEARD. A small error is corrected every block (hard lock); more than 0.05
+  beat is a jump (seek, hot cue, a loop shorter than a bar, another master):
+  the position moves by the same amount modulo a bar and the cursor is found
+  again (a note that fell in the block of the jump starts at once, unless a
+  note has just been started). A master loop of whole bars is not a jump: the
+  sequence goes on. The clock leads by the master insert's latency (§13.8).
+  With no leading deck the sequencer runs at its own tempo (the last one
+  followed, or `seq.config {bpm}`, 40..300) from where it is.
+- **Loop.** At `loopEnd` the position wraps to `loopStart` inside the block
+  (the block is split there); a note on the loop start is rounded to its
+  nearest frame.
+- **Commands.** `seq.sequence {length, loopStart?, loopEnd?, notes: [[tick,
+  dur, channel, pitch, velocity], ...]}` (inline; reply `{notes}` or code
+  `invalid`), `seq.synth {channel, ...patch}` (inline), `seq.channel
+  {channel, kind, slot?, root?, gain?, pan?, mute?, choke?, oneShot?}`,
+  `seq.config {bpm}`, `seq.play {on}` (stopping releases the synth's held
+  notes), `seq.locate {tick}`, `seq.note {channel, pitch, vel?, dur?}` (one
+  note now, outside the sequence: the piano roll's audition). `hello {reset}`
+  stops the sequencer, retires its sequence and resets the channels.
+- **State.** `om_state.seq` (`om_seq_state`, 16 bytes appended at the end of
+  `om_state` on 10 Nov 2026; `struct_size` tells): `beat` (position in the
+  sequence), `playing`, `following` -> state JSON `seq {playing, following,
+  beat}`.
+- **JS proxy and app.** `engine.seq` (`native-engine/sequencer.js`) remembers
+  the channels, the patches, the sequence and the tempo, sends them again
+  when the engine is ready, and pins the sample channels' sounds in the
+  sampler bank. The app's STUDIO (`src/js/studio/`): `project.js` (channels,
+  patterns, presets, `flattenPattern`, saved in `localStorage.studioProject`),
+  `pianoroll.js` (the canvas editor), `studio.js` (the view: transport,
+  channel rack, piano roll, instrument settings, and the Studio's lane under
+  the decks' waveforms, drawn at the decks' time scale).
+
+### 10.11 Built-in synthesizer
+
+`om/synth.h`, `src/mixer/synth.cpp`: the Studio's instrument. Polyphonic
+(`kSynthVoices` = 32 voices shared by the 16 channels; when none is free the
+oldest released voice, else the oldest, fades out in 4 ms and then starts
+the new note), one `SynthPatch` per channel:
+
+- two oscillators (saw and square with polyBLEP, triangle, sine), the second
+  one detuned (cents) and shifted by octaves, plus a sine one octave below;
+- a resonant low-pass (trapezoidal state-variable filter); its cutoff is
+  refreshed every 16 frames from the patch cutoff, the filter envelope
+  (attack, decay, sustain; depth in octaves) and the key tracking;
+- an amplitude envelope (linear attack, exponential decay and release); a
+  voice ends when its release reaches -80 dB, or when it has decayed to a
+  sustain of zero;
+- `mono`: a new note ends the channel's sounding notes;
+- gain, and per note the channel's gain and constant-power pan.
+
+Notes start with a delay in frames (sample-exact inside the block) and are
+released after their gate. Voices are ADDED into the post bus right after the
+sampler's (`Mixer::synth()`), so they go through the master filter, the
+master insert and the limiter. No allocation, no lock. `seq.synth` clamps
+every field (`buildSynthPatch`); the patch object is copied on the audio
+thread and retired at once.
+
 ---
 
 ## 11. FX (owner: fx — `fx.h`, `color_fx.h`, `convolver.h`, `src/fx/`)
@@ -1906,6 +1995,51 @@ loaded, active, bypassed, crashed, hung, editorOpen, latency,
 latencyChanged, processed, lateBlocks, maxProcessMs, pluginAllocs, mix),
 `vst.mix {deck, mix}` (audio; 0 = bypass with the latency kept, so the sync
 never moves).
+
+### 13.8 The master insert (owner request of 10 Nov 2026)
+
+One VST3 plugin on the whole mix, in the native engine only.
+
+- **Slot.** One more insert slot after the decks': `kMasterInsert` = 4
+  (`kNumInsertSlots` = 5). Every `deck` argument of `IInsert` / `VstHost`
+  is a slot index, and the `vst.*` commands (only they) accept `"deck": 4`.
+  The slot uses the same machinery as a deck slot: worker thread, SEH
+  guard, late = latency-aligned dry, hung and crashed rules, mix / bypass,
+  re-prime, state, editor, suspects.
+- **Position.** post bus -> master filter -> **master insert** -> master
+  meter -> limiter -> outputs and recorder. The meter shows the level after
+  the plugin, the limiter still protects the output, the recording carries
+  the effect. The cue bus does not go through it. A non-finite sample from
+  the plugin is zeroed.
+- **Deadline.** The master slot is handed its block after the deck inserts
+  have finished, so it gets its own budget: the deadline fraction counted
+  from that moment, never later than 0.8 of the period after the callback
+  started and never earlier than the decks' deadline. The audio thread
+  waits for it (bounded spin), as it does for the deck slots.
+- **Latency.** Compensated like a deck insert: every deck reads ahead by
+  `L_deck + L_master` (`Deck::setInsertLatency`, cap `kMaxReadAheadSec` =
+  2 s), so the mix leaves the master plugin on time; heard positions, the
+  sync and `when` scheduling do not change. Consequences:
+  - the cue bus taps signals that are `L_master` early: the mixer delays it
+    by `L_master`, so cue and master stay aligned in the headphones (a
+    latency change makes one jump in that delay);
+  - the FX units process audio that is heard `L_master` later: their beat
+    clocks lead by it;
+  - a deck plugin's transport leads by `L_deck + L_master`; the master
+    plugin's transport is the master beat clock (`sync.masterBeatClock()`)
+    leading by `L_master`, with the device frame counter as `samplePos`;
+  - sources that cannot read ahead (sampler voices) are heard `L_master`
+    late.
+- **State and events.** `om_mixer_state.master_insert_state` (`OM_INSERT_*`)
+  and `master_insert_late` (16 bits, modulo 65536; both use the former
+  padding, so the struct size is unchanged) -> state JSON
+  `mixer.masterInsert {state, late}`. `vst.crashed` / `vst.hung` /
+  `vst.late` / `vst.latency` carry `"deck": 4`.
+- **JS proxy and app.** `NativeVstHost.masterSlot` (= 4) and
+  `masterAvailable`; the slot is saved as `vstSlot4` and restored like the
+  others. The Web engine has no master insert: after a fallback the master
+  plugin is not restored. The app's MASTER row has a VST button
+  (`#master-vst`) with the same menu as the channels'.
 
 ---
 

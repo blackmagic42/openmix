@@ -6,7 +6,7 @@
 // pcm.begin (ordered on the ctl port). A pad hit before the handoff completes
 // is armed by the engine (it starts when the first chunk arrives, <= 250 ms).
 
-export const SAMPLER_SLOTS = 32;
+export const SAMPLER_SLOTS = 128;    // the engine's kMaxSamplerSlots
 export const SAMPLER_VOICES = 16;     // voices mixed by the engine at once (oldest stolen)
 // Voice ids: one unique id per started source (AudioBufferSourceNode), never
 // recycled within a session (2^31 - 1 hits). app.js keeps each pad's last
@@ -20,6 +20,7 @@ export class SamplerBank {
     this.slots = new Array(SAMPLER_SLOTS).fill(null);   // { buffer, stream, loadId, lastUse }
     this.map = new WeakMap();                            // AudioBuffer -> slot
     this.pending = [];                                   // buffers preloaded before the engine was ready
+    this.pinned = new Set();                             // sounds of the step sequencer's rows: never evicted
     this.nextVoice = 0;
     this.stats = { loads: 0, evictions: 0, plays: 0 };
   }
@@ -44,9 +45,13 @@ export class SamplerBank {
     }
     let slot = this.slots.findIndex((s) => !s);
     if (slot < 0) {
-      // least recently used slot
-      slot = 0;
-      for (let i = 1; i < this.slots.length; i++) if (this.slots[i].lastUse < this.slots[slot].lastUse) slot = i;
+      // least recently used slot (a sequencer row's sound keeps its slot)
+      slot = -1;
+      for (let i = 0; i < this.slots.length; i++) {
+        if (this.pinned.has(this.slots[i].buffer)) continue;
+        if (slot < 0 || this.slots[i].lastUse < this.slots[slot].lastUse) slot = i;
+      }
+      if (slot < 0) slot = 0;
       const old = this.slots[slot];
       if (old.stream) e.pcm.abort(old.stream);
       this.map.delete(old.buffer);

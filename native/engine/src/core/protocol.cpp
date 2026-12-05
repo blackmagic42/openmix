@@ -5,10 +5,13 @@
 // (reply, generic events, the "state" event built from om_state).
 #include "om/protocol.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "om/interpolator.h"
+#include "om/sequencer.h"
 #include "om/sync.h"
 
 namespace om {
@@ -39,6 +42,8 @@ const CommandSpec kSpecs[] = {
     {"deck.grid", Cmd::DeckGrid, I, true, false},
     {"sampler.load", Cmd::SamplerLoad, I, false, true},
     {"sampler.clear", Cmd::SamplerClear, I, false, false},
+    {"seq.sequence", Cmd::SeqSequence, I, false, true},
+    {"seq.synth", Cmd::SeqSynth, I, false, true},
     {"rec.start", Cmd::RecStart, O, false, true},
     {"rec.stop", Cmd::RecStop, O, false, true},
     {"rec.status", Cmd::RecStatus, I, false, true},
@@ -70,6 +75,11 @@ const CommandSpec kSpecs[] = {
     {"sampler.play", Cmd::SamplerPlay, A, false, false},
     {"sampler.stop", Cmd::SamplerStop, A, false, false},
     {"vst.mix", Cmd::VstMix, A, true, false},
+    {"seq.channel", Cmd::SeqChannel, A, false, false},
+    {"seq.config", Cmd::SeqConfig, A, false, false},
+    {"seq.play", Cmd::SeqPlay, A, false, false},
+    {"seq.locate", Cmd::SeqLocate, A, false, false},
+    {"seq.note", Cmd::SeqNote, A, false, false},
     // ---- audio thread: deck ----
     {"deck.play", Cmd::DeckPlay, A, true, false},
     {"deck.pause", Cmd::DeckPause, A, true, false},
@@ -222,6 +232,7 @@ bool fillPayload(ParsedCommand& pc, std::string* err) {
     case Cmd::SyncArm:
     case Cmd::SyncPrecision:
     case Cmd::KeylockPrecision:
+    case Cmd::SeqPlay:
       if (!c.flag("on", on)) return false;
       rt.u.flag.on = on ? 1 : 0;
       return true;
@@ -311,6 +322,54 @@ bool fillPayload(ParsedCommand& pc, std::string* err) {
       rt.u.sampler.slot = static_cast<int32_t>(slot);
       rt.u.sampler.voice = static_cast<uint32_t>(voice);
       rt.u.sampler.gain = static_cast<float>(clampv(gain, 0.0, 4.0));
+      return true;
+    }
+    case Cmd::SeqChannel: {
+      // one instrument of the Studio (SPEC.md §10.10)
+      double ch = 0, slot = -1, root = 60, gain = 1, pan = 0;
+      bool mute = false, choke = false, oneShot = true;
+      if (!c.num("channel", ch) || !c.numOpt("slot", slot, -1.0) || !c.numOpt("root", root, 60.0) ||
+          !c.numOpt("gain", gain, 1.0) || !c.numOpt("pan", pan, 0.0) || !c.flagOpt("mute", mute, false) ||
+          !c.flagOpt("choke", choke, false) || !c.flagOpt("oneShot", oneShot, true))
+        return false;
+      if (ch < 0 || ch >= kSeqChannels || ch != std::floor(ch)) return c.bad("channel", "out of range");
+      if (slot < -1 || slot >= kMaxSamplerSlots || slot != std::floor(slot)) return c.bad("slot", "out of range");
+      const std::string& kind = pc.body["kind"].asString();
+      uint8_t k;
+      if (kind == "sample") k = static_cast<uint8_t>(SeqChannelKind::Sample);
+      else if (kind == "synth") k = static_cast<uint8_t>(SeqChannelKind::Synth);
+      else if (kind == "none") k = static_cast<uint8_t>(SeqChannelKind::None);
+      else return c.bad("kind", "must be \"none\", \"sample\" or \"synth\"");
+      rt.u.seqChannel.channel = static_cast<uint8_t>(ch);
+      rt.u.seqChannel.kind = k;
+      rt.u.seqChannel.slot = static_cast<int8_t>(slot);
+      rt.u.seqChannel.root = static_cast<uint8_t>(clampv(root, 0.0, 127.0));
+      rt.u.seqChannel.gain = static_cast<float>(clampv(gain, 0.0, 4.0));
+      rt.u.seqChannel.pan = static_cast<float>(clampv(pan, -1.0, 1.0));
+      rt.u.seqChannel.flags = static_cast<uint8_t>((mute ? 1 : 0) | (choke ? 2 : 0) | (oneShot ? 4 : 0));
+      return true;
+    }
+    case Cmd::SeqConfig: {
+      double bpm = 120;
+      if (!c.num("bpm", bpm)) return false;
+      rt.u.seqConfig.bpm = clampv(bpm, kSeqMinBpm, kSeqMaxBpm);
+      return true;
+    }
+    case Cmd::SeqLocate: {
+      double tick = 0;
+      if (!c.num("tick", tick)) return false;
+      rt.u.seqLocate.tick = clampv(tick, 0.0, static_cast<double>(kSeqMaxTicks));
+      return true;
+    }
+    case Cmd::SeqNote: {
+      double ch = 0, pitch = 60, vel = 0.8, dur = 0.25;
+      if (!c.num("channel", ch) || !c.num("pitch", pitch) || !c.numOpt("vel", vel, 0.8) || !c.numOpt("dur", dur, 0.25))
+        return false;
+      if (ch < 0 || ch >= kSeqChannels || ch != std::floor(ch)) return c.bad("channel", "out of range");
+      rt.u.seqNote.channel = static_cast<uint8_t>(ch);
+      rt.u.seqNote.pitch = static_cast<uint8_t>(clampv(pitch, 0.0, 127.0));
+      rt.u.seqNote.vel = static_cast<float>(clampv(vel, 0.0, 1.0));
+      rt.u.seqNote.dur = static_cast<float>(clampv(dur, 0.005, 30.0));
       return true;
     }
     case Cmd::SamplerStop: {
@@ -498,8 +557,10 @@ bool parseOne(const Value& msg, ParsedCommand& pc, std::string* err) {
   if (pc.spec->deckScoped) {
     const Value& d = msg["deck"];
     const double dv = d.asNumber(-1);
-    if (!d.isNumber() || dv < 0 || dv >= kNumDecks || dv != std::floor(dv)) {
-      if (err) *err = std::string(pc.spec->name) + ": \"deck\" must be 0..3";
+    // vst.*: an insert slot, 0..3 = the decks, 4 = the master insert (SPEC.md §13.8)
+    const bool insertSlot = std::strncmp(pc.spec->name, "vst.", 4) == 0;
+    if (!d.isNumber() || dv < 0 || dv >= (insertSlot ? kNumInsertSlots : kNumDecks) || dv != std::floor(dv)) {
+      if (err) *err = std::string(pc.spec->name) + (insertSlot ? ": \"deck\" must be 0..4 (4 = the master insert)" : ": \"deck\" must be 0..3");
       return false;
     }
     deck = static_cast<int>(dv);
@@ -597,6 +658,8 @@ int queueCost(const ParsedCommand& pc) noexcept {
     case Cmd::DeckGrid:
     case Cmd::SamplerLoad:
     case Cmd::SamplerClear:
+    case Cmd::SeqSequence:  // AttachSequence
+    case Cmd::SeqSynth:     // AttachSynthPatch
       return 1;
     case Cmd::Hello:
       return pc.body["reset"].asBool(false) ? 1 : 0;  // EngineReset
@@ -735,6 +798,11 @@ std::string stateJson(const om_state& st) {
     w.arr("pllCorr", y.pll_corr, OM_NUM_DECKS);
     w.arr("beatDur", y.beat_dur, OM_NUM_DECKS);
   });
+  w.obj("seq", [&] {  // the Studio's sequencer (SPEC.md §10.10)
+    w.num("playing", st.seq.playing);
+    w.num("following", st.seq.following);
+    w.num("beat", st.seq.beat);
+  });
   w.obj("mixer", [&] {
     const om_mixer_state& m = st.mixer;
     w.num("masterPeak", m.master_peak);
@@ -746,6 +814,10 @@ std::string stateJson(const om_state& st) {
     w.arr("fxWet", m.fx_wet, OM_NUM_FX_UNITS);
     w.arr("padWet", m.pad_wet, OM_NUM_DECKS);
     w.num("samplerDropped", m.sampler_dropped);
+    w.obj("masterInsert", [&] {
+      w.num("state", m.master_insert_state);
+      w.num("late", m.master_insert_late);
+    });
   });
   w.obj("device", [&] {
     const om_device_state& v = st.device;
@@ -781,6 +853,91 @@ std::string stateJson(const om_state& st) {
   w.num("pcmBytes", static_cast<double>(st.pcm_bytes));
   w.s += '}';
   return std::move(w.s);
+}
+
+// ---------------------------------------------------------------------------
+// The Studio's sequence and synth patches (SPEC.md §10.10, §10.11)
+// ---------------------------------------------------------------------------
+Sequence* buildSequence(const json::Value& b, std::string* err) {
+  const auto fail = [&](const char* why) -> Sequence* {
+    if (err) *err = std::string("seq.sequence: ") + why;
+    return nullptr;
+  };
+  const json::Value& notes = b["notes"];
+  if (!notes.isArray()) return fail("\"notes\" must be an array");
+  if (notes.size() > static_cast<size_t>(kSeqMaxNotes)) return fail("too many notes");
+  const double length = b["length"].asNumber(kSeqTicksPerBar);
+  if (!std::isfinite(length) || length < kSeqTicksPerBeat || length > kSeqMaxTicks) return fail("\"length\" out of range");
+  auto s = std::make_unique<Sequence>();
+  s->lengthTicks = static_cast<int32_t>(length);
+  // the loop region: inside the sequence, at least one beat long
+  double l0 = b.has("loopStart") ? b["loopStart"].asNumber(0) : 0.0;
+  double l1 = b.has("loopEnd") ? b["loopEnd"].asNumber(length) : length;
+  if (!std::isfinite(l0) || !std::isfinite(l1)) return fail("the loop region must be finite");
+  l0 = clampv(std::floor(l0), 0.0, static_cast<double>(s->lengthTicks - kSeqTicksPerBeat));
+  l1 = clampv(std::floor(l1), l0 + kSeqTicksPerBeat, static_cast<double>(s->lengthTicks));
+  s->loopStart = static_cast<int32_t>(l0);
+  s->loopEnd = static_cast<int32_t>(l1);
+  s->notes.reserve(notes.size());
+  for (const json::Value& n : notes.items()) {
+    if (!n.isArray() || n.size() < 5) return fail("a note must be [tick, dur, channel, pitch, velocity]");
+    const double tick = n.at(0).asNumber(-1), dur = n.at(1).asNumber(-1), ch = n.at(2).asNumber(-1),
+                 pitch = n.at(3).asNumber(-1), vel = n.at(4).asNumber(-1);
+    if (!std::isfinite(tick) || !std::isfinite(dur) || !std::isfinite(ch) || !std::isfinite(pitch) || !std::isfinite(vel))
+      return fail("a note field is not a number");
+    if (tick < 0 || tick >= length) return fail("a note starts outside the sequence");
+    if (ch < 0 || ch >= kSeqChannels) return fail("a note's channel is out of range");
+    SeqNote x;
+    x.tick = static_cast<int32_t>(tick);
+    x.dur = static_cast<int32_t>(clampv(dur, 1.0, static_cast<double>(kSeqMaxTicks)));
+    x.chan = static_cast<uint8_t>(ch);
+    x.pitch = static_cast<uint8_t>(clampv(pitch, 0.0, 127.0));
+    x.vel = static_cast<uint8_t>(clampv(vel, 1.0, 127.0));
+    s->notes.push_back(x);
+  }
+  std::stable_sort(s->notes.begin(), s->notes.end(), [](const SeqNote& a, const SeqNote& c) { return a.tick < c.tick; });
+  return s.release();
+}
+
+SynthPatch* buildSynthPatch(const json::Value& b) {
+  auto p = std::make_unique<SynthPatch>();
+  const auto wave = [&](const char* key, uint8_t def) -> uint8_t {
+    const json::Value& v = b[key];
+    if (v.isString()) {
+      const std::string& s = v.asString();
+      if (s == "saw") return static_cast<uint8_t>(SynthWave::Saw);
+      if (s == "square") return static_cast<uint8_t>(SynthWave::Square);
+      if (s == "triangle") return static_cast<uint8_t>(SynthWave::Triangle);
+      if (s == "sine") return static_cast<uint8_t>(SynthWave::Sine);
+      return def;
+    }
+    const double n = v.asNumber(def);
+    return static_cast<uint8_t>(std::isfinite(n) ? clampv(n, 0.0, 3.0) : def);
+  };
+  const auto num = [&](const char* key, float def, double lo, double hi) -> float {
+    const double n = b[key].asNumber(def);
+    return static_cast<float>(std::isfinite(n) ? clampv(n, lo, hi) : static_cast<double>(def));
+  };
+  p->wave1 = wave("wave1", p->wave1);
+  p->wave2 = wave("wave2", p->wave2);
+  p->octave2 = static_cast<int8_t>(num("octave2", 0, -2, 2));
+  p->mono = b["mono"].asBool(false) ? 1 : 0;
+  p->mix2 = num("mix2", p->mix2, 0, 1);
+  p->detune = num("detune", p->detune, -100, 100);
+  p->sub = num("sub", p->sub, 0, 1);
+  p->cutoff = num("cutoff", p->cutoff, 20, 20000);
+  p->resonance = num("resonance", p->resonance, 0, 1);
+  p->envAmount = num("envAmount", p->envAmount, -6, 6);
+  p->keyTrack = num("keyTrack", p->keyTrack, 0, 1);
+  p->attack = num("attack", p->attack, 0.0005, 10);
+  p->decay = num("decay", p->decay, 0.001, 10);
+  p->sustain = num("sustain", p->sustain, 0, 1);
+  p->release = num("release", p->release, 0.001, 10);
+  p->fAttack = num("fAttack", p->fAttack, 0.0005, 10);
+  p->fDecay = num("fDecay", p->fDecay, 0.001, 10);
+  p->fSustain = num("fSustain", p->fSustain, 0, 1);
+  p->gain = num("gain", p->gain, 0, 2);
+  return p.release();
 }
 
 }  // namespace om

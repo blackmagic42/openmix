@@ -137,8 +137,12 @@ OM_TEST(deck_segments_change_on_discontinuities) {
 OM_TEST(deck_insert_latency_is_capped) {
   Deck d(3);
   d.prepare(48000, kMaxBlockFrames);
-  d.setInsertLatency(10 * 48000);  // a plugin claiming 10 s
-  OM_CHECK(d.procLatencySec() <= kMaxInsertLatencySec + 1e-9);
+  // The read-ahead holds the deck insert's latency plus the master insert's
+  // (SPEC.md §13.8; each one <= kMaxInsertLatencySec, enforced by the VST host).
+  d.setInsertLatency(10 * 48000);  // plugins claiming 10 s
+  OM_CHECK(d.procLatencySec() <= kMaxReadAheadSec + 1e-9);
+  d.setInsertLatency(72000);  // a deck plugin and a master plugin: 1.5 s together
+  OM_CHECK(std::fabs(d.procLatencySec() - 1.5) < 1e-9);
 }
 
 OM_TEST(deck_render_is_allocation_free) {
