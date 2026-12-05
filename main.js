@@ -30,7 +30,6 @@ wipeDataFolderAtLaunch();
 
 // OpenMix native engine (native/engine/SPEC.md §6.5): all its wiring lives in engine-main.js
 const engineMain = require('./engine-main');
-engineMain.install({ getWindow: () => win, app, ipcMain });
 
 // --- OpenMix's own page ---
 // The only page that gets window.api: src/index.html in the main window.
@@ -73,6 +72,10 @@ const ipcMain = {
     });
   }
 };
+
+// The native engine's channels go through the same wrapper (its handlers
+// only answer the app page too). Install AFTER the wrapper exists.
+engineMain.install({ getWindow: () => win, app, ipcMain });
 
 // DevTools (F12, Ctrl+Shift+I): in development (npm start) only. An
 // installed OpenMix opens them only when started with --devtools or with
