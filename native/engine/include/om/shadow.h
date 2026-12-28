@@ -77,9 +77,16 @@ class IAudioFileReader {
   virtual ~IAudioFileReader() = default;
   virtual int sampleRate() const noexcept = 0;
   virtual int sourceChannels() const noexcept = 0;
+  // Frames the whole file holds, exact, or -1 when only a decode can tell.
+  virtual int64_t totalFrames() const noexcept { return -1; }
+  // Size of a source sample (PCM and lossless formats), 0 when it has none.
+  virtual int bitsPerSample() const noexcept { return 0; }
   // Reads up to maxFrames stereo frames into `interleaved`; 0 = end of file
   // (or error: see error()).
   virtual int64_t read(float* interleaved, int64_t maxFrames) = 0;
+  // Moves `frames` frames forward without delivering them (read and thrown
+  // away unless the format can do better); false when the file ends before.
+  virtual bool skip(int64_t frames);
   virtual DecodeError error() const noexcept = 0;
   virtual std::string message() const = 0;
 };

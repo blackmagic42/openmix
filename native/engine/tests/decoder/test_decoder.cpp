@@ -370,6 +370,28 @@ OM_TEST(pcm_store_epochs) {
   OM_CHECK(store.freePending() == 2);
 }
 
+// A native decode names its stream with the epoch it started in: it never
+// writes into a stream of the next page, even one with the same loadId.
+OM_TEST(pcm_store_streams_of_an_epoch) {
+  PcmStore store;
+  const std::vector<float> v = planar(100, 0.1f, 0.1f);
+  PcmDesc d = desc(5, 100);
+  d.epoch = store.epoch();
+  OM_CHECK(store.begin(d) == PcmError::None);
+  const uint32_t old = store.epoch();
+  store.newEpoch();
+  OM_CHECK(store.begin(d) == PcmError::Aborted);         // begun too late
+  OM_CHECK(store.begin(desc(5, 100)) == PcmError::None);  // the new page's stream 5
+  OM_CHECK(store.write(5, 0, 100, 2, v.data(), old) == PcmError::NotFound);
+  OM_CHECK(store.end(5, old) == PcmError::NotFound);
+  store.abort(5, old);
+  OM_CHECK(store.peek(5) && !store.peek(5)->complete());
+  OM_CHECK(store.write(5, 0, 100, 2, v.data(), store.epoch()) == PcmError::None);
+  OM_CHECK(store.end(5, store.epoch()) == PcmError::None);
+  store.abort(5, store.epoch());
+  OM_CHECK(store.count() == 0);
+}
+
 OM_TEST(pcm_per_chunk_headroom_and_fold_to_stereo) {
   PcmStore store;
   const int n = 1000;
@@ -789,6 +811,33 @@ OM_TEST(decoder_readers_wav_and_media_foundation) {
     s.rate = rate;
     cases.push_back({name, s, mfReq});
   };
+  {
+    // length and sample size known at open; a truncated file keeps what is
+    // there; a NaN or an infinity in the file is read as silence
+    WavSpec s;
+    s.kind = WavKind::Float32;
+    s.channels = 2;
+    s.rate = 48000;
+    const std::filesystem::path path = tempDir() / "length.wav";
+    std::vector<float> data(2 * 1000, 0.25f);
+    data[20] = std::nanf("");
+    data[23] = INFINITY;
+    writeWav(path, s, data);
+    const auto size = std::filesystem::file_size(path);
+    for (const int cut : {0, 3, 8}) {
+      std::filesystem::resize_file(path, size - static_cast<uintmax_t>(cut));
+      DecodeError e = DecodeError::None;
+      std::string msg;
+      auto reader = openWavReader(u8(path), &e, &msg);
+      OM_CHECK(reader != nullptr);
+      if (!reader) continue;
+      OM_CHECK(reader->totalFrames() == 1000 - (cut + 7) / 8 && reader->bitsPerSample() == 32);
+      std::vector<float> got(2 * 1100);
+      const int64_t n = reader->read(got.data(), 1100);
+      OM_CHECK(n == reader->totalFrames());
+      OM_CHECK(got[20] == 0.0f && got[23] == 0.0f && got[21] == 0.25f && got[22] == 0.25f);
+    }
+  }
   add("pcm16.wav", WavKind::Pcm16, 2, true);
   add("pcm24.wav", WavKind::Pcm24, 2, true);
   add("pcm32.wav", WavKind::Pcm32, 2, true);
@@ -966,6 +1015,40 @@ OM_TEST(decoder_resampler_quality) {
 // ===========================================================================
 // Offset finder and comparison
 // ===========================================================================
+// The stereo SIMD path against the double-precision path (one channel at a time).
+OM_TEST(decoder_resampler_stereo_path) {
+  MusicSignal sig(23);
+  for (const auto& rates : {std::pair<int, int>{44100, 48000}, {48000, 44100}, {96000, 48000}, {22050, 48000}, {44100, 192000}}) {
+    const std::vector<float> l = sig.render(rates.first, 20011);
+    std::vector<float> r(l.size()), both(l.size() * 2);
+    for (size_t i = 0; i < l.size(); i++) {
+      r[i] = -0.7f * l[l.size() - 1 - i];
+      both[2 * i] = l[i];
+      both[2 * i + 1] = r[i];
+    }
+    const std::vector<float> wantL = resampleAll(rates.first, rates.second, l);
+    const std::vector<float> wantR = resampleAll(rates.first, rates.second, r);
+    std::vector<float> got;
+    Resampler rs(rates.first, rates.second, 2);
+    const int64_t total = static_cast<int64_t>(l.size());
+    int64_t block = 1;
+    for (int64_t i = 0; i < total;) {
+      const int64_t n = std::min<int64_t>(block, total - i);
+      rs.process(both.data() + 2 * i, n, got, i + n == total);
+      i += n;
+      block = block * 3 % 4099 + 1;
+    }
+    OM_CHECK(got.size() == wantL.size() * 2 && wantL.size() == wantR.size());
+    if (got.size() != wantL.size() * 2) continue;
+    double worst = 0;
+    for (size_t i = 0; i < wantL.size(); i++)
+      worst = std::max({worst, std::fabs(static_cast<double>(got[2 * i]) - wantL[i]),
+                        std::fabs(static_cast<double>(got[2 * i + 1]) - wantR[i])});
+    std::printf("  [info] %d -> %d Hz: largest difference %.2g\n", rates.first, rates.second, worst);
+    OM_CHECK(worst < 1e-6);
+  }
+}
+
 OM_TEST(decoder_offset_finder) {
   const int rate = 48000;
   MusicSignal sig(21);
@@ -1196,6 +1279,26 @@ OM_TEST(decoder_bench_chunk_conversion_and_resampler) {
     for (int k = 0; k < chunks; k++) OM_CHECK(s.write(1, static_cast<int64_t>(k) * full, full, c.channels, st.data()) == PcmError::None);
     const int64_t t1 = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     std::printf("  [info] %s: one 65536-frame chunk (1.37 s of audio) %s in %.3f ms\n", build, c.what, (t1 - t0) / 1e6 / chunks);
+  }
+  // a whole stereo track at the device rate (the track loader)
+  {
+    std::vector<float> track = sig.render(44100, 44100 * 60);
+    std::vector<float> both(track.size() * 2), converted;
+    for (size_t i = 0; i < track.size(); i++) {
+      both[2 * i] = track[i];
+      both[2 * i + 1] = -0.5f * track[i];
+    }
+    Resampler rs(44100, 48000, 2);
+    const auto s0 = std::chrono::steady_clock::now();
+    const int64_t total = static_cast<int64_t>(track.size());
+    for (int64_t i = 0; i < total; i += 4096) {
+      converted.clear();
+      const int64_t n = std::min<int64_t>(4096, total - i);
+      rs.process(both.data() + 2 * i, n, converted, i + n == total);
+    }
+    const double stereoMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
+    std::printf("  [info] %s: resampling 60 s of stereo 44.1 -> 48 kHz: %.0f ms (%.0f x real time)\n", build, stereoMs,
+                60000.0 / stereoMs);
   }
   // resampling a 30.4 s span 44.1 -> 48 kHz (the shadow job's work after the decode)
   std::vector<float> span = sig.render(44100, static_cast<int64_t>(44100 * 30.4));

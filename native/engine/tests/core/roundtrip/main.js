@@ -47,7 +47,7 @@ const api = engineMain.install({
   modulePath,
   dataDir,
   idleShutdownMs: IDLE_MS,
-  maxPcmBytes: 4 * 1024 * 1024,  // the PCM memory limit step (the app: ~40 % of the RAM)
+  maxPcmBytes: 16 * 1024 * 1024,  // the PCM memory limit step (the app: ~40 % of the RAM)
   // "Set one" is saved as if the destination were on another drive (EXDEV): the verified copy path
   fsOps: {
     rename: async (a, b) => {
@@ -95,11 +95,11 @@ function finish(ok, extra) {
 }
 const step = (name, ok, info) => result.steps.push({ name, ok: !!ok, info });
 
-function wav16(file, rate, seconds, freq) {
+function wav16(file, rate, seconds, wave, level = 0.5) {
   const frames = Math.round(rate * seconds);
   const data = Buffer.alloc(frames * 4);
   for (let i = 0; i < frames; i++) {
-    const v = Math.round(Math.sin((2 * Math.PI * freq * i) / rate) * 0.5 * 32767);
+    const v = Math.round(wave(i / rate) * level * 32767);
     data.writeInt16LE(v, i * 4);
     data.writeInt16LE(v, i * 4 + 2);
   }
@@ -121,6 +121,27 @@ function wav16(file, rate, seconds, freq) {
   return frames;
 }
 
+// The same sound as a WAV of wav16, in an AIFF.
+function aiffOf(wavFile, file, rate) {
+  const samples = fs.readFileSync(wavFile).subarray(44).swap16();
+  const h = Buffer.alloc(54);
+  h.write('FORM', 0);
+  h.writeUInt32BE(46 + samples.length, 4);
+  h.write('AIFFCOMM', 8);
+  h.writeUInt32BE(18, 16);
+  h.writeUInt16BE(2, 20);
+  h.writeUInt32BE(samples.length / 4, 22);
+  h.writeUInt16BE(16, 26);
+  const exponent = 31 - Math.clz32(rate);  // the rate, as an 80-bit float
+  h.writeUInt16BE(16383 + exponent, 28);
+  h.writeUInt32BE(rate * 2 ** (31 - exponent), 30);
+  h.write('SSND', 38);
+  h.writeUInt32BE(8 + samples.length, 42);
+  fs.writeFileSync(file, Buffer.concat([h, samples]));
+  fs.unlinkSync(wavFile);
+  return file;
+}
+
 setTimeout(() => finish(false, { error: 'time-out in the test main (100 s)' }), 100000);
 
 app.whenReady().then(async () => {
@@ -130,7 +151,19 @@ app.whenReady().then(async () => {
     fs.mkdirSync(recDir, { recursive: true });
     fs.mkdirSync(saveDir, { recursive: true });
     const tone = path.join(userData, 'tone 440.wav');
-    const toneFrames = wav16(tone, 48000, 3, 440);
+    const toneFrames = wav16(tone, 48000, 3, (t) => Math.sin(2 * Math.PI * 440 * t));
+    // A track the engine reads by itself (120 BPM, long enough to measure a lag),
+    // and its separated stems: a quarter of the sound each, 441 frames (10 ms)
+    // late like a decoder's padding.
+    const hit = (t, freq, decay) => Math.sin(2 * Math.PI * freq * t) * Math.exp(-decay * t);
+    const beat = (t) => (t < 0 ? 0 : 0.8 * hit(t % 0.5, 55, 9) + 0.2 * hit((t + 0.25) % 0.5, 3000, 40));
+    const song = path.join(userData, 'Morceau été.wav');
+    const songFrames = wav16(song, 44100, 14, beat);
+    const stems = ['vocals', 'drums', 'bass', 'other'].map((n) => path.join(userData, `${n}.wav`));
+    for (const p of stems) wav16(p, 44100, 14, (t) => beat(t - 0.01), 0.125);
+    stems[1] = aiffOf(stems[1], path.join(userData, 'drums.aiff'), 44100);  // (each file has its own format)
+    const broken = path.join(userData, 'broken.wav');
+    fs.writeFileSync(broken, 'RIFF....WAVE and nothing else');
     // Two finished "recordings" (valid 16-bit WAVs of 6 MiB: the first and
     // last MiB are compared after the copy).
     const rec1 = path.join(recDir, 'Set one.wav');
@@ -165,7 +198,7 @@ app.whenReady().then(async () => {
       }
     });
     await win.loadFile(path.join(__dirname, 'page.html'));
-    const cfg = { tone, toneFrames, rec1, rec2, rec3 };
+    const cfg = { tone, toneFrames, song, songFrames, songRate: 44100, stems, stemLag: 0.01, broken, rec1, rec2, rec3 };
     const r = await win.webContents.executeJavaScript(`window.runRoundTrip(${JSON.stringify(cfg)})`, true);
     for (const s of r.steps || []) result.steps.push(s);
     if (r.error) result.error = r.error;

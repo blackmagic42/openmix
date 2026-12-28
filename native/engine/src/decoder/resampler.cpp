@@ -1,14 +1,24 @@
 // Polyphase Kaiser-windowed-sinc sample-rate converter used by the shadow
 // decoder (in its own process) to bring the span of a native decode around
-// the reference window to the reference rate (owner: decoder). Rational
-// ratio L/M, centred (non-causal) kernel so the output is time-aligned with
-// the input, unity-DC rows, streaming with an input history. Portable, not
-// real-time code (it allocates). SPEC.md §7.4.
+// the reference window to the reference rate, and by the track loader to
+// bring a whole file to the device rate (owner: decoder). Rational ratio
+// L/M, centred (non-causal) kernel so the output is time-aligned with the
+// input, unity-DC rows, streaming with an input history. Stereo streams use
+// single-precision SIMD sums where available (rounding noise below -130 dB),
+// every other case double precision. Portable, not real-time code (it
+// allocates). SPEC.md §7.4.
 #include "om/resampler.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define OM_RESAMPLER_SSE2 1
+#include <emmintrin.h>
+#else
+#define OM_RESAMPLER_SSE2 0
+#endif
 
 namespace om {
 
@@ -27,6 +37,26 @@ double besselI0(double x) noexcept {
   }
   return sum;
 }
+
+#if OM_RESAMPLER_SSE2
+// One output frame of a stereo stream: `coefs` holds every coefficient twice
+// (c0 c0 c1 c1 ...), `taps` is even.
+inline void stereoSum(const float* src, const float* coefs, int taps, float* dst) noexcept {
+  __m128 a = _mm_setzero_ps(), b = _mm_setzero_ps(), c = _mm_setzero_ps(), d = _mm_setzero_ps();
+  const auto product = [](const float* s, const float* k) { return _mm_mul_ps(_mm_loadu_ps(s), _mm_loadu_ps(k)); };
+  int i = 0;
+  for (; i + 8 <= taps; i += 8, src += 16, coefs += 16) {
+    a = _mm_add_ps(a, product(src, coefs));
+    b = _mm_add_ps(b, product(src + 4, coefs + 4));
+    c = _mm_add_ps(c, product(src + 8, coefs + 8));
+    d = _mm_add_ps(d, product(src + 12, coefs + 12));
+  }
+  for (; i < taps; i += 2, src += 4, coefs += 4) a = _mm_add_ps(a, product(src, coefs));
+  a = _mm_add_ps(_mm_add_ps(a, b), _mm_add_ps(c, d));
+  a = _mm_add_ps(a, _mm_movehl_ps(a, a));  // (left, right, ...)
+  _mm_storel_pi(reinterpret_cast<__m64*>(dst), a);
+}
+#endif
 }  // namespace
 
 struct Resampler::Impl {
@@ -38,6 +68,7 @@ struct Resampler::Impl {
   bool exact = true;     // row index == phase
   double fc = 0.5, beta = 10.0;
   std::vector<double> table;  // (rows + 1) x taps
+  std::vector<float> pairs;   // stereo SIMD path: the exact rows, every coefficient twice
   // stream state
   std::vector<float> hist;  // interleaved history, frame 0 = input frame histStart
   int64_t histStart = 0;
@@ -68,6 +99,12 @@ struct Resampler::Impl {
       if (sum != 0.0)
         for (int i = 0; i < taps; i++) row[i] /= sum;
     }
+#if OM_RESAMPLER_SSE2
+    if (channels == 2 && exact) {
+      pairs.resize(table.size() * 2);
+      for (size_t i = 0; i < table.size(); i++) pairs[2 * i] = pairs[2 * i + 1] = static_cast<float>(table[i]);
+    }
+#endif
   }
 
   void resetStream() {
@@ -99,6 +136,13 @@ struct Resampler::Impl {
       const int64_t phase = pos % L;
       const int64_t k0 = base - H + 1;  // first input frame of the window
       const float* src = hist.data() + (k0 - histStart) * channels;
+#if OM_RESAMPLER_SSE2
+      if (!pairs.empty()) {
+        stereoSum(src, pairs.data() + phase * taps * 2, taps, dst);
+        dst += 2;
+        continue;
+      }
+#endif
       if (exact) {
         const double* row = table.data() + phase * taps;
         for (int c = 0; c < channels; c++) {

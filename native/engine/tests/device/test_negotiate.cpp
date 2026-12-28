@@ -178,10 +178,82 @@ OM_TEST(negotiate_lowlatency_ok_and_step_bounds) {
   NegotiateResult r;
   OM_CHECK(negotiateStream(c, req(OutputMode::SharedLowLatency), r));
   OM_CHECK(r.mode == DeviceMode::SharedLowLatency && !r.fellBack);
-  OM_CHECK(r.periodFrames == 240 && c.lastLowLatency == 240);
+  // 128 frames rounded up to a supported multiple of 48.
+  OM_CHECK(r.periodFrames == 144 && c.lastLowLatency == 144);
   OM_CHECK(r.stepFrames == 48 && r.maxStepFrames == 480 && r.fundamentalFrames == 48 && r.defaultPeriodFrames == 480);
-  OM_CHECK(r.format == c.mix && r.bufferFrames == 480);
+  OM_CHECK(r.format == c.mix && r.bufferFrames == 288);
   OM_CHECK_NEAR(r.streamLatencyMs, 1.5, 1e-9);
+}
+
+OM_TEST(negotiate_auto_period_scales_with_rate_and_keeps_recovery) {
+  DeviceConfig cfg;
+  cfg.mode = OutputMode::SharedLowLatency;
+  FakeClient c;
+  c.mn3 = c.f3 = 32;
+  NegotiateResult r;
+  OM_CHECK(negotiateStream(c, NegotiateRequest::from(cfg), r));
+  OM_CHECK(r.mode == DeviceMode::SharedLowLatency && !r.fellBack);
+  OM_CHECK(r.periodFrames == 128 && r.stepFrames == 32);
+  OM_CHECK(r.bufferFrames == 256 && r.maxStepFrames == 480);
+  PeriodStepper s;
+  s.reset(r.periodFrames, r.stepFrames, r.maxStepFrames);
+  OM_CHECK(!s.onGlitch(1.0) && !s.onGlitch(2.0) && s.onGlitch(3.0));
+  OM_CHECK(s.nextFrames() == 160);
+  OM_CHECK(lowLatencyPeriodFrames(48000, 0.0, 0, 480, 32, 32, 480) == 128);
+  OM_CHECK(lowLatencyPeriodFrames(44100, cfg.minPeriodMs, 0, 441, 1, 1, 441) == 118);
+  OM_CHECK(lowLatencyPeriodFrames(96000, cfg.minPeriodMs, 0, 960, 32, 32, 960) == 256);
+  OM_CHECK(lowLatencyPeriodFrames(48000, cfg.minPeriodMs, 0, 480, 48, 192, 480) == 192);
+  cfg.minPeriodMs = 5.0;
+  OM_CHECK(lowLatencyPeriodFrames(48000, NegotiateRequest::from(cfg).minPeriodMs, 0, 480, 48, 48, 480) == 240);
+}
+
+OM_TEST(negotiate_fine_grained_period_recovery) {
+  // USB endpoint: 336 to 480 frames, with a one-frame fundamental.
+  FakeClient c;
+  c.mn3 = 336;
+  c.f3 = 1;
+  NegotiateRequest q = req(OutputMode::SharedLowLatency);
+  NegotiateResult r;
+  OM_CHECK(negotiateStream(c, q, r));
+  OM_CHECK(r.mode == DeviceMode::SharedLowLatency && !r.fellBack);
+  OM_CHECK(r.periodFrames == 336 && r.fundamentalFrames == 1);
+  OM_CHECK(r.stepFrames == 24 && r.maxStepFrames == 480);
+  const int step = r.stepFrames;
+  PeriodStepper s;
+  s.reset(r.periodFrames, step, r.maxStepFrames);
+  double t = 0;
+  int reopens = 0;
+  for (int expected = 360; expected <= 480; expected += 24) {
+    OM_CHECK(!s.onGlitch(t) && !s.onGlitch(t + 1) && s.onGlitch(t + 2));
+    OM_CHECK(s.nextFrames() == expected);
+    q.periodFrames = s.nextFrames();
+    OM_CHECK(negotiateStream(c, q, r));
+    OM_CHECK(r.periodFrames == expected && r.stepFrames == 0);
+    s.reset(r.periodFrames, step, r.maxStepFrames);
+    t += 3;
+    ++reopens;
+  }
+  OM_CHECK(reopens == 6 && !s.canStep());
+  OM_CHECK(!s.onGlitch(t) && !s.onGlitch(t + 1) && !s.onGlitch(t + 2));
+  OM_CHECK(s.nextFrames() == 480);
+}
+
+OM_TEST(negotiate_recovery_step_rounding_and_rates) {
+  FakeClient c;
+  NegotiateResult r;
+  const NegotiateRequest q = req(OutputMode::SharedLowLatency);
+  c.mn3 = c.f3 = 16;
+  OM_CHECK(negotiateStream(c, q, r));
+  OM_CHECK(r.periodFrames == 128 && r.stepFrames == 32);
+  c.mix.sampleRate = 44100;
+  c.mn3 = c.f3 = 1;
+  c.d3 = c.mx3 = 441;
+  OM_CHECK(negotiateStream(c, q, r));
+  OM_CHECK(r.periodFrames == 118 && r.stepFrames == 23);
+  c.mix.sampleRate = 96000;
+  c.d3 = c.mx3 = 960;
+  OM_CHECK(negotiateStream(c, q, r));
+  OM_CHECK(r.periodFrames == 256 && r.stepFrames == 48);
 }
 
 OM_TEST(negotiate_glitch_step_up) {
@@ -236,14 +308,40 @@ OM_TEST(negotiate_periodicity_locked) {
     OM_CHECK(c.count("initLowLatency") == 2 && c.activations == 2);  // a fresh client for the second Initialize
   }
   {
-    // Locked below 5 ms (128 frames = 2.7 ms): plain shared.
+    // A locked period of 128 frames meets the automatic target at 48 kHz.
     FakeClient c;
+    c.f3 = c.mn3 = 32;
     c.lowLatencyInit = {kAudclntEnginePeriodicityLocked};
     c.currentPeriod = 128;
     NegotiateResult r;
     OM_CHECK(negotiateStream(c, req(OutputMode::SharedLowLatency), r));
+    OM_CHECK(r.mode == DeviceMode::SharedLowLatency && !r.fellBack);
+    OM_CHECK(r.periodFrames == 128 && r.stepFrames == 0);
+    OM_CHECK(c.count("initLowLatency") == 2 && c.activations == 2);
+  }
+  {
+    // A locked period below the automatic target keeps plain shared mode.
+    FakeClient c;
+    c.f3 = c.mn3 = 32;
+    c.lowLatencyInit = {kAudclntEnginePeriodicityLocked};
+    c.currentPeriod = 96;
+    NegotiateResult r;
+    OM_CHECK(negotiateStream(c, req(OutputMode::SharedLowLatency), r));
     OM_CHECK(r.mode == DeviceMode::Shared && r.fellBack && r.fallbackReason == "periodicity-locked");
-    OM_CHECK(r.periodFrames == 128);  // shared streams then run at the engine's current period
+    OM_CHECK(r.periodFrames == 96 && r.stepFrames == 0);
+  }
+  {
+    // Preserve an explicitly requested 5 ms floor.
+    FakeClient c;
+    c.f3 = c.mn3 = 32;
+    c.lowLatencyInit = {kAudclntEnginePeriodicityLocked};
+    c.currentPeriod = 128;
+    NegotiateRequest q = req(OutputMode::SharedLowLatency);
+    q.minPeriodMs = 5.0;
+    NegotiateResult r;
+    OM_CHECK(negotiateStream(c, q, r));
+    OM_CHECK(r.mode == DeviceMode::Shared && r.fellBack && r.fallbackReason == "periodicity-locked");
+    OM_CHECK(r.periodFrames == 128 && r.stepFrames == 0);
   }
 }
 

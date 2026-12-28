@@ -40,7 +40,7 @@ option(OM_WITH_VST "Build the VST3 inline host (Windows, needs native/vst3sdk)" 
 option(OM_RT_TRAP "Count heap allocations and frees on the audio thread in openmix_engine.node" OFF)
 option(OM_PORTABLE_ONLY "Build only the portable set (no src/*/win/ library), even on Windows" OFF)
 set(OM_SANITIZE "" CACHE STRING "Sanitizer for the test build: address | thread | undefined | realtime (empty = none)")
-set(OM_TEST_MODULES "core;device;decoder;deck;mixer;fx;sync;vst" CACHE STRING "Module test executables to define")
+set(OM_TEST_MODULES "core;device;decoder;formats;analysis;deck;mixer;fx;sync;vst" CACHE STRING "Module test executables to define")
 set(OM_VST3_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../vst3sdk" CACHE PATH "Steinberg VST3 SDK (MIT)")
 
 if(WIN32 AND NOT OM_PORTABLE_ONLY)
@@ -139,6 +139,13 @@ endif()
 # recording's rate (om::Resampler, portable): one set = one file (SPEC.md §14).
 target_link_libraries(om_device PUBLIC om_pcm)
 
+# The engine's own readers of audio files (WAV, AIFF, FLAC, MP3): portable
+om_library(om_formats src/formats)
+target_link_libraries(om_formats PUBLIC om_pcm)
+
+# Track analysis (color bands, tempo and beat grid, key): off-line, portable
+om_library(om_analysis src/analysis)
+
 om_library(om_deck src/deck)
 om_library(om_fx src/fx)
 om_library(om_mixer src/mixer)   # FX seam: the mixer does NOT link om_fx (SPEC.md §10.3)
@@ -188,7 +195,7 @@ endif()
 
 # The core: command routing, render callback, control / ops / vst-ops threads, flat C API
 om_library(om_core src/core)
-target_link_libraries(om_core PUBLIC om_json ${OM_DEVICE_BACKEND} ${OM_SHADOW_BACKEND} om_deck om_mixer om_fx om_sync om_vst)
+target_link_libraries(om_core PUBLIC om_json ${OM_DEVICE_BACKEND} ${OM_SHADOW_BACKEND} om_formats om_analysis om_deck om_mixer om_fx om_sync om_vst)
 
 # ---------------------------------------------------------------------------
 # openmix_engine.node (cmake-js: Electron runtime)
@@ -249,6 +256,21 @@ if(OM_BUILD_TESTS)
   om_test(core om_core)
   om_test(device ${OM_DEVICE_BACKEND})
   om_test(decoder ${OM_SHADOW_BACKEND})
+  if(TARGET om_test_decoder)
+    add_executable(om_test_waveform_envelope tests/test_waveform_envelope.cpp)
+    target_link_libraries(om_test_waveform_envelope PRIVATE om_options)
+    set_target_properties(om_test_waveform_envelope PROPERTIES FOLDER "tests")
+    add_test(NAME decoder_waveform_envelope COMMAND om_test_waveform_envelope)
+    set_tests_properties(decoder_waveform_envelope PROPERTIES TIMEOUT 300)
+    add_executable(om_test_track_decode tests/test_track_decode.cpp)
+    target_link_libraries(om_test_track_decode PRIVATE om_pcm)
+    set_target_properties(om_test_track_decode PROPERTIES FOLDER "tests")
+    add_test(NAME decoder_track_decode COMMAND om_test_track_decode)
+    set_tests_properties(decoder_track_decode PROPERTIES TIMEOUT 300)
+    add_dependencies(om_test_decoder om_test_waveform_envelope om_test_track_decode)
+  endif()
+  om_test(formats om_formats)
+  om_test(analysis om_analysis)
   om_test(deck om_deck)
   om_test(mixer om_mixer)
   om_test(fx om_fx)

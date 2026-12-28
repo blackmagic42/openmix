@@ -34,44 +34,25 @@ export async function computeBandPeaks(buffer, perSecond = 400, opts = {}) {
   merger.connect(off.destination);
   src.start(0);
 
+  const FINE_PPS = 4000;
+  const sr = buffer.sampleRate;
+  // Match the C++ decoder's exact frame-based timeline. Computing duration
+  // first can introduce a rounding error and reject a valid native result.
+  const bins = (pps) => Math.max(1, Math.ceil(buffer.length * pps / sr));
+  const total = bins(perSecond);
+  const fineTotal = opts.fine === false ? 0 : bins(FINE_PPS);
+
+  // Run the isolated C++ decoder concurrently with the color filters.
+  // Pass only metadata so a slow helper cannot retain the AudioBuffer.
+  const pending = requestWavEnvelope(opts.path, sr, buffer.length, buffer.numberOfChannels, perSecond, fineTotal);
   const rendered = await off.startRendering();
   const chans = [rendered.getChannelData(0), rendered.getChannelData(1), rendered.getChannelData(2)];
-  const orig = buffer.getChannelData(0);
-  const orig2 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : orig;
-
-  const total = Math.max(1, Math.ceil(buffer.duration * perSecond));
-  // EXACT-TIME SLICING: a WHOLE number of samples per slice
-  // (the old floor) accumulated ~0.23% drift — the wave slid to
-  // the right along the track ("the bass starts at the red line but
-  // shows up after it"). Each slice is bounded by round(b × sr / pps).
-  const sr = buffer.sampleRate;
-
-  // Real envelope: signed min and max of the signal per slice
-  const top = new Float32Array(total);
-  const bottom = new Float32Array(total);
   const bands = [new Float32Array(total), new Float32Array(total), new Float32Array(total)];
 
+  // Absolute time boundaries prevent cumulative drift at 44.1 kHz.
   for (let b = 0; b < total; b++) {
-    let start = Math.round(b * sr / perSecond);
-    let end = Math.min(Math.round((b + 1) * sr / perSecond), orig.length);
-    let hi = 0;
-    let lo = 0;
-    for (let i = start; i < end; i++) {
-      // Envelope PER CHANNEL (no L+R average: on stereo tracks in
-      // phase opposition — typical of drops — the sum CANCELS OUT and
-      // the drop looked silent on screen)
-      const a = orig[i];
-      const c2 = orig2[i];
-      const mx = a > c2 ? a : c2;
-      const mn = a < c2 ? a : c2;
-      if (mx > hi) hi = mx;
-      if (mn < lo) lo = mn;
-    }
-    top[b] = hi;
-    bottom[b] = lo;
-
-    start = Math.round(b * bandSr / perSecond);
-    end = Math.min(Math.round((b + 1) * bandSr / perSecond), chans[0].length);
+    const start = Math.round(b * bandSr / perSecond);
+    const end = Math.min(Math.round((b + 1) * bandSr / perSecond), chans[0].length);
     for (let c = 0; c < 3; c++) {
       const d = chans[c];
       let m = 0;
@@ -83,36 +64,12 @@ export async function computeBandPeaks(buffer, perSecond = 400, opts = {}) {
     }
   }
 
-  // FINE envelope (4000 pts/s, stored as Int8: ~2 MB for 4 min) —
-  // computed ONCE here so that drawing when zoomed in no longer re-reads
-  // the raw samples every frame (that brought old machines to their
-  // knees: choppy waves, stuttering audio)
-  const FINE_PPS = 4000;
-  // opts.fine === false: the caller (library thumbnail, 150 px)
-  // does NOT use it — saves ~1 million slices and 2 MB per
-  // track during the scan
-  const fineTotal = opts.fine === false ? 0 : Math.max(1, Math.ceil(buffer.duration * FINE_PPS));
-  const fineTop = new Int8Array(fineTotal);
-  const fineBottom = new Int8Array(fineTotal);
-  for (let b = 0; b < fineTotal; b++) {
-    // same anti-drift rule: exact-time bounds
-    const start = Math.round(b * sr / FINE_PPS);
-    const end = Math.min(Math.round((b + 1) * sr / FINE_PPS), orig.length);
-    let hi = 0;
-    let lo = 0;
-    for (let i = start; i < end; i++) {
-      // Same rule as the main envelope: per channel, never an
-      // average (phase cancellation hid the drops)
-      const a = orig[i];
-      const c2 = orig2[i];
-      const mx = a > c2 ? a : c2;
-      const mn = a < c2 ? a : c2;
-      if (mx > hi) hi = mx;
-      if (mn < lo) lo = mn;
-    }
-    fineTop[b] = Math.max(-127, Math.min(127, Math.round(hi * 127)));
-    fineBottom[b] = Math.max(-127, Math.min(127, Math.round(lo * 127)));
-  }
+  // A helper still busy cannot delay deck loading. Late results belong
+  // exclusively to this call and never replace a newer track's waveform.
+  const candidate = await Promise.race([pending, null]);
+  const native = validWavEnvelope(candidate, sr, buffer.length, buffer.numberOfChannels, total, fineTotal);
+  const { top, bottom, fineTop, fineBottom } = native
+    ? candidate : localEnvelope(buffer, perSecond, total, fineTotal, FINE_PPS);
 
   return {
     top, bottom,
@@ -121,6 +78,72 @@ export async function computeBandPeaks(buffer, perSecond = 400, opts = {}) {
     perSecond,
     duration: buffer.duration
   };
+}
+
+async function requestWavEnvelope(path, sampleRate, frames, channels, perSecond, fineTotal) {
+  if (perSecond !== 400 || !fineTotal || typeof path !== 'string' ||
+      !/^[a-z]:[\\/].*\.wav$/i.test(path) || (channels !== 1 && channels !== 2) ||
+      !Number.isSafeInteger(sampleRate) || sampleRate < 4000 || sampleRate > 384000 ||
+      !Number.isSafeInteger(frames) || frames < 1 || frames > 4294967295) return null;
+  try {
+    const bridge = globalThis.window?.omEngine;
+    if (typeof bridge?.wavEnvelope !== 'function') return null;
+    return await bridge.wavEnvelope({ path, sampleRate, frames, channels });
+  } catch {
+    // Unsupported encoding, unavailable module or rejected IPC request.
+    return null;
+  }
+}
+
+function validWavEnvelope(w, sampleRate, frames, channels, total, fineTotal) {
+  if (!w || w.ok !== true || w.sampleRate !== sampleRate || w.frames !== frames ||
+      w.channels !== channels || w.perSecond !== 400 || w.finePps !== 4000 ||
+      !(w.top instanceof Float32Array) || w.top.length !== total ||
+      !(w.bottom instanceof Float32Array) || w.bottom.length !== total ||
+      !(w.fineTop instanceof Int8Array) || w.fineTop.length !== fineTotal ||
+      !(w.fineBottom instanceof Int8Array) || w.fineBottom.length !== fineTotal) return false;
+  // These extrema also determine PCM headroom. Reject non-finite values.
+  for (let i = 0; i < total; i++) {
+    if (!Number.isFinite(w.top[i]) || !Number.isFinite(w.bottom[i]) ||
+        w.top[i] < 0 || w.bottom[i] > 0) return false;
+  }
+  return true;
+}
+
+// Compatibility path for other formats, resampled sources and thumbnails.
+// Signed extrema are measured separately on both channels so opposite-phase
+// stereo transients remain visible. Both grids use absolute time boundaries.
+function localEnvelope(buffer, perSecond, total, fineTotal, finePps) {
+  const sr = buffer.sampleRate;
+  const left = buffer.getChannelData(0);
+  const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
+  const top = new Float32Array(total);
+  const bottom = new Float32Array(total);
+  const fineTop = new Int8Array(fineTotal);
+  const fineBottom = new Int8Array(fineTotal);
+
+  function fill(upper, lower, pps, quantize) {
+    for (let b = 0; b < upper.length; b++) {
+      const start = Math.round(b * sr / pps);
+      const end = Math.min(Math.round((b + 1) * sr / pps), left.length);
+      let hi = 0;
+      let lo = 0;
+      for (let i = start; i < end; i++) {
+        const a = left[i];
+        const r = right[i];
+        if (a > hi) hi = a;
+        if (r > hi) hi = r;
+        if (a < lo) lo = a;
+        if (r < lo) lo = r;
+      }
+      upper[b] = quantize ? Math.min(127, Math.round(hi * 127)) : hi;
+      lower[b] = quantize ? Math.max(-127, Math.round(lo * 127)) : lo;
+    }
+  }
+
+  fill(top, bottom, perSecond, false);
+  if (fineTotal) fill(fineTop, fineBottom, finePps, true);
+  return { top, bottom, fineTop, fineBottom };
 }
 
 // Colors of the 8 hot cues (A-H)

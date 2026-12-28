@@ -119,6 +119,9 @@ const omEngine = {
   saveRecording: (path, name) => ipcRenderer.invoke('engine-save-recording', path, name),
   revealFile: (path) => ipcRenderer.invoke('engine-reveal-file', path),
   shadowDecode: (job) => ipcRenderer.invoke('engine-shadow-decode', job),
+  wavEnvelope: (job) => ipcRenderer.invoke('engine-wav-envelope', job),
+  loadFile: (request) => ipcRenderer.invoke('engine-load-file', request),
+  analyseFile: (request) => ipcRenderer.invoke('engine-analyse-file', request),
   memoryInfo: () => process.getProcessMemoryInfo()   // renderer RAM KPI (§17.8)
 };
 

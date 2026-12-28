@@ -106,6 +106,9 @@ class Deck final : public IDeckControl {
   void play(EngineTime at, const BlockClock& clk) noexcept;    // engine.js play(): restarts at 0 when at the end
   void pause(EngineTime at, const BlockClock& clk) noexcept;   // engine.js pause() (+ roll stopped)
   void seek(double t, EngineTime at, const BlockClock& clk) noexcept;  // engine.js seek() incl. loop exit rule
+  // Moves by that many track seconds from what plays now: on the beat when
+  // `by` is whole beats, whatever time the command took. False = nothing loaded.
+  bool jump(double by, const BlockClock& clk, double& from, double& to) noexcept;
   void setCuePoint(double t) noexcept;                  // stored for the snapshot (the JS proxy decides cue())
   void setKey(int semitones) noexcept;                  // -7..+7 (engine.js setKey)
   void setKeylock(bool on) noexcept;                    // engine.js setKeylock

@@ -118,6 +118,7 @@ export class NativeDeck {
     // stems
     this._stems = null;
     this._stemsOn = false;
+    this._stemRecoveryPending = false;
     this._stemStreams = null;       // PCM streams of the stems
     this._stemsSent = false;        // deck.stems sent with the current set
     this.stemGains = {};
@@ -138,6 +139,8 @@ export class NativeDeck {
     // engine side
     this._loadId = 0;               // loadId of the track attached in the engine
     this._stream = null;            // PCM stream of the track
+    this._opening = null;           // TrackFile asked for this deck, not loaded yet
+    this._openingStems = null;      // StemFiles asked for its track, not on the deck yet
     this._reloads = 0;
     this._gates = { transport: new Gate(), tempo: new Gate(), loop: new Gate(), sync: new Gate() };
     this._warnedInsert = false;
@@ -385,18 +388,42 @@ export class NativeDeck {
 
   // ---- loading ------------------------------------------------------------------
 
+  /**
+   * Has the engine read the next track of this deck from its file (track-file.js):
+   * { path, tempo, key, range, imported } -> a TrackFile whose `buffer` goes to
+   * loadTrack, or null when the caller must decode the file itself. What was
+   * being opened for this deck and is not loaded yet is given up.
+   */
+  openFile(request) {
+    if (this._opening) this._opening.cancel();
+    this._opening = this._e.files.create(request);
+    return this._opening.open();
+  }
+
+  /** Empties the deck: the engine could not take its track. */
+  unload() {
+    if (this._web) return;
+    this.loadTrack({});
+    this._musicKey = null;
+    this._send({ cmd: 'deck.unload', deck: this.id });
+  }
+
   /** engine.js loadTrack: same rules on the mirrors, then the PCM handoff + deck.load. */
   loadTrack(opts) {
     if (this._web) return this._web.loadTrack(opts);
     const { buffer, bpm, peaks, track, beatOffset, hotCues, beats, gridShift, barAnchor } = opts || {};
     const now = this._now();
+    if (this._opening && this._opening !== buffer?.file) this._opening.cancel();
+    this._opening = null;
+    if (this._openingStems) this._openingStems.cancel();
+    this._openingStems = null;
     this._e._dropDeckPcm(this);
     this._roll = null;
     this._padRollV = null;
     this._scrubbing = false;
     this._spinning = false;
     this._playing = false;
-    this._buffer = buffer;
+    this._buffer = buffer || null;
     this._bpm = bpm || null;
     this._beatOffset = beatOffset != null ? beatOffset : null;
     this._beats = Array.isArray(beats) && beats.length > 2 ? beats : null;
@@ -416,6 +443,7 @@ export class NativeDeck {
     this._loopBeatsV = null;
     this._stems = null;
     this._stemsOn = false;
+    this._stemRecoveryPending = false;
     this._keyShift = 0;
     // _endedAt is kept, like engine.js loadTrack (only play() clears it)
     this._reloads = 0;
@@ -438,6 +466,10 @@ export class NativeDeck {
   }
 
   play() {
+    // A recovering deck must never expose the original mix with muted stems.
+    // Discard early PLAY requests without changing the predicted transport.
+    // A fresh user action is required after the stems are restored.
+    if (this._stemRecoveryPending) return;
     if (this._web) return this._web.play();
     if (!this._buffer || this._playing) return;
     this._endedAt = 0;
@@ -603,6 +635,24 @@ export class NativeDeck {
 
   // ---- stems ----------------------------------------------------------------------------
 
+  /**
+   * Has the engine read the separated stems of the loaded track ({ vocals,
+   * drums, bass, other }: file paths, see track-file.js) and puts them on the
+   * deck, not enabled -> { lag } (s they were moved by), false when the engine
+   * has no room for them (app.js is told), or null when the caller must decode
+   * the files itself.
+   */
+  async openStems(paths) {
+    if (this._web) return null;
+    if (this._openingStems) this._openingStems.cancel();
+    const set = this._openingStems = this._e.files.createStems(paths);
+    const open = await set.open(this);
+    if (this._openingStems === set) this._openingStems = null;
+    if (!open || set.error) return set.error === 'memory' ? false : null;
+    this.stems = set.stems;
+    return { lag: set.lag / set.stems.vocals.sampleRate };
+  }
+
   get stems() { return this._web ? this._web.stems : this._stems; }
   set stems(v) {
     if (this._web) { this._web.stems = v; return; }
@@ -615,6 +665,15 @@ export class NativeDeck {
   loadStems(stems) {
     if (this._web) return this._web.loadStems(stems);
     if (stems !== this._stems) this.stems = stems;
+    else if (this._stemRecoveryPending && this._stems && !this._stemStreams) {
+      this._e._handoffStems(this);
+    }
+    if (this._stemRecoveryPending) {
+      // Preserve the saved gains, including muted vocals. Activation must
+      // wait for deck.stems acceptance and all three PCM acknowledgements.
+      this._e._stemsWanted(this);
+      return;
+    }
     this._stemsOn = true;
     for (const k of STEMS) this.stemGains[k].gain._v = 1;
     this._send({ cmd: 'deck.stemsOn', deck: this.id, on: true });
@@ -633,6 +692,9 @@ export class NativeDeck {
   // ---- scratch and turntable effects -------------------------------------------------------
 
   scrubStart() {
+    // Scratch and spin can produce audio independently of deck.play.
+    // Keep muted stems protected throughout recovery, including MIDI input.
+    if (this._stemRecoveryPending) return;
     if (this._web) return this._web.scrubStart();
     if (!this._buffer) return;
     this._scrubbing = true;
@@ -641,6 +703,7 @@ export class NativeDeck {
   }
 
   scrubMove(t) {
+    if (this._stemRecoveryPending) return;
     if (this._web) return this._web.scrubMove(t);
     if (!this._buffer) return;
     t = clamp(t, -PRE_ROLL, this.duration);
@@ -664,6 +727,7 @@ export class NativeDeck {
   }
 
   spinSound(kind) {
+    if (this._stemRecoveryPending) return;
     if (this._web) return this._web.spinSound(kind);
     if (!this._buffer) return;
     this._spinning = true;

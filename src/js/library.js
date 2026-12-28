@@ -7,42 +7,44 @@ import { computeBandPeaks } from './waveform.js';
 import { detectKey, camelot } from './key.js';
 import { t as i18n } from './i18n.js';
 
-// Colored mini waveform preview (RGB by frequency band) encoded as a dataURL
-async function makePreview(buffer) {
-  const W = 150;
-  const H = 26;
-  const ps = Math.max(2, W / Math.max(1, buffer.duration));
-  const peaks = await computeBandPeaks(buffer, ps, { fine: false });
+function takeDecodeBuffer({ buffer, byteOffset, byteLength }) {
+  // The decoder may detach a complete, single-use IPC buffer.
+  if (buffer instanceof ArrayBuffer && byteOffset === 0 && byteLength === buffer.byteLength) return buffer;
+  return new Uint8Array(buffer, byteOffset, byteLength).slice().buffer;
+}
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Colored mini waveform (RGB by frequency band) encoded as a dataURL. One
+// column per pixel: top (0 to 1), bottom (-1 to 0), color (0xRRGGBB)
+const PREVIEW_W = 150;
+const PREVIEW_H = 26;
+function drawPreview({ top, bottom, color }) {
   const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
+  c.width = PREVIEW_W;
+  c.height = PREVIEW_H;
   const ctx = c.getContext('2d');
-  const mid = H / 2;
-  const len = peaks.top.length;
-  for (let x = 0; x < W; x++) {
-    const b = Math.min(len - 1, Math.floor((x / W) * len));
-    const l = peaks.low[b], m = peaks.mid[b], h = peaks.high[b];
-    const mx = Math.max(l, m, h, 1e-6);
-    ctx.fillStyle = `rgb(${Math.round((l / mx) * 255)},${Math.round((m / mx) * 255)},${Math.round((h / mx) * 255)})`;
-    const y0 = mid - peaks.top[b] * (H * 0.48);
-    const y1 = mid - peaks.bottom[b] * (H * 0.48);
+  const mid = PREVIEW_H / 2;
+  for (let x = 0; x < PREVIEW_W; x++) {
+    ctx.fillStyle = `#${color[x].toString(16).padStart(6, '0')}`;
+    const y0 = mid - top[x] * (PREVIEW_H * 0.48);
+    const y1 = mid - bottom[x] * (PREVIEW_H * 0.48);
     ctx.fillRect(x, y0, 1, Math.max(1, y1 - y0));
   }
   return c.toDataURL('image/png');
 }
+function bandColor(low, mid, high) {
+  const max = Math.max(low, mid, high, 1e-6);
+  return [low, mid, high].reduce((rgb, v) => rgb * 256 + Math.round((v / max) * 255), 0);
+}
 
-// Same preview, but built from the peaks ALREADY computed for the deck (no
+// The preview built from the peaks computed for the deck (no
 // recomputation: loading a track produces its real preview for free)
 export function previewFromPeaks(peaks) {
-  const W = 150;
-  const H = 26;
+  const W = PREVIEW_W;
   const len = peaks.top.length;
   if (!len) return null;
-  const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
-  const ctx = c.getContext('2d');
-  const mid = H / 2;
+  const columns = { top: [], bottom: [], color: [] };
   for (let x = 0; x < W; x++) {
     const a = Math.floor((x / W) * len);
     const b = Math.max(a + 1, Math.floor(((x + 1) / W) * len));
@@ -58,13 +60,11 @@ export function previewFromPeaks(peaks) {
       m += peaks.mid[k];
       h += peaks.high[k];
     }
-    const mx = Math.max(l, m, h, 1e-6);
-    ctx.fillStyle = `rgb(${Math.round((l / mx) * 255)},${Math.round((m / mx) * 255)},${Math.round((h / mx) * 255)})`;
-    const y0 = mid - top * (H * 0.48);
-    const y1 = mid - bot * (H * 0.48);
-    ctx.fillRect(x, y0, 1, Math.max(1, y1 - y0));
+    columns.top.push(top);
+    columns.bottom.push(bot);
+    columns.color.push(bandColor(l, m, h));
   }
-  return c.toDataURL('image/png');
+  return drawPreview(columns);
 }
 
 // Bit depth of a lossless file from its header (WAV, FLAC, AIFF), or null.
@@ -112,17 +112,16 @@ export function sniffBitsPerSample(bytes) {
   return null;
 }
 
-// QUICK PREVIEW of a local file WITHOUT the full analysis: decoded
-// directly at 11 kHz (resampled off the main thread by the
-// browser — 4× less memory than a normal decode) then two one-pole
-// filters for the low/mid/high color. Light enough to run
+// QUICK PREVIEW of a file the engine does not read (m4a, ogg…), WITHOUT
+// the full analysis: decoded directly at 11 kHz (resampled off the main
+// thread by the browser — 4× less memory than a normal decode) then two
+// one-pole filters for the low/mid/high color. Light enough to run
 // DURING the mix: the library shows the shape of tracks without loading them.
 async function makeQuickPreview(arrayBuffer) {
   const SR = 11025;
   const dec = new OfflineAudioContext(2, 1, SR);
   const buf = await dec.decodeAudioData(arrayBuffer);
-  const W = 150;
-  const H = 26;
+  const W = PREVIEW_W;
   const L = buf.getChannelData(0);
   const R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
   const n = L.length;
@@ -131,7 +130,7 @@ async function makeQuickPreview(arrayBuffer) {
   const a2k = 1 - Math.exp((-2 * Math.PI * 2000) / SR);
   let lp200 = 0;
   let lp2k = 0;
-  const cols = [];
+  const columns = { top: [], bottom: [], color: [] };
   for (let x = 0; x < W; x++) {
     const i0 = Math.floor((x / W) * n);
     const i1 = Math.floor(((x + 1) / W) * n);
@@ -154,31 +153,21 @@ async function makeQuickPreview(arrayBuffer) {
       em += Math.abs(lp2k - lp200);
       eh += Math.abs(v - lp2k);
     }
-    cols.push([hi, lo, el, em, eh]);
+    columns.top.push(hi);
+    columns.bottom.push(lo);
+    columns.color.push(bandColor(el, em, eh));
     // yield now and then: never freeze the UI
-    if (x % 25 === 24) await new Promise((r) => setTimeout(r, 0));
+    if (x % 25 === 24) await pause(0);
   }
-  const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
-  const ctx = c.getContext('2d');
-  const mid = H / 2;
-  cols.forEach(([hi, lo, el, em, eh], x) => {
-    const mx = Math.max(el, em, eh, 1e-6);
-    ctx.fillStyle = `rgb(${Math.round((el / mx) * 255)},${Math.round((em / mx) * 255)},${Math.round((eh / mx) * 255)})`;
-    const y0 = mid - hi * (H * 0.48);
-    const y1 = mid - lo * (H * 0.48);
-    ctx.fillRect(x, y0, 1, Math.max(1, y1 - y0));
-  });
-  return { url: c.toDataURL('image/png'), duration: buf.duration };
+  return { url: drawPreview(columns), duration: buf.duration };
 }
 
 // Preview of a SOUNDCLOUD track from the waveform SoundCloud
 // publishes itself (a few KB, no audio download): amplitude
 // only — blue tint, the full color preview arrives on load.
 function previewFromSamples(samples) {
-  const W = 150;
-  const H = 26;
+  const W = PREVIEW_W;
+  const H = PREVIEW_H;
   if (!samples || !samples.length) return null;
   const c = document.createElement('canvas');
   c.width = W;
@@ -220,12 +209,43 @@ const SORTERS = {
   artist: (t) => splitName(t).artist.toLowerCase(),
   bpm: (t) => t.bpm || null,
   dur: (t) => t.duration || null,
+  // Keep undated entries (including legacy playlists) together, in
+  // their original order, before new additions when sorting oldest first.
+  addedAt: (t) => playlistAddedAt(t) ?? 0,
   // Camelot wheel order: 1A 1B 2A 2B … 12B
   key: (t) => {
     const c = camelot(t.musicKey);
     return c ? c.num * 2 + (c.letter === 'B' ? 1 : 0) : null;
   }
 };
+
+export function playlistAddedAt({ addedAt }) {
+  return Number.isFinite(addedAt) && addedAt > 0 && addedAt <= 8.64e15 ? addedAt : null;
+}
+
+const DEFAULT_PLAYLIST_SORT = { col: 'addedAt', dir: 1 };
+function playlistSort(p) {
+  const s = p.sort;
+  if (s && (s.col === null || Object.hasOwn(SORTERS, s.col)) && (s.dir === 1 || s.dir === -1)) return s;
+  return DEFAULT_PLAYLIST_SORT;
+}
+
+function sortedRows(list, { col, dir }) {
+  const by = col && SORTERS[col];
+  if (!by) return list;
+  const nav = list.filter(isNavRow);
+  const tracks = list.filter((t) => !isNavRow(t));
+  // Stable order. Unknown values (BPM not analyzed yet…) go last.
+  const keyed = tracks.map((t, i) => ({ t, i, v: by(t) }));
+  keyed.sort((a, b) => {
+    if (a.v == null && b.v == null) return a.i - b.i;
+    if (a.v == null) return 1;
+    if (b.v == null) return -1;
+    const c = typeof a.v === 'string' ? a.v.localeCompare(b.v) : a.v - b.v;
+    return c ? c * dir : a.i - b.i;
+  });
+  return [...nav, ...keyed.map((k) => k.t)];
+}
 
 const trackKey = (t) => t.key || (t.sc ? `sc:${t.scId}` : `${t.path}|${t.size}|${Math.round(t.mtime)}`);
 
@@ -268,6 +288,10 @@ async function tooLongForBackground(t) {
   if (d) t.duration = d;
   return !!d && d > LONG_S;
 }
+// What the engine measures from the file itself, in a process of its own
+// (native/engine/SPEC.md §7.6). It goes by the content: some may still be refused
+const ENGINE_RE = /\.(wav|aiff?|aifc|flac|mp3)$/i;
+const engineReads = (p) => !!(window.omEngine && window.omEngine.analyseFile) && ENGINE_RE.test(p || '');
 
 // SoundCloud tracks only ever seen in a list keep a small preview in the
 // library (SoundCloud's waveform): this many, the ones seen most recently
@@ -276,6 +300,9 @@ const SC_PREVIEW_KEEP = 3000;
 const hasCues = (c) => !!c && Array.isArray(c.hotCues) && c.hotCues.some((x) => x != null);
 const handGrid = (c) => !!c && !!(c.manual || c.manualBpm || c.manualOffset || c.gridShift != null || c.barAnchor != null);
 const handWork = (c) => hasCues(c) || handGrid(c);
+// Manual corrections (÷2×2) and imported Rekordbox grids are preserved,
+// everything else benefits from a fresh grid
+const keepsGrid = (c) => (handGrid(c) || !!c.rb) && c.bpm != null;
 // Two entries of the same track merged (see relocateTrack): `over` wins
 // field by field, except the grid, taken whole from one of them (gridShift
 // and barAnchor are relative to that entry's beats) — the one fixed by
@@ -341,22 +368,47 @@ export class Library {
     this._saveError = false;
     this._readOnly = false;
     // sort chosen by clicking the headers (remembered)
-    this.sort = { col: null, dir: 1 };
+    this._libSort = { col: null, dir: 1 };
+    this._scPlaylistSort = DEFAULT_PLAYLIST_SORT;
     try {
       const sv = JSON.parse(localStorage.getItem('libSort'));
-      if (sv && SORTERS[sv.col]) this.sort = { col: sv.col, dir: sv.dir === -1 ? -1 : 1 };
+      if (sv && sv.col !== 'addedAt' && Object.hasOwn(SORTERS, sv.col)) {
+        this._libSort = { col: sv.col, dir: sv.dir === -1 ? -1 : 1 };
+      }
     } catch { /* default sort */ }
     this._previewBusy = false;
     this._scWaveQueue = [];
     this._scWaveRunning = 0;
   }
 
+  get inPlaylist() {
+    return this.mode === 'pl' && !!this.plOpen;
+  }
+
+  get showAddedAt() {
+    return this.inPlaylist || (this.mode === 'sc' && this.scTracks.some(playlistAddedAt));
+  }
+
+  get sort() {
+    if (this.inPlaylist) return playlistSort(this.plOpen);
+    return this.showAddedAt ? this._scPlaylistSort : this._libSort;
+  }
+
   // Header click: ascending → descending → original order
   toggleSort(col) {
-    if (this.sort.col !== col) this.sort = { col, dir: 1 };
-    else if (this.sort.dir === 1) this.sort = { col, dir: -1 };
-    else this.sort = { col: null, dir: 1 };
-    try { localStorage.setItem('libSort', JSON.stringify(this.sort)); } catch { /* nothing */ }
+    if (col === 'addedAt' && !this.showAddedAt) return;
+    const current = this.sort;
+    const next = current.col !== col ? { col, dir: 1 }
+      : current.dir === 1 ? { col, dir: -1 } : { col: null, dir: 1 };
+    if (this.inPlaylist) {
+      this.plOpen.sort = next;
+      this.savePlaylists();
+    } else if (this.showAddedAt) {
+      this._scPlaylistSort = next;
+    } else {
+      this._libSort = next;
+      try { localStorage.setItem('libSort', JSON.stringify(next)); } catch { /* nothing */ }
+    }
     const cur = this.filtered[this.selection];
     this.applyFilter();
     // the selection follows the track, not its position
@@ -635,9 +687,42 @@ export class Library {
     return p;
   }
 
+  importRekordboxPlaylists(found) {
+    // Rekordbox's collection date belongs to the file. Timestamp new
+    // memberships together so ties retain the order from the XML.
+    const importedAt = Date.now();
+    let created = 0, updated = 0;
+    for (const { name, tracks } of found) {
+      let p = this.playlists.find((item) => item.name === name);
+      if (p) {
+        updated++;
+      } else {
+        p = { id: `rb-${importedAt}-${created}`, name, tracks: [] };
+        this.playlists.push(p);
+        created++;
+      }
+      // Scanning a file can change its key from rb:… to a local key.
+      // Match by path and keep each occurrence's date, even if unknown.
+      const previous = new Map();
+      for (const ref of p.tracks) {
+        if (!ref.path) continue;
+        const path = ref.path.toLowerCase();
+        if (!previous.has(path)) previous.set(path, []);
+        previous.get(path).push(ref);
+      }
+      p.tracks = tracks.map((track) => {
+        const old = previous.get(track.path.toLowerCase())?.shift();
+        return { ...track, addedAt: old ? old.addedAt : importedAt };
+      });
+    }
+    this.savePlaylists();
+    return { created, updated };
+  }
+
   addToPlaylist(p, track) {
     const ref = this.trackRef(track);
     if (p.tracks.some(t => t.key === ref.key)) return null;
+    ref.addedAt = Date.now();
     p.tracks.push(ref);
     this.savePlaylists();
     if (this.mode === 'pl') this.applyFilter();
@@ -652,10 +737,24 @@ export class Library {
 
   moveInPlaylist(p, from, to) {
     if (from === to || from < 0 || to < 0 || from >= p.tracks.length || to >= p.tracks.length) return;
+    // A drag starts a manual order from the order the DJ sees.
+    if (playlistSort(p).col) {
+      const source = p.tracks[from], target = p.tracks[to];
+      p.tracks = this.playlistTracks(p);
+      from = p.tracks.indexOf(source);
+      to = p.tracks.indexOf(target);
+      p.sort = { col: null, dir: 1 };
+    }
     const [item] = p.tracks.splice(from, 1);
     p.tracks.splice(to, 0, item);
     this.savePlaylists();
     this.applyFilter();
+  }
+
+  // Play and export the whole playlist in its displayed order, even
+  // when a search temporarily hides some of its tracks.
+  playlistTracks(p) {
+    return sortedRows(p.tracks, playlistSort(p));
   }
 
   deletePlaylist(p) {
@@ -963,30 +1062,14 @@ export class Library {
   applyFilter() {
     const q = this.search.trim().toLowerCase();
     const src = this.list();
-    let list = q
+    const list = q
       ? src.filter(t => t.name.toLowerCase().includes(q))
       : src;
-    const by = this.sort && this.sort.col && SORTERS[this.sort.col];
-    if (by) {
-      const dir = this.sort.dir || 1;
-      const nav = list.filter(isNavRow);
-      const tracks = list.filter((t) => !isNavRow(t));
-      // stable order; unknown values (BPM not analyzed yet…) go last
-      const keyed = tracks.map((t, i) => ({ t, i, v: by(t) }));
-      keyed.sort((a, b) => {
-        if (a.v == null && b.v == null) return a.i - b.i;
-        if (a.v == null) return 1;
-        if (b.v == null) return -1;
-        const c = typeof a.v === 'string' ? a.v.localeCompare(b.v) : a.v - b.v;
-        return c ? c * dir : a.i - b.i;
-      });
-      list = [...nav, ...keyed.map((k) => k.t)];
-    }
-    this.filtered = list;
+    this.filtered = sortedRows(list, this.sort);
     // History / playlists: their entries kept the preview (often
     // empty or blue) from the moment they were added — refresh them
     // from the cache and fill in the missing colors
-    if (this.mode === 'hist' || (this.mode === 'pl' && this.plOpen)) {
+    if (this.mode === 'hist' || this.inPlaylist) {
       const items = src.filter((t) => !isNavRow(t));
       for (const t of items) {
         if (!t._enriched) { t._enriched = true; this._fromCache(t); }
@@ -1161,99 +1244,154 @@ export class Library {
     return url;
   }
 
+  _playing() {
+    return !!this.cb.canAnalyze && !this.cb.canAnalyze();
+  }
+
+  // Waits until no deck plays (false: no longer wanted meanwhile)
+  async _quiet(stale) {
+    while (this._playing()) {
+      await pause(1500);
+      if (stale()) return false;
+    }
+    return !stale();
+  }
+
+  // What the engine finds in a file: { duration, preview, tempo, key } (the
+  // last three as asked for, null when there is none), { long: true } beyond
+  // maxSeconds, or null: this page has to decode the file
+  async _askEngine(path, { preview = false, tempo = false, key = false, maxSeconds = 0 }) {
+    if (!engineReads(path)) return null;
+    const { lo, hi } = this._range();
+    const a = await window.omEngine.analyseFile({
+      path, columns: preview ? PREVIEW_W : 0, tempo, key, range: [lo, hi], maxSeconds
+    }).catch(() => null);
+    if (a && a.error === 'tooLong') return { long: true };
+    if (!a || !a.ok) return null;
+    return { duration: a.duration, preview: a.preview && drawPreview(a.preview), tempo: a.tempo, key: a.key };
+  }
+
+  // The same from this page's own decoder, for the formats the engine does not read
+  async _decodeAndMeasure(path, { preview = false, tempo = false, key = false }, stale = () => false) {
+    const buffer = await this._decode(path);
+    if (stale()) return null;
+    const perSecond = Math.max(2, PREVIEW_W / Math.max(1, buffer.duration));
+    return {
+      duration: buffer.duration,
+      tempo: tempo ? await detectBPM(buffer, this._range()) : null,
+      preview: preview ? previewFromPeaks(await computeBandPeaks(buffer, perSecond, { fine: false })) : null,
+      key: key ? await detectKey(buffer).catch(() => null) : null
+    };
+  }
+
   // PARALLEL ANALYSIS: several tracks processed AT THE SAME TIME, one per
-  // "lane". Decoding and filtering run on Chromium's native threads:
-  // with 3 lanes, a multi-core machine analyzes a library
-  // ~3× faster than one at a time. Capped so as not to saturate RAM
-  // (each decoded track weighs several tens of MB).
+  // "lane": a multi-core machine analyzes a library ~3× faster than one at
+  // a time. Capped so as not to saturate the RAM with the tracks this page
+  // decodes itself (several tens of MB each).
   async _analyzeQueue(scanId) {
     const cores = navigator.hardwareConcurrency || 4;
     const lanes = Math.max(1, Math.min(3, Math.floor(cores / 2)));
+    // (what this page decodes goes last: it would hold the others up while a deck plays)
+    const list = [true, false].flatMap((mine) => this.tracks.filter((t) => engineReads(t.path) === mine));
     let next = 0;
     const state = { save: Date.now() };
     const nextTrack = () => {
-      while (next < this.tracks.length) {
-        const t = this.tracks[next++];
+      while (next < list.length) {
+        const t = list[next++];
         if (!(t.analyzed && t.preview && !t.previewQ) || (t.musicKey == null && !t.keyTried)) return t;
       }
       return null;
     };
     await Promise.all(
-      Array.from({ length: lanes }, () => this._analyzeVoie(scanId, nextTrack, state))
+      Array.from({ length: lanes }, (_, lane) => this._analyzeVoie(scanId, nextTrack, state, lane))
     );
-    if (scanId === this._scanId) this._scheduleSave();
+    if (scanId === this._scanId) {
+      this._analysisStatus(state);
+      this._scheduleSave();
+    }
   }
 
-  async _analyzeVoie(scanId, nextTrack, state) {
-    let sinceLastSave = state; // timestamp shared between lanes
-    for (let t = nextTrack(); t; t = nextTrack()) {
-      if (scanId !== this._scanId) return;
-      // NEVER analyze while a deck is playing: decoding + BPM detection
-      // saturated the CPU → "the sound lags". The analysis waits patiently and
-      // resumes on its own as soon as playback stops (like Demucs).
-      while (this.cb.canAnalyze && !this.cb.canAnalyze()) {
-        await new Promise((r) => setTimeout(r, 1500));
-        if (scanId !== this._scanId) return;
-      }
-      // A DJ mix, a recording…: analyzed when loaded on a deck instead
-      // (counted as done here: nothing more happens in the background)
-      if (await tooLongForBackground(t).catch(() => false)) {
-        if (scanId !== this._scanId) return;
+  // While a deck is playing, the sound comes first ("the sound lags"): a
+  // single lane goes on, with pauses, on files the engine measures in its
+  // own low-priority process. Nothing is decoded in this page before
+  // playback stops (like Demucs).
+  async _analyzeVoie(scanId, nextTrack, state, lane) {
+    const stale = () => scanId !== this._scanId;
+    for (;;) {
+      if (lane && !(await this._quiet(stale))) return;
+      const t = nextTrack();
+      if (!t || stale()) return;
+      const since = performance.now();
+      const tooLong = () => {
+        // A DJ mix, a recording…: analyzed when loaded on a deck instead
+        // (counted as done here: nothing more happens in the background)
         t.analyzed = true;
         t.keyTried = true;
-        sinceLastSave.long = (sinceLastSave.long || 0) + 1;
-        this._analysisStatus(sinceLastSave);
+        state.long = (state.long || 0) + 1;
+      };
+      if (await tooLongForBackground(t).catch(() => false)) {
+        if (stale()) return;
+        tooLong();
+        if (!this._playing()) this._analysisStatus(state);
         continue;
       }
       try {
-        const buffer = await this._decode(t.path);
-        if (scanId !== this._scanId) return;
-        t.duration = buffer.duration;
-        const prev = this.cache[trackKey(t)] || {};
-        let newBeats = prev.beats || null;
-        let newAnchor = prev.barAnchorAuto || 0;
-        if (!t.analyzed) {
-          const res = await detectBPM(buffer, this._range());
-          // Manual corrections (÷2×2) and imported Rekordbox grids
-          // are preserved, everything else benefits from the fresh grid
-          const keepBpm = (prev.manualBpm || prev.manual || prev.manualOffset ||
-        prev.gridShift != null || prev.barAnchor != null || prev.rb) && prev.bpm != null;
-          t.bpm = keepBpm ? prev.bpm : (res ? res.bpm : null);
-          t.beatOffset = keepBpm && prev.beatOffset != null ? prev.beatOffset : (res ? res.beatOffset : null);
-          newBeats = keepBpm && prev.beats ? prev.beats : (res ? res.beats : null);
-          if (!keepBpm && res) newAnchor = res.barAnchor || 0;
+        const key = trackKey(t);
+        const want = { tempo: !t.analyzed, preview: !t.preview || !!t.previewQ, key: (this.cache[key] || {}).musicKey == null };
+        let found = await this._askEngine(t.path, { ...want, maxSeconds: LONG_S });
+        if (!found) {
+          if (!(await this._quiet(stale))) return;
+          found = await this._decodeAndMeasure(t.path, want, stale);
         }
-        if (!t.preview || t.previewQ) {
-          t.preview = await makePreview(buffer);
-          t.previewQ = false;
+        if (stale()) return;
+        if (found.long) tooLong();
+        else {
+          this._storeAnalysis(t, want, found);
+          // Save AT MOST every 60 s: the full cache (up to
+          // several tens of MB) was written back to disk every 5
+          // tracks and fought over the disk head with the files being
+          // analyzed. Closing the app is still covered by flushSave().
+          if (Date.now() - state.save > 60000) {
+            state.save = Date.now();
+            this._scheduleSave();
+          }
+          this.cb.onTrackUpdated(t);
         }
-        // KEY (once per track, kept in the cache)
-        let mk = prev.musicKey;
-        let keyFail = false;
-        if (mk == null) {
-          t.keyTried = true;
-          const k = await detectKey(buffer).catch(() => null);
-          if (k) mk = k.code;
-          else keyFail = true;
-        }
-        if (mk != null) t.musicKey = mk;
-        t.analyzed = true;
-        this.cache[trackKey(t)] = { ...prev, v: ANALYSIS_V, bpm: t.bpm, beatOffset: t.beatOffset, beats: newBeats, barAnchorAuto: newAnchor, duration: t.duration, preview: t.preview, previewQ: false, musicKey: mk ?? null, keyFail };
-        // Save AT MOST every 60 s: the full cache (up to
-        // several tens of MB) was written back to disk every 5
-        // tracks and fought over the disk head with the files being
-        // analyzed. Closing the app is still covered by flushSave().
-        if (Date.now() - sinceLastSave.save > 60000) {
-          sinceLastSave.save = Date.now();
-          this._scheduleSave();
-        }
-        this.cb.onTrackUpdated(t);
       } catch {
         t.analyzed = true; // unreadable file: don't insist
         t.keyTried = true;
       }
-      this._analysisStatus(sinceLastSave);
+      // (during a mix, the status line is left to what the DJ does)
+      if (!this._playing()) this._analysisStatus(state);
+      else await pause(Math.max(700, performance.now() - since));
     }
+  }
+
+  // The analysis of a track goes into the cache. The entry is read now, not
+  // before: the DJ may have set cues or corrected the grid meanwhile
+  _storeAnalysis(t, want, found) {
+    const key = trackKey(t);
+    const prev = this.cache[key] || {};
+    const res = found.tempo;
+    const keepBpm = !want.tempo || keepsGrid(prev);
+    t.duration = found.duration;
+    t.bpm = keepBpm ? prev.bpm ?? null : (res ? res.bpm : null);
+    t.beatOffset = keepBpm && prev.beatOffset != null ? prev.beatOffset : (res ? res.beatOffset : null);
+    const newBeats = keepBpm && prev.beats ? prev.beats : (res ? res.beats : null);
+    const newAnchor = !keepBpm && res ? res.barAnchor || 0 : prev.barAnchorAuto || 0;
+    if (want.preview) {
+      t.preview = found.preview;
+      t.previewQ = false;
+    }
+    // KEY (once per track, kept in the cache)
+    let mk = prev.musicKey;
+    if (mk == null && want.key) {
+      t.keyTried = true;
+      if (found.key) mk = found.key.code;
+    }
+    if (mk != null) t.musicKey = mk;
+    t.analyzed = true;
+    this.cache[key] = { ...prev, v: ANALYSIS_V, bpm: t.bpm, beatOffset: t.beatOffset, beats: newBeats, barAnchorAuto: newAnchor, duration: t.duration, preview: t.preview, previewQ: false, musicKey: mk ?? null, keyFail: want.key && mk == null };
   }
 
   _analysisStatus(state) {
@@ -1265,9 +1403,10 @@ export class Library {
       : i18n('library_analysis_done', { n: this.tracks.length })) + this._statusNote(state.long || 0));
   }
 
-  // QUICK PREVIEWS of local files — including DURING the mix (the full
-  // analysis, on the other hand, waits until nothing is playing). One track at a time,
-  // with a pause in between while playing: the sound always comes first.
+  // QUICK PREVIEWS of the files the engine does not read — including DURING
+  // the mix (their full analysis, on the other hand, waits until nothing is
+  // playing). One track at a time, with a pause in between while playing:
+  // the sound always comes first.
   async _previewQueue(scanId) {
     this._previewWant = scanId;
     if (this._previewBusy) return; // the running loop will restart for this folder
@@ -1275,14 +1414,13 @@ export class Library {
     try {
       for (const t of this.tracks) {
         if (scanId !== this._scanId) return;
-        if (t.preview || !t.path) continue;
+        if (t.preview || !t.path || engineReads(t.path)) continue;
         if (await tooLongForBackground(t).catch(() => false)) continue; // (see tooLongForBackground)
         if (scanId !== this._scanId) return;
         try {
           const raw = await window.api.readFile(t.path);
           if (scanId !== this._scanId) return;
-          const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-          const q = await makeQuickPreview(ab);
+          const q = await makeQuickPreview(takeDecodeBuffer(raw));
           if (!q || t.preview) continue;
           t.preview = q.url;
           t.previewQ = true;
@@ -1298,8 +1436,7 @@ export class Library {
           }
           this.cb.onTrackUpdated(t);
         } catch { /* unreadable file: the analysis will report it */ }
-        const busy = this.cb.canAnalyze && !this.cb.canAnalyze();
-        await new Promise((r) => setTimeout(r, busy ? 700 : 30));
+        await pause(this._playing() ? 700 : 30);
       }
       this._scheduleSave();
     } finally {
@@ -1353,10 +1490,10 @@ export class Library {
   }
 
   // TRUE COLORS (low / mid / high) for SoundCloud tracks
-  // already listened to: their full audio is in the cache, the quick preview
+  // already listened to: their full audio is in the cache, the preview
   // is derived from it like for a PC file — including during the mix, one track
   // at a time. (The waveform published by SoundCloud only has amplitude:
-  // that is what stayed all blue.)
+  // that is what stayed all blue.) The engine finds the key in the same pass.
   _queueScColors(list) {
     if (!this._scColorQueue) this._scColorQueue = [];
     for (const t of list) {
@@ -1382,25 +1519,26 @@ export class Library {
           const p = t.sc ? await window.api.scCachedPath(t.scId).catch(() => null) : t.path;
           if (!p) continue;
           try {
-            const raw = await window.api.readFile(p);
-            const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-            const q = await makeQuickPreview(ab);
-            if (!q) continue;
+            const found = await this._askEngine(p, { preview: true, key: !(c0 && c0.musicKey != null), maxSeconds: LONG_S });
+            if (found && found.long) continue;
+            const url = found ? found.preview : (await makeQuickPreview(takeDecodeBuffer(await window.api.readFile(p))) || {}).url;
             const c = this.cache[key] || { v: 1 };
+            if (found && found.key && c.musicKey == null) c.musicKey = found.key.code;
             // a real preview (track already loaded onto a deck) keeps priority
-            if (!(c.preview && !c.previewQ)) {
-              c.preview = q.url;
-              c.previewQ = true;
+            if (url && !(c.preview && !c.previewQ)) {
+              c.preview = url;
+              c.previewQ = !found;
               c.previewSrc = 'audio';
-              this.cache[key] = c;
-              t.preview = q.url;
-              t.previewQ = true;
-              this._scheduleSave();
-              this.cb.onTrackUpdated(t);
             }
+            if (!c.preview) continue;
+            this.cache[key] = c;
+            t.preview = c.preview;
+            t.previewQ = !!c.previewQ;
+            if (c.musicKey != null) t.musicKey = c.musicKey;
+            this._scheduleSave();
+            this.cb.onTrackUpdated(t);
           } catch { /* unreadable file */ }
-          const busy = this.cb.canAnalyze && !this.cb.canAnalyze();
-          await new Promise((r) => setTimeout(r, busy ? 600 : 20));
+          await pause(this._playing() ? 600 : 20);
         }
       } finally {
         this._scColorRunning = false;
@@ -1409,7 +1547,8 @@ export class Library {
   }
 
   // KEY of SoundCloud tracks already listened to (full audio in the cache):
-  // computed when nothing is playing, like the analysis of PC files
+  // computed when nothing is playing, once the colors, which bring most of
+  // the keys, are done
   _queueScKeys(list) {
     if (!this._scKeyQueue) this._scKeyQueue = [];
     for (const t of list) {
@@ -1423,9 +1562,7 @@ export class Library {
     (async () => {
       try {
         while (this._scKeyQueue.length) {
-          while (this.cb.canAnalyze && !this.cb.canAnalyze()) {
-            await new Promise((r) => setTimeout(r, 1500));
-          }
+          while (this._scColorRunning || this._playing()) await pause(1500);
           const t = this._scKeyQueue.shift();
           if (t.musicKey != null || (t.fullDuration || t.duration || 0) > LONG_S) continue;
           const key = trackKey(t);
@@ -1437,8 +1574,8 @@ export class Library {
           const p = await window.api.scCachedPath(t.scId).catch(() => null);
           if (!p) continue;
           try {
-            const buffer = await this._decode(p);
-            const k = await detectKey(buffer);
+            const want = { key: true };
+            const { key: k } = await this._askEngine(p, { ...want, maxSeconds: LONG_S }) || await this._decodeAndMeasure(p, want);
             if (!k) continue;
             const c = this.cache[key] || { v: 1 };
             c.musicKey = k.code;
@@ -1473,16 +1610,24 @@ export class Library {
 
   async _decode(path) {
     const raw = await window.api.readFile(path);
-    const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+    const ab = takeDecodeBuffer(raw);
     return this.audioCtx.decodeAudioData(ab);
   }
 
   // Loads the track (SoundCloud download if needed, then full decode).
   // isCancelled(): another track was requested on this deck in the meantime — we
   // bail out as early as possible (before decoding, before analysis…)
-  async loadForDeck(track, onProgress, isCancelled = () => false) {
+  // openFile(request): the engine reads the file by itself when it can — ONE
+  // decode for the sound, the waveform and the analysis, nothing copied
+  // through this page (native-engine/track-file.js). Otherwise (null) the file
+  // is read and decoded here
+  async loadForDeck(track, onProgress, isCancelled = () => false, { openFile = null } = {}) {
+    let file = null; // the engine's file, when it is the one decoding
+    let known = null; // cache entry the engine was asked with
+    const isFresh = (c) => !!c && c.v >= ANALYSIS_V && c.bpm != null;
     const stop = () => {
       if (isCancelled()) {
+        if (file) file.cancel();
         const e = new Error('Loading cancelled');
         e.cancelled = true;
         throw e;
@@ -1517,33 +1662,55 @@ export class Library {
     // empties itself — or that account was removed): fetched again
     // instead of failing
     const refetch = !!(track.sc && track.scId && !fetched);
-    let raw = await window.api.readFile(track.path).catch((err) => {
-      if (refetch) return null;
-      throw err;
-    });
-    if (!raw && refetch) {
-      stop();
-      track.path = null;
-      await fetchSc();
-      if (onProgress) onProgress(i18n('reading_file'));
-      raw = await window.api.readFile(track.path);
-    }
-    // null: no path, or a file OpenMix doesn't read (not audio — e.g. a
-    // Rekordbox entry pointing elsewhere — or OpenMix's own data files)
-    if (!raw) throw new Error(i18n('file_not_readable'));
-    stop(); // cancelled while reading the file: don't even decode
     // hi-res source? (the native engine keeps it in float32) — not saved with the track
-    const bits = sniffBitsPerSample(raw);
-    if (bits) Object.defineProperty(track, 'bitsPerSample', { value: bits, writable: true, configurable: true, enumerable: false });
-    if (onProgress) onProgress(i18n('decoding'));
-    const buffer = await this.audioCtx.decodeAudioData(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+    const setBits = (bits) => {
+      if (bits) Object.defineProperty(track, 'bitsPerSample', { value: bits, writable: true, configurable: true, enumerable: false });
+    };
+    const openInEngine = async () => {
+      if (!openFile || !track.path) return null;
+      const c = known = this.cache[trackKey(track)] || {};
+      const { lo, hi } = this._range();
+      // an imported grid is aligned on the audio in the same pass (see below)
+      const grid = c.rb && !c.rbAligned && c.bpm != null && c.beats && c.beats.length > 8 ? c.beats : null;
+      const f = await openFile({
+        path: track.path, tempo: !isFresh(c), key: c.musicKey == null && !track.snippet, range: [lo, hi], imported: grid
+      });
+      if (f) setBits(f.buffer.bitsPerSample);
+      return f;
+    };
+    const decodeHere = async () => {
+      let raw = await window.api.readFile(track.path).catch((err) => {
+        if (refetch) return null;
+        throw err;
+      });
+      if (!raw && refetch) {
+        stop();
+        track.path = null;
+        await fetchSc();
+        if (onProgress) onProgress(i18n('reading_file'));
+        file = await openInEngine();
+        if (file) return file.buffer;
+        raw = await window.api.readFile(track.path);
+      }
+      // null: no path, or a file OpenMix doesn't read (not audio — e.g. a
+      // Rekordbox entry pointing elsewhere — or OpenMix's own data files)
+      if (!raw) throw new Error(i18n('file_not_readable'));
+      stop(); // cancelled while reading the file: don't even decode
+      setBits(sniffBitsPerSample(raw));
+      if (onProgress) onProgress(i18n('decoding'));
+      return this.audioCtx.decodeAudioData(takeDecodeBuffer(raw));
+    };
+    file = await openInEngine();
+    stop();
+    let buffer = file ? file.buffer : await decodeHere();
     stop();
     let { bpm, beatOffset } = track;
     // Freshness is checked in the central CACHE, not in the track's
     // snapshot (history / playlist entries carried an
     // analyzed:true that blocked re-analysis forever)
-    const cachedNow = this.cache[trackKey(track)];
-    const fresh = cachedNow && cachedNow.v >= ANALYSIS_V && cachedNow.bpm != null;
+    let cachedNow = this.cache[trackKey(track)];
+    if (file && !file.want.tempo && !isFresh(cachedNow)) cachedNow = known;
+    const fresh = isFresh(cachedNow);
     if (fresh) {
       bpm = cachedNow.bpm;
       beatOffset = cachedNow.beatOffset != null ? cachedNow.beatOffset : beatOffset;
@@ -1552,11 +1719,23 @@ export class Library {
     }
     if (!fresh || bpm == null) {
       if (onProgress) onProgress(i18n('analyzing_bpm_progress'));
-      const res = await detectBPM(buffer, this._range());
+      let res = null;
+      if (file) {
+        const found = await file.analysis;
+        stop();
+        if (found) res = found.tempo;
+        else {
+          // the engine could not read it to the end: decoded here, like any other file
+          file = null;
+          openFile = null;
+          buffer = await decodeHere();
+          stop();
+        }
+      }
+      if (!file) res = await detectBPM(buffer, this._range());
       stop();
       const prev = this.cache[trackKey(track)] || {};
-      const keepBpm = (prev.manualBpm || prev.manual || prev.manualOffset ||
-        prev.gridShift != null || prev.barAnchor != null || prev.rb) && prev.bpm != null;
+      const keepBpm = keepsGrid(prev);
       bpm = keepBpm ? prev.bpm : (res ? res.bpm : null);
       beatOffset = keepBpm && prev.beatOffset != null ? prev.beatOffset : (res ? res.beatOffset : null);
       const newBeats = keepBpm && prev.beats ? prev.beats : (res ? res.beats : null);
@@ -1581,23 +1760,31 @@ export class Library {
     // timeline (LAME mp3s are ~51 ms apart between decoders — otherwise the
     // beat lines land just next to the kicks)
     if (cached.rb && !cached.rbAligned && cached.beats && cached.beats.length > 8) {
-      const { beats: shifted, shift } = alignImportedGrid(buffer, cached.beats);
-      if (shift) {
-        cached.beats = shifted;
-        cached.beatOffset = shifted[0];
-        beatOffset = shifted[0];
-        track.beatOffset = beatOffset;
+      let aligned = null;
+      if (!file) aligned = alignImportedGrid(buffer, cached.beats);
+      else if (!file.want.imported) aligned = { beats: cached.beats, shift: 0 }; // just found on this very audio
+      else aligned = ((await file.analysis) || {}).imported; // (missing: aligned at the next load)
+      stop();
+      if (aligned) {
+        const { beats: shifted, shift } = aligned;
+        if (shift) {
+          cached.beats = shifted;
+          cached.beatOffset = shifted[0];
+          beatOffset = shifted[0];
+          track.beatOffset = beatOffset;
+        }
+        cached.rbAligned = true;
+        this.cache[trackKey(track)] = cached;
+        this._scheduleSave();
       }
-      cached.rbAligned = true;
-      this.cache[trackKey(track)] = cached;
-      this._scheduleSave();
     }
     // KEY: known → right away; otherwise computed IN THE BACKGROUND
     // (the track is playable without waiting) then announced to the deck
     if (cached.musicKey != null) {
       track.musicKey = cached.musicKey;
     } else if (!track.snippet && !isCancelled()) {
-      detectKey(buffer).then((k) => {
+      const found = file ? file.analysis.then((a) => a && a.key) : detectKey(buffer);
+      found.then((k) => {
         if (!k) return;
         const c = this.cache[trackKey(track)] || { v: 2 };
         c.musicKey = k.code;
@@ -1610,6 +1797,9 @@ export class Library {
     }
     return {
       buffer,
+      // the waveform (computeBandPeaks' result) the engine is measuring, or
+      // null: it is up to the caller
+      wave: file ? file.peaks : null,
       bpm,
       beatOffset,
       musicKey: cached.musicKey ?? null,
@@ -1699,8 +1889,8 @@ export class Library {
   // FORCED re-analysis: clears manual corrections and redoes everything
   async reanalyze(track) {
     if (!track.path) throw new Error(i18n('load_track_first'));
-    const buffer = await this._decode(track.path);
-    const res = await detectBPM(buffer, this._range());
+    const want = { tempo: true, key: true };
+    const { tempo: res, key: k, duration } = await this._askEngine(track.path, want) || await this._decodeAndMeasure(track.path, want);
     if (!res) throw new Error(i18n('track_analysis_failed'));
     const key = trackKey(track);
     const c = this.cache[key] || {};
@@ -1715,8 +1905,7 @@ export class Library {
     c.beatOffset = res.beatOffset;
     c.beats = res.beats || null;
     c.barAnchorAuto = res.barAnchor || 0;
-    c.duration = buffer.duration;
-    const k = await detectKey(buffer).catch(() => null);
+    c.duration = duration;
     if (k) {
       c.musicKey = k.code;
       track.musicKey = k.code;

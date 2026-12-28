@@ -1303,6 +1303,16 @@ void Deck::seek(double t, EngineTime at, const BlockClock& clk) noexcept {
   d.newSegment(anchor, t);
 }
 
+bool Deck::jump(double by, const BlockClock& clk, double& from, double& to) noexcept {
+  Impl& d = *impl_;
+  if (!d.track || !std::isfinite(by)) return false;
+  d.syncClock(clk);
+  from = d.scratching ? d.scT : d.armed ? d.armPos : d.playing ? d.contentNext() : d.pausedPos;
+  to = d.clampPos(from + by);
+  seek(to, 0, clk);
+  return true;
+}
+
 void Deck::setCuePoint(double t) noexcept {
   if (std::isfinite(t)) impl_->cuePoint = t;
 }

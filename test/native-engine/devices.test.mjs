@@ -109,7 +109,38 @@ test('decodes wait for the device rate (device.open reply) and use an OfflineAud
   assert.equal(t.engine.ctx.sampleRate, 44100);
 });
 
-test('switching to the native engine in Settings stores the chosen outputs by name (labels known there)', async () => {
+test('a failed C++ startup rejects output selection without opening a Web device', async () => {
+  const t = await makeEngine(NativeEngine, { devices: LIST, omOpts: { available: false } });
+  assert.equal(t.engine.status, 'failed');
+  await assert.rejects(drive(t.clock, t.engine.ctx.setSinkId('h4')), /unavailable|not active/i);
+  assert.equal(await drive(t.clock, t.engine.setPhonesDevice('h3')), false);
+  assert.equal(t.engine.phonesOk, false);
+  assert.equal(t.engine._web, null);
+  assert.deepEqual(t.webLog, []);
+});
+
+test('a C++ host exit invalidates cached output success and prevents further device commands', async () => {
+  const t = await makeEngine(NativeEngine, { devices: LIST, storage: { audioOutput: 'h4' } });
+  assert.equal(await drive(t.clock, t.engine.setPhonesDevice('h3')), true);
+  const opens = t.host.cmds('device.open').length;
+  const phones = t.host.cmds('device.phones').length;
+  t.om.exitCb({ code: 1 });
+  await t.clock.advance(10);
+  assert.equal(t.engine.status, 'failed');
+  assert.equal(t.engine.phonesOk, false);
+  for (const id of ['h4', 'h2', '']) {
+    await assert.rejects(drive(t.clock, t.engine.ctx.setSinkId(id)), /engine host exited|not active/i);
+  }
+  for (const id of ['h3', 'h2']) {
+    assert.equal(await drive(t.clock, t.engine.setPhonesDevice(id)), false);
+  }
+  assert.equal(t.host.cmds('device.open').length, opens);
+  assert.equal(t.host.cmds('device.phones').length, phones);
+  assert.equal(t.engine._web, null);
+  assert.deepEqual(t.webLog, []);
+});
+
+test('audio settings preserve the chosen output descriptors when labels are available', async () => {
   const raw = makeStorage({ audioOutput: 'h4', phonesOutput: 'h3' });
   const n = await rememberOutputDevices({ storage: safeStorage(raw), mediaDevices: { enumerateDevices: async () => LIST }, win: null, omEngine: null });
   assert.equal(n, 2);

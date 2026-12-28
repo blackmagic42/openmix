@@ -12,7 +12,7 @@ const { fileURLToPath } = require('url');
 if (process.stdout) process.stdout.on('error', () => {});
 if (process.stderr) process.stderr.on('error', () => {});
 
-const AUDIO_EXT = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.opus', '.webm']);
+const AUDIO_EXT = new Set(['.mp3', '.wav', '.flac', '.aif', '.aiff', '.aifc', '.ogg', '.m4a', '.aac', '.opus', '.webm']);
 
 let win = null;
 
@@ -837,7 +837,7 @@ ipcMain.handle('scan-folder', async (_e, dir) => {
 // that Rekordbox collections can point to. Never the settings, the cookies
 // or anything else in the data folder: there, only the audio caches listed
 // below may be read (a new audio cache in the data folder goes in the list).
-const READABLE_EXT = new Set([...AUDIO_EXT, '.aif', '.aiff', '.mp4', '.m4v', '.mov', '.mkv', '.mka']);
+const READABLE_EXT = new Set([...AUDIO_EXT, '.mp4', '.m4v', '.mov', '.mkv', '.mka']);
 const READABLE_DATA_DIRS = ['sc-cache', 'stems'];
 
 // p is dir itself or inside it (path.relative ignores case on Windows)
@@ -3797,7 +3797,9 @@ ipcMain.handle('sc-my-likes', async (_e, accountRef) => {
       for (let page = 0; page < 10 && url; page++) {
         const r = await scGetJson(url, acct);
         for (const it of (r.collection || [])) {
-          const t = it.track || it;
+          // Only the like wrapper's creation date is the date of the like.
+          // A bare track's created_at is its upload date.
+          const t = it.track ? { ...it.track, added_at: it.created_at ?? it.added_at } : it;
           if (t && t.id) raw.push(t);
         }
         url = r.next_href
@@ -3805,7 +3807,7 @@ ipcMain.handle('sc-my-likes', async (_e, accountRef) => {
           : null;
       }
       const tracks = await scHydrateTracks(raw, cid, acct);
-      return { ok: true, username: me.username, accountIdx: idx, accountId: acct.id, tracks: tracks.map(scSimplifyTrack) };
+      return { ok: true, username: me.username, accountIdx: idx, accountId: acct.id, tracks };
     });
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
@@ -3885,9 +3887,18 @@ async function scHydrateTracks(tracks, cid, acct = null) {
       for (const t of full) byId.set(t.id, t);
     } catch { /* unavailable tracks: ignored */ }
   }
-  return tracks
-    .map(t => (t.title ? t : byId.get(t.id)))
-    .filter(Boolean);
+  const rows = [];
+  for (const entry of tracks) {
+    const track = entry.title ? entry : byId.get(entry.id);
+    if (!track) continue;
+    const row = scSimplifyTrack(track);
+    // Keep an explicit membership date from the original entry, even
+    // when the track metadata came from a separate request.
+    const addedAt = entry.added_at && Date.parse(entry.added_at);
+    if (Number.isFinite(addedAt)) row.addedAt = addedAt;
+    rows.push(row);
+  }
+  return rows;
 }
 
 // Resolves a SoundCloud URL: playlist -> tracks; profile -> list of playlists.
@@ -3908,7 +3919,7 @@ ipcMain.handle('sc-resolve', async (_e, url, accountRef) => {
 
     if (obj.kind === 'playlist') {
       const tracks = await scHydrateTracks(obj.tracks || [], cid, acct);
-      return { ok: true, kind: 'playlist', title: obj.title, accountId, tracks: tracks.map(scSimplifyTrack) };
+      return { ok: true, kind: 'playlist', title: obj.title, accountId, tracks };
     }
     if (obj.kind === 'user') {
       const pl = await scGetJson(`${SC_API}/users/${obj.id}/playlists?client_id=${cid}&limit=50`, acct);

@@ -71,6 +71,40 @@ test('"full" in the engine host\'s real format (first cmd name, ids, seq) resend
   assert.equal(t.host.batches.filter((b) => b === later).length, 1, 'the later batch is not');
 });
 
+test('a delayed full after 64 newer batches retries exactly the refused commands', async (t) => {
+  const clock = new FakeClock();
+  const posted = [];
+  const ctl = { onmessage: null, postMessage: (text) => posted.push(text), start() {}, close() {} };
+  const link = new EngineLink({
+    env: { queueMicrotask, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, log: console },
+    ctl, engineNow: () => 5, onEvent() {}, onPcm() {}
+  });
+  t.after(() => link.close());
+  for (let i = 0; i < 65; i++) {
+    link.send({ cmd: 'deck.volume', deck: 0, v: i / 100 });
+    await Promise.resolve();
+  }
+  assert.equal(posted.length, 65);
+  const original = posted[0];
+  const first = JSON.parse(original);
+  link.onFull({ ev: 'error', error: 'full', cmd: first.cmd, seq: first.seq, ids: [] });
+  link.frame();
+  assert.equal(posted.length, 66);
+  assert.equal(posted.at(-1), original, 'the first batch must survive a delayed refusal');
+  assert.equal(posted.filter((text) => text === posted[64]).length, 1, 'the latest batch is never duplicated');
+});
+
+test('an unknown refusal sequence never causes an unrelated command to be replayed', async () => {
+  const { engine, host, clock } = await makeEngine(NativeEngine);
+  engine.decks[0].setVolume(0.37);
+  await clock.advance(1);
+  const sent = host.batches.length;
+  host.emit({ ev: 'error', error: 'full', cmd: 'deck.volume', seq: 99999999, ids: [] });
+  await clock.advance(30);
+  assert.equal(host.batches.length, sent, 'no speculative replay');
+  assert.equal(engine._link.resendQueue.length, 0);
+});
+
 test('a batch that never fits (larger than the engine queue) is not resent forever: dropped after MAX_FULL_RESENDS', async () => {
   // e2e-proxy: the round-trip test shows a 9000-command batch is refused "full"; it was resent at every frame forever
   const { MAX_FULL_RESENDS } = await import('../../src/js/native-engine/link.js');

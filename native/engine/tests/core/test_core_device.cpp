@@ -56,7 +56,9 @@ OM_TEST(core_device_open_roles_names_fallback_rate_change_and_routing) {
   OM_CHECK(!r.has("fallback"));
   DeviceConfig cfg = w.lastOpened();
   OM_CHECK(cfg.id == "{A}" && cfg.followDefault && cfg.mode == OutputMode::SharedLowLatency);
-  OM_CHECK(cfg.periodFrames == 0 && cfg.minPeriodMs == 5.0);  // the >= 5 ms period policy is the backend's
+  OM_CHECK(cfg.periodFrames == 0);  // Allow automatic negotiation and recovery after glitches.
+  OM_CHECK(cfg.minPeriodMs == DeviceConfig::kDefaultMinPeriodMs);
+  OM_CHECK_NEAR(cfg.minPeriodMs * 48000.0 / 1000.0, 128.0, 1e-9);
   OM_CHECK(t.log.has("\"reason\":\"opened\""));
   FakeOutput* out = w.current();
   OM_CHECK(out != nullptr && out->pump(3) == 3);

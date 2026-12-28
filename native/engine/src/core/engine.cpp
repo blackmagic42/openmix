@@ -43,6 +43,7 @@
 #include "om/spsc_queue.h"
 #include "om/sync.h"
 #include "om/triple_buffer.h"
+#include "track_loader.h"
 
 namespace om {
 
@@ -123,6 +124,7 @@ struct Engine::Impl {
   SyncEngine sync;
   Sequencer seq;  // the Studio's sequencer on the mixer's sampler and synth (audio thread only)
   PcmStore pcm;
+  core::TrackLoader loader;  // tracks and stems decoded from their files (its own threads)
   std::unique_ptr<IVstHost> vst;
   std::unique_ptr<IRecorder> recorder;
   std::unique_ptr<IPhonesOutput> phones;
@@ -289,7 +291,11 @@ struct Engine::Impl {
   int insertLatency[kNumDecks] = {};
   bool pushedThisBlock = false;
 
-  explicit Impl(const EngineOptions& o) : opt(o), pcm(o.maxPcmBytes) {
+  explicit Impl(const EngineOptions& o)
+      : opt(o),
+        pcm(o.maxPcmBytes),
+        loader(pcm, {[this] { return static_cast<int>(sampleRate.load()); },
+                     [this](const char* name, json::Value fields) { emit(eventJson(name, std::move(fields))); }, o.jobHook}) {
     (void)EngineClock::now();  // starts the engine clock on a non-real-time thread
     stateHz.store(o.stateHz, std::memory_order_relaxed);
     for (auto& p : unitPtr) p.store(nullptr);
@@ -582,6 +588,7 @@ struct Engine::Impl {
           // Renderer reload: new PCM epoch, everything back to engine.js
           // defaults, ack back to 0, plugins unloaded (SPEC.md §15.3).
           ep = pcm.newEpoch();
+          loader.reset();
           RtCommand c;
           c.type = Cmd::EngineReset;
           c.u.reset.epoch = ep;
@@ -680,9 +687,12 @@ struct Engine::Impl {
         reply(pc, e == PcmError::None, json::Value(), e == PcmError::None ? "" : pcmErrorName(e));
         return;
       }
-      case Cmd::PcmAbort:
-        pcm.abort(static_cast<uint32_t>(b["loadId"].asNumber(0)));
+      case Cmd::PcmAbort: {
+        const uint32_t loadId = static_cast<uint32_t>(b["loadId"].asNumber(0));
+        loader.cancel(loadId);
+        pcm.abort(loadId);
         return;
+      }
       case Cmd::DeckLoad: {
         const uint32_t loadId = static_cast<uint32_t>(b["loadId"].asNumber(0));
         std::shared_ptr<TrackBuffer> tb = pcm.acquire(loadId);
@@ -1822,10 +1832,15 @@ struct Engine::Impl {
       case Cmd::DeckPlay: dk->play(c.at, clk); break;
       case Cmd::DeckPause: dk->pause(c.at, clk); break;
       case Cmd::DeckSeek: dk->seek(c.u.seek.t, c.at, clk); break;
+      case Cmd::DeckJump: {
+        double from = 0, to = 0;
+        if (dk->jump(c.u.jump.by, clk, from, to)) sync.jumped(d, from, to);
+        break;
+      }
       case Cmd::DeckCuePoint: dk->setCuePoint(c.u.seek.t); break;
       case Cmd::DeckTempo:
         dk->setTempo(c.u.tempo.r);
-        sync.onTempoCommand(d);  // engine.js _onTempo -> _followMaster
+        if (!c.u.tempo.nudge) sync.onTempoCommand(d);  // engine.js _onTempo -> _followMaster
         break;
       case Cmd::DeckKey: dk->setKey(c.u.key.semi); break;
       case Cmd::DeckKeylock: dk->setKeylock(c.u.flag.on != 0); break;
@@ -1865,7 +1880,7 @@ struct Engine::Impl {
         pushEvent(e);
         break;
       }
-      case Cmd::SyncReanchor: sync.reanchor(d); break;
+      case Cmd::SyncReanchor: sync.reanchor(d, c.u.flag.on != 0); break;
       case Cmd::SyncArm: sync.setSynced(d, c.u.flag.on != 0); break;
       case Cmd::SyncPrecision: sync.setNativePrecision(c.u.flag.on != 0); break;
       case Cmd::SyncBase: {
@@ -2102,16 +2117,21 @@ struct Engine::Impl {
       sub.presentTime += pos / clk.sampleRate;
       sub.sampleTime += pos / clk.sampleRate;
       int n = std::min(frames - pos, kMaxBlockFrames);
-      for (int i = 0; i < pendingCount;) {
+      // Stable in-place compaction preserves arrival order for commands
+      // scheduled on the same sample, including subsequent segments.
+      // Bounded single pass, no allocation or lock on the audio thread.
+      int kept = 0;
+      for (int i = 0; i < pendingCount; ++i) {
         const int k = frameOffset(pending[i].when, sub);
         if (k == 0) {
           apply(pending[i], sub);
-          pending[i] = pending[--pendingCount];
           continue;
         }
+        if (kept != i) pending[kept] = pending[i];
+        ++kept;
         if (k < n) n = k;
-        i++;
       }
+      pendingCount = kept;
       sub.frames = n;
       renderSegment(out + static_cast<size_t>(pos) * ch, n, ch, sub);
       pos += n;
@@ -2578,6 +2598,7 @@ bool Engine::start(std::string* err) {
     m.runJobs = true;
     m.opsThread = std::thread([&m] { m.opsLoop(); });
     m.vstThread = std::thread([&m] { m.vstLoop(); });
+    m.loader.start();
     m.runControl = true;
     m.control = std::thread([&m] { m.controlLoop(); });
   }
@@ -2594,8 +2615,10 @@ void Engine::stop() {
   // not matter at quit), the ops thread only finishes the job it is running,
   // the recording is finalized BEFORE the VST thread is joined (a plugin
   // load, editor or dialog job may wait for the plugin up to its time-out,
-  // and main kills the host after a grace time), then the devices stop.
+  // and main kills the host after a grace time), then the devices stop. The
+  // track loads are only told to stop: a read may hang on a lost drive.
   m.runJobs = false;
+  m.loader.reset();
   {
     std::lock_guard<std::mutex> lk(m.opsM);
     m.opsQ.clear();
@@ -2618,6 +2641,7 @@ void Engine::stop() {
   m.phones->close();
   if (m.recorder->active()) m.recorder->stop();  // (a recording started meanwhile: never lost either)
   m.vst->stop();
+  m.loader.stop();
   m.devMode.store(static_cast<int>(DeviceMode::Closed));
   m.started = false;
 }
@@ -2689,7 +2713,22 @@ PcmError Engine::pcmEnd(uint32_t loadId) {
   }
   return e;
 }
-void Engine::pcmAbort(uint32_t loadId) { impl_->pcm.abort(loadId); }
+void Engine::pcmAbort(uint32_t loadId) {
+  impl_->loader.cancel(loadId);
+  impl_->pcm.abort(loadId);
+}
+
+bool Engine::loadFile(std::string_view text, std::string* err) {
+  Impl& m = *impl_;
+  if (!m.started) {
+    if (err) *err = "engine not started";
+    return false;
+  }
+  return m.loader.post(text, err);
+}
+bool Engine::takeTrackArray(uint32_t loadId, TrackArray which, TrackArrayData& out) {
+  return impl_->loader.take(loadId, which, out);
+}
 
 bool Engine::readState(om_state& out) {
   impl_->refreshState();
@@ -2727,6 +2766,7 @@ void Engine::pump() {
   m.drainJobs(m.vstM, m.vstQ, true);
   if (m.started) m.opsTick(true);
   m.drainJobs(m.opsM, m.opsQ, false);  // events posted by the tick (device restored...)
+  m.loader.drain();
   m.controlIteration(true);
 }
 

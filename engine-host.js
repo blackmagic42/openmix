@@ -8,6 +8,9 @@
 //               maxPcmBytes, else ~40 % of the RAM), set the policy, start;
 //               answers {type:'ready', ok, error?, version, protocol}
 //   parent {type:'policy', policy}      -> engine.setPolicy (after each VST scan)
+//   parent {type:'load-file', request}  -> engine.loadFile: a track decoded from its file,
+//            whose path main checked (the ctl port never names a file); a refusal is
+//            answered on ctl as {"ev":"pcm.error", loadId, error:"refused", message}
 //   parent {type:'connect'} + [ctl, pcm] -> wires the ports (a previous connection is closed)
 //   parent {type:'shutdown'}            -> engine.destroy(), exit
 //   ctl port (JSON text both ways): text -> engine.command(); a refusal is
@@ -18,12 +21,17 @@
 //   pcm port (structured clones): {loadId, offset, frames, channels, data:
 //     Float32Array planar} -> engine.pcmWrite, acked {loadId, offset, code};
 //     {loadId, end:true} -> engine.pcmEnd (pcm.done / pcm.error on ctl);
-//     {loadId, abort:true} -> engine.pcmAbort
+//     {loadId, abort:true} -> engine.pcmAbort;
+//     {loadId, array: name} -> engine.trackArray (a file loaded by the engine, after its
+//     "file.wave" event), answered {loadId, array, data} (data null: there is none)
 // Helper modes (short-lived processes started by main, one job each):
 //   --scan   first message {modulePath, paths}: VST3 scan -> {ok, plugins} (loading
 //            plugin DLLs may crash: never in the engine process, SPEC.md §13.6)
 //   --shadow first message {modulePath, job, left, right}: Media Foundation shadow
 //            decode -> the report (third-party codecs: never in the engine process, §7.4)
+// Analyser mode (--analyse, §7.6): stays as long as main keeps it. Every message
+// {id, modulePath, job} is a file of the library to analyse, answered {id, result};
+// several at once, each on its own thread.
 // Logs go to stdout with an [engine] prefix; an uncaught exception exits with
 // code 1 (the renderer then falls back to the Web engine).
 'use strict';
@@ -62,6 +70,20 @@ function runHelper(kind) {
       if (kind === 'scan') {
         const paths = Array.isArray(msg.paths) ? msg.paths.filter((p) => typeof p === 'string') : [];
         out = { ok: true, plugins: JSON.parse(native.vstScan(JSON.stringify(paths))) };
+      } else if (kind === 'wav-envelope') {
+        // Isolated offline analysis. Only compact waveform arrays cross IPC.
+        // Never create a playback engine or open an audio device here.
+        const job = msg.job || {};
+        if (typeof native.wavEnvelope !== 'function') {
+          out = { ok: false, error: 'native waveform unavailable' };
+        } else if (typeof job.path !== 'string' || !job.path ||
+                   !Number.isSafeInteger(job.sampleRate) || job.sampleRate < 4000 || job.sampleRate > 384000 ||
+                   !Number.isSafeInteger(job.frames) || job.frames < 1 || job.frames > 4294967295 ||
+                   (job.channels !== 1 && job.channels !== 2)) {
+          out = { ok: false, error: 'invalid waveform job' };
+        } else {
+          out = native.wavEnvelope(job.path, job.sampleRate, job.frames, job.channels);
+        }
       } else {
         const left = msg.left instanceof Float32Array ? msg.left : new Float32Array(msg.left || 0);
         const right = msg.right instanceof Float32Array ? msg.right : new Float32Array(msg.right || 0);
@@ -75,10 +97,31 @@ function runHelper(kind) {
   });
 }
 
+function runAnalyser() {
+  parentPort.on('message', async (e) => {
+    const { id, modulePath, job } = e.data || {};
+    let result;
+    try {
+      const native = require(modulePath);
+      // (an older .node: the page analyses the file itself)
+      result = typeof native.analyseFile === 'function'
+        ? JSON.parse(await native.analyseFile(JSON.stringify(job || {})))
+        : { ok: false, error: 'unsupported' };
+    } catch (err) {
+      result = { ok: false, error: String((err && err.message) || err) };
+    }
+    parentPort.postMessage({ id, result });
+  });
+}
+
 if (process.argv.includes('--scan')) {
   runHelper('scan');
+} else if (process.argv.includes('--wav-envelope')) {
+  runHelper('wav-envelope');
 } else if (process.argv.includes('--shadow')) {
   runHelper('shadow');
+} else if (process.argv.includes('--analyse')) {
+  runAnalyser();
 } else {
   runHost();
 }
@@ -164,6 +207,11 @@ function runHost() {
         engine.pcmAbort(loadId);
         return;
       }
+      if (m.array) {
+        // one array per message: the commands in between are never kept waiting
+        myPcm.postMessage({ loadId, array: m.array, data: engine.trackArray(loadId, String(m.array)) });
+        return;
+      }
       let code;
       try {
         const data = m.data instanceof Float32Array ? m.data : new Float32Array(m.data);
@@ -233,6 +281,19 @@ function runHost() {
           if (err) LOG('policy refused:', err);
         }
         break;
+      case 'load-file': {
+        const request = msg.request || {};
+        // (refused, e.g. by an older .node: the page decodes the files itself)
+        let err = 'no engine';
+        if (engine) err = typeof engine.loadFile === 'function' ? engine.loadFile(JSON.stringify(request)) : 'this engine reads no file';
+        if (err) {
+          LOG('load refused:', err);
+          for (const loadId of request.loadIds || [request.loadId]) {
+            onEvent(JSON.stringify({ ev: 'pcm.error', loadId, error: 'refused', message: err }));
+          }
+        }
+        break;
+      }
       case 'connect':
         if (e.ports && e.ports.length >= 2) wire(e.ports[0], e.ports[1]);
         else LOG('connect without its two ports');

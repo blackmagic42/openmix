@@ -2,70 +2,104 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#0b0d12">
 <meta name="referrer" content="no-referrer">
 <title>OpenMix — Request a track</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{background:#0a0c11;color:#e6eaf2;font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
-body{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+html,body{background:#0a0c11;color:#e6eaf2;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;
+  -webkit-text-size-adjust:100%;text-size-adjust:100%}
+html{height:100%}
+/* 100%: phones that don't know 100dvh. Fields under 16px would make an iPhone zoom in */
+body{display:flex;flex-direction:column;height:100%;height:100dvh;overflow:hidden;touch-action:manipulation;
+  padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+button,input{font-family:inherit}
 
 /* --- header --- */
-header{padding:14px 16px 10px;background:linear-gradient(180deg,#12161f,#0a0c11);border-bottom:1px solid #1c2230}
+header{padding:14px 16px 4px;background:linear-gradient(180deg,#12161f,#0a0c11);border-bottom:1px solid #1c2230}
 h1{font-size:15px;font-weight:900;letter-spacing:3px}
 h1 b{color:#39c2ff;font-weight:900}
 .sub{font-size:11px;color:#7d879e;margin-top:3px;letter-spacing:.2px}
 
 /* --- privacy notice, folded under the header --- */
-#privacy{margin-top:6px;font-size:11px;color:#7d879e}
-#privacy summary{display:inline-block;cursor:pointer;color:#8a94ae;list-style:none;padding:2px 0}
+#privacy{font-size:11px;color:#7d879e}
+#privacy summary{display:inline-block;cursor:pointer;color:#8a94ae;list-style:none;padding:8px 14px 8px 0}
 #privacy summary::-webkit-details-marker{display:none}
-#privacy p{margin-top:6px;line-height:1.55;max-height:32vh;overflow-y:auto}
+#privacy p{padding-bottom:6px;line-height:1.55;max-height:32vh;overflow-y:auto}
 
 /* --- source tabs --- */
 #tabs{display:flex;gap:6px;padding:10px 12px 8px}
-#tabs button{flex:1;padding:11px 8px;font-size:11.5px;font-weight:900;letter-spacing:.6px;
+#tabs button{flex:1;min-height:44px;padding:0 8px;font-size:11.5px;font-weight:900;letter-spacing:.6px;
   background:#12151d;border:1px solid #232a3a;color:#8a94ae;border-radius:8px;transition:.15s}
 #tabs button.on{background:#1b2a3d;border-color:#39c2ff;color:#39c2ff;box-shadow:0 0 0 1px #39c2ff33}
 
 /* --- search --- */
 #searchrow{display:flex;gap:7px;padding:0 12px 10px}
-#search{flex:1;min-width:0;padding:13px 14px;font-size:16px;background:#12151d;
+#field{flex:1;min-width:0;position:relative}
+#search{width:100%;padding:13px 44px 13px 14px;font-size:16px;background:#12151d;
   border:1px solid #2b3243;border-radius:8px;color:#e6eaf2;outline:none}
-#search:focus{border-color:#39c2ff}
+#search:focus,#msg:focus{border-color:#39c2ff}
+#clear{position:absolute;right:0;top:0;bottom:0;width:44px;font-size:14px;background:none;border:none;color:#7d879e}
+#search:placeholder-shown + #clear{display:none}
 #go{padding:0 18px;font-size:15px;font-weight:900;background:#39c2ff;border:none;color:#06121c;border-radius:8px}
 #go:disabled{opacity:.45}
 
-/* --- list --- */
-#list{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:78px}
+/* --- list: its script keeps the rows in place, the browser must not do it as well --- */
+#list{flex:1;min-height:0;overflow-y:auto;overflow-anchor:none;-webkit-overflow-scrolling:touch}
 .sect{padding:9px 16px 5px;font-size:10px;font-weight:900;letter-spacing:1.4px;color:#5d6780;
   background:#0a0c11;position:sticky;top:0;z-index:2}
-.row{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #141821}
+.row{display:flex;align-items:center;gap:10px;padding:6px 14px;min-height:62px;border-bottom:1px solid #141821}
 .row img{width:42px;height:42px;border-radius:5px;object-fit:cover;background:#171b24;flex-shrink:0}
 .row .meta{flex:1;min-width:0}
-.row .t{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .t{font-size:13.5px;font-weight:600;line-height:1.3;overflow:hidden;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .row .s{font-size:10.5px;color:#6f7a92;margin-top:2px;font-variant-numeric:tabular-nums;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .s a{color:#58cbff;text-decoration:none}
 .row .v{font-size:12px;font-weight:900;color:#ffd24a;flex-shrink:0;font-variant-numeric:tabular-nums}
-.row button{padding:10px 15px;font-size:11px;font-weight:900;background:#212632;border:1px solid #2f3648;
+.row .v:empty{display:none}
+.row button{min-width:82px;min-height:44px;padding:0 10px;font-size:11px;font-weight:900;background:#212632;border:1px solid #2f3648;
   color:#e6eaf2;border-radius:7px;flex-shrink:0}
-.row button:disabled{background:#12301f;border-color:#2fdf6e55;color:#2fdf6e;opacity:1}
+.row button:disabled{opacity:.45}
+.row button.on{background:#12301f;border-color:#2fdf6e55;color:#2fdf6e;opacity:1}
 .hint{padding:26px 22px;text-align:center;color:#5d6780;font-size:12.5px;line-height:1.7}
 
-/* --- message to the DJ, anchored at the bottom --- */
-#msgrow{position:fixed;left:0;right:0;bottom:0;display:flex;gap:7px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+/* --- message to the DJ, under the list --- */
+#msgrow{position:relative;display:flex;gap:7px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
   background:#0e1219;border-top:1px solid #1c2230}
-#msg{flex:1;min-width:0;padding:12px;font-size:15px;background:#12151d;border:1px solid #2b3243;
+#msg{flex:1;min-width:0;padding:12px;font-size:16px;background:#12151d;border:1px solid #2b3243;
   border-radius:8px;color:#e6eaf2;outline:none}
 #send{padding:0 16px;font-size:16px;background:#212632;border:1px solid #2f3648;color:#ffd24a;border-radius:8px}
+#send:disabled{opacity:.45}
 
-#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:#2fdf6e;color:#06121c;
+#toast{position:absolute;left:50%;bottom:100%;margin-bottom:12px;transform:translateX(-50%);background:#2fdf6e;color:#06121c;
+  width:max-content;max-width:calc(100% - 24px);text-align:center;
   font-weight:900;font-size:13px;padding:11px 20px;border-radius:8px;opacity:0;transition:opacity .2s;
   pointer-events:none;box-shadow:0 6px 24px rgba(0,0,0,.6);z-index:9}
 #toast.show{opacity:1}
 #toast.err{background:#ff8a5c}
+
+/* --- little height (phone on its side, or keyboard out): the list keeps the room --- */
+@media (max-height:480px){
+  header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:5px 14px}
+  h1{font-size:13px}
+  .sub{display:none}
+  #privacy summary{padding:5px 0 5px 14px}
+  #privacy[open]{flex:0 0 100%}
+  #tabs{padding:6px 12px}
+  #tabs button{min-height:40px}
+  #searchrow{padding:0 12px 6px}
+  #search{padding-top:9px;padding-bottom:9px}
+  #msgrow{padding-top:6px;padding-bottom:calc(6px + env(safe-area-inset-bottom))}
+  #msg{padding:9px 12px}
+}
+@media (max-height:480px) and (min-width:600px){
+  .sub{display:block;flex:1;min-width:0;margin:0 16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #bar{display:flex}
+  #tabs{flex:1;padding-right:6px}
+  #searchrow{flex:1;padding:6px 12px 6px 0}
+}
 </style>
 </head>
 <body>
@@ -75,23 +109,27 @@ h1 b{color:#39c2ff;font-weight:900}
   <details id="privacy"><summary>ⓘ Privacy</summary><p></p></details>
 </header>
 
-<div id="tabs">
-  <button id="tab-lib" class="on">🎵 THEIR TRACKS</button>
-  <button id="tab-sc">☁ SOUNDCLOUD</button>
-</div>
-
-<div id="searchrow">
-  <input id="search" placeholder="Search for a track…" autocomplete="off" enterkeyhint="search">
-  <button id="go">🔎</button>
+<div id="bar">
+  <div id="tabs">
+    <button id="tab-lib" class="on">🎵 THEIR TRACKS</button>
+    <button id="tab-sc">☁ SOUNDCLOUD</button>
+  </div>
+  <div id="searchrow">
+    <div id="field">
+      <input id="search" placeholder="Search for a track…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+      <button id="clear">✕</button>
+    </div>
+    <button id="go">🔎</button>
+  </div>
 </div>
 
 <div id="list"></div>
 
 <div id="msgrow">
-  <input id="msg" maxlength="140" placeholder="A message for the DJ…">
+  <input id="msg" maxlength="140" placeholder="A message for the DJ…" autocomplete="off" enterkeyhint="send">
   <button id="send">📨</button>
+  <div id="toast" role="status"></div>
 </div>
-<div id="toast">Sent! 🔥</div>
 
 <script>
 // --- Language: English by default, French when the phone is set to French ---
@@ -101,18 +139,18 @@ const STR = {
     title: 'OpenMix — Request a track',
     sub: 'Request a track — the DJ sees it live on their deck 🎧',
     tab_lib: '🎵 THEIR TRACKS',
-    search: 'Search for a track…',
     msg: 'A message for the DJ…',
-    sent: 'Sent! 🔥',
+    send: 'Send the message',
     msg_sent: 'Message sent! 📨',
     voted: 'VOTED ✓',
     vote: 'VOTE',
     req_sent: 'Request sent! 🔥',
-    sc_results: 'SOUNDCLOUD · {n} RESULTS',
     most_requested: '🔥 MOST REQUESTED',
     result_one: '{n} RESULT',
     result_many: '{n} RESULTS',
     their_tracks: 'THEIR TRACKS',
+    loading: 'Loading…',
+    nothing_yet: 'The DJ’s list is empty right now — try the ☁ SOUNDCLOUD tab, or send them a message.',
     nothing_found: 'Nothing by that name in their tracks — try the ☁ SOUNDCLOUD tab to search the whole catalog.',
     sc_type: 'Type a track or artist name, then 🔎',
     sc_searching: 'Searching SoundCloud…',
@@ -120,6 +158,8 @@ const STR = {
     sc_unavailable: 'Search unavailable (connection?)',
     search_sc: 'Search all of SoundCloud…',
     search_lib: 'Search their tracks…',
+    go: 'Search',
+    clear: 'Clear',
     slow_down: 'Easy! Try again in a few seconds',
     not_sent: 'Not sent — check the WiFi',
     open_sc: 'SoundCloud ↗',
@@ -130,18 +170,18 @@ const STR = {
     title: 'OpenMix — Demande un son',
     sub: 'Demande un son — le DJ le voit en direct sur sa platine 🎧',
     tab_lib: '🎵 SES SONS',
-    search: 'Chercher un son…',
     msg: 'Un message pour le DJ…',
-    sent: 'Envoyé ! 🔥',
+    send: 'Envoyer le message',
     msg_sent: 'Message envoyé ! 📨',
     voted: 'VOTÉ ✓',
     vote: 'VOTER',
     req_sent: 'Demande envoyée ! 🔥',
-    sc_results: 'SOUNDCLOUD · {n} RÉSULTATS',
     most_requested: '🔥 LES PLUS DEMANDÉS',
     result_one: '{n} RÉSULTAT',
     result_many: '{n} RÉSULTATS',
     their_tracks: 'SES SONS',
+    loading: 'Chargement…',
+    nothing_yet: 'La liste du DJ est vide pour l’instant — essaie l’onglet ☁ SOUNDCLOUD, ou envoie-lui un message.',
     nothing_found: 'Rien à ce nom dans ses sons — essaie l’onglet ☁ SOUNDCLOUD pour chercher dans tout le catalogue.',
     sc_type: 'Tape un titre ou un artiste, puis 🔎',
     sc_searching: 'Recherche sur SoundCloud…',
@@ -149,6 +189,8 @@ const STR = {
     sc_unavailable: 'Recherche indisponible (connexion ?)',
     search_sc: 'Chercher dans tout SoundCloud…',
     search_lib: 'Chercher dans ses sons…',
+    go: 'Chercher',
+    clear: 'Effacer',
     slow_down: 'Doucement ! Réessaie dans quelques secondes',
     not_sent: 'Pas envoyé — vérifie le WiFi',
     open_sc: 'SoundCloud ↗',
@@ -163,20 +205,23 @@ document.querySelector('header .sub').textContent = T('sub');
 document.querySelector('#privacy summary').textContent = T('privacy');
 document.querySelector('#privacy p').textContent = T('privacy_text');
 document.getElementById('tab-lib').textContent = T('tab_lib');
-document.getElementById('search').placeholder = T('search');
 document.getElementById('msg').placeholder = T('msg');
-document.getElementById('toast').textContent = T('sent');
+['send', 'go', 'clear'].forEach((id) => document.getElementById(id).setAttribute('aria-label', T(id)));
 
 const listEl = document.getElementById('list');
 const searchEl = document.getElementById('search');
 const goEl = document.getElementById('go');
+const msgEl = document.getElementById('msg');
+const sendEl = document.getElementById('send');
 const tabLib = document.getElementById('tab-lib');
 const tabSc = document.getElementById('tab-sc');
 let mode = 'lib';          // 'lib' = the DJ's library, 'sc' = SoundCloud
-let items = [];            // the DJ's library
+let items = null;          // the DJ's library, null until the first answer
 let scItems = [];          // SoundCloud results
 let scMsg = '';            // SoundCloud search state
-let votes = {};            // current votes (all guests)
+let scFor = null;          // the search they answer, or will
+let votes = new Map();     // current votes (all guests): name -> request, most voted first
+const sending = new Set(); // names whose vote is on its way
 
 // Tracks this phone already voted for: kept 12 h at most on the phone,
 // and forgotten as soon as the DJ starts a new list (party id)
@@ -214,12 +259,40 @@ function toast(t, err) {
   el.classList.toggle('err', !!err);
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 1600);
+  toastTimer = setTimeout(() => el.classList.remove('show'), err ? 3000 : 1600);
+}
+// Over a WiFi that drops, an answer may never come: every request gives up
+async function ask(url, ms, options) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const r = await fetch(url, { ...options, signal: stop.signal });
+    const body = await r.text();
+    return { ok: r.ok, status: r.status, data: body ? JSON.parse(body) : {} };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// Runs `job` now, then every `ms` while the page is seen, and as soon as it is seen again
+function every(ms, job) {
+  let timer = null;
+  let busy = false;
+  const run = async () => {
+    if (busy || document.hidden) return;
+    busy = true;
+    clearTimeout(timer);
+    try { await job(); } catch { /* offline: next time */ }
+    busy = false;
+    timer = setTimeout(run, ms);
+  };
+  document.addEventListener('visibilitychange', run);
+  run();
+  return run;
 }
 // 'ok', 'rate' (too many requests from this phone, wait a bit) or 'fail'
 async function post(o) {
   try {
-    const r = await fetch('/vote', { method: 'POST', body: JSON.stringify(o) });
+    const r = await ask('/vote', 10000, { method: 'POST', body: JSON.stringify(o) });
     return r.ok ? 'ok' : r.status === 429 ? 'rate' : 'fail';
   } catch {
     return 'fail';
@@ -231,23 +304,20 @@ const fmtDur = (ms) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
-let sending = false;
-document.getElementById('send').addEventListener('click', async () => {
-  const el = document.getElementById('msg');
-  const m = el.value.trim();
-  if (!m || sending) return;
-  sending = true;
+sendEl.addEventListener('click', async () => {
+  const m = msgEl.value.trim();
+  if (!m) { msgEl.focus(); return; }
+  sendEl.disabled = true;
   const r = await post({ msg: m });
-  sending = false;
-  if (r === 'ok') {
-    el.value = '';
-    toast(T('msg_sent'));
-  } else {
-    toast(T(r === 'rate' ? 'slow_down' : 'not_sent'), true);
-  }
+  sendEl.disabled = false;
+  if (r !== 'ok') { toast(T(r === 'rate' ? 'slow_down' : 'not_sent'), true); return; }
+  toast(T('msg_sent'));
+  if (msgEl.value.trim() !== m) return; // already writing the next one
+  msgEl.value = '';
+  msgEl.blur();
 });
-document.getElementById('msg').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') document.getElementById('send').click();
+msgEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) sendEl.click();
 });
 
 // SoundCloud results credit the artist and link back to SoundCloud
@@ -263,12 +333,26 @@ function scLink(href, text) {
   return el;
 }
 
-// A track row (library or SoundCloud)
+async function vote(it) {
+  sending.add(it.name);
+  shown.forEach(showVotes);
+  const r = await post({ name: it.name, bpm: it.bpm || null, url: it.url || null, art: it.art || null });
+  sending.delete(it.name);
+  if (r === 'ok') {
+    voted.add(it.name);
+    saveVoted();
+    toast(T('req_sent'));
+    pollVotes();
+  } else {
+    toast(T(r === 'rate' ? 'slow_down' : 'not_sent'), true);
+  }
+  shown.forEach(showVotes);
+}
+
+// A track row (library or SoundCloud). Only its votes change afterwards: showVotes
 function makeRow(it) {
   const r = document.createElement('div');
   r.className = 'row';
-  const n = it.name;
-  const v = votes[n] || 0;
   if (it.art && /^https:\/\/([a-z0-9-]+\.)*sndcdn\.com\//i.test(it.art)) {
     const img = document.createElement('img');
     img.referrerPolicy = 'no-referrer';
@@ -281,7 +365,7 @@ function makeRow(it) {
   meta.className = 'meta';
   const t = document.createElement('div');
   t.className = 't';
-  t.textContent = n;
+  t.textContent = it.name;
   meta.appendChild(t);
   // Details: BPM, length, and for SoundCloud the artist + the track page
   const parts = [];
@@ -301,70 +385,111 @@ function makeRow(it) {
     meta.appendChild(s);
   }
   r.appendChild(meta);
-  if (v) {
-    const vv = document.createElement('span');
-    vv.className = 'v';
-    vv.textContent = `🔥${v}`;
-    r.appendChild(vv);
-  }
+  const count = document.createElement('span');
+  count.className = 'v';
+  r.appendChild(count);
   const btn = document.createElement('button');
-  btn.textContent = voted.has(n) ? T('voted') : T('vote');
-  btn.disabled = voted.has(n);
-  btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    const res = await post({ name: n, bpm: it.bpm || null, url: it.url || null, art: it.art || null });
-    if (res === 'ok') {
-      voted.add(n);
-      saveVoted();
-      btn.textContent = T('voted');
-      toast(T('req_sent'));
-    } else {
-      btn.disabled = false;
-      toast(T(res === 'rate' ? 'slow_down' : 'not_sent'), true);
-    }
-  });
+  btn.addEventListener('click', () => vote(it));
   r.appendChild(btn);
-  return r;
+  return { el: r, name: it.name, count, btn };
 }
-function section(txt) {
-  const d = document.createElement('div');
-  d.className = 'sect';
-  d.textContent = txt;
-  return d;
+function showVotes({ name, count, btn }) {
+  if (!btn) return; // a title or a hint
+  const v = votes.get(name);
+  const mine = voted.has(name);
+  count.textContent = v ? `🔥${v.votes}` : '';
+  btn.textContent = T(mine ? 'voted' : 'vote');
+  btn.classList.toggle('on', mine);
+  btn.disabled = mine || sending.has(name);
 }
 
-function render() {
-  const q = searchEl.value.trim().toLowerCase();
-  listEl.textContent = '';
+// Accents, capitals, curly quotes and word order don't matter in a search
+const LETTERS = { œ: 'oe', æ: 'ae', ø: 'o', ß: 'ss', ł: 'l', đ: 'd', ı: 'i' };
+const plain = (s) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[œæøßłđı]/g, (c) => LETTERS[c]);
+const words = (s) => plain(s).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+// The list says what it wants to show, in order: key -> how to make it. A key
+// holds all that is seen of a row except its votes: the rows that have not
+// changed stay in the page, and a button never leaves from under a finger
+function render(fromTop) {
+  const wanted = new Map();
+  const add = (key, make) => {
+    while (wanted.has(key)) key += '+'; // two tracks of the same name
+    wanted.set(key, make);
+  };
+  const line = (className, text) => add(className + text, () => ({ el: Object.assign(document.createElement('div'), { className, textContent: text }) }));
+  const rows = (part, list) => list.forEach((it) => add(part + JSON.stringify([it.name, it.bpm, it.dur, it.url, it.artist, it.art]), () => makeRow(it)));
+  const results = (n) => T(n > 1 ? 'result_many' : 'result_one', { n });
 
   if (mode === 'sc') {
-    if (scMsg) listEl.appendChild(Object.assign(document.createElement('div'), { className: 'hint', textContent: scMsg }));
+    if (scMsg) line('hint', scMsg);
     if (scItems.length) {
-      listEl.appendChild(section(T('sc_results', { n: scItems.length })));
-      scItems.forEach((it) => listEl.appendChild(makeRow(it)));
+      line('sect', `SOUNDCLOUD · ${results(scItems.length)}`);
+      rows('sc', scItems);
     }
-    return;
+  } else {
+    // The DJ's library — the most requested come first. Without their covers:
+    // only the SoundCloud tab may contact SoundCloud
+    const q = words(searchEl.value);
+    const lib = items || [];
+    const top = [...votes.values()].slice(0, 5);
+    if (!q.length && top.length) {
+      line('sect', T('most_requested'));
+      rows('top', top.map((v) => lib.find((it) => it.name === v.name) || { name: v.name, bpm: v.bpm, url: v.url }));
+    }
+    const found = lib.filter((it) => q.every((w) => it.plain.includes(w))).slice(0, 300);
+    line('sect', q.length ? results(found.length) : T('their_tracks'));
+    if (!found.length) line('hint', T(!items ? 'loading' : q.length ? 'nothing_found' : 'nothing_yet'));
+    rows('lib', found);
   }
+  show(wanted, fromTop);
+}
 
-  // The DJ's library — already-voted requests come first
-  const top = Object.entries(votes).sort((a, b) => b[1] - a[1]).slice(0, 5);
-  if (!q && top.length) {
-    listEl.appendChild(section(T('most_requested')));
-    top.forEach(([name, n]) => {
-      const known = items.find((x) => x.name === name);
-      listEl.appendChild(makeRow(known || { name, bpm: null }));
-      void n;
-    });
-  }
-  const found = items.filter((it) => !it.pl && (!q || it.name.toLowerCase().includes(q))).slice(0, 300);
-  listEl.appendChild(section(q ? T(found.length > 1 ? 'result_many' : 'result_one', { n: found.length }) : T('their_tracks')));
-  if (!found.length) {
-    const h = document.createElement('div');
-    h.className = 'hint';
-    h.textContent = T('nothing_found');
-    listEl.appendChild(h);
-  }
-  found.forEach((it) => listEl.appendChild(makeRow(it)));
+const shown = new Map(); // key -> { el }, and for a track its { name, count, btn }
+function show(wanted, fromTop) {
+  const fixed = fromTop ? null : fixedRow();
+  const at = fixed && fixed.getBoundingClientRect().top;
+  shown.forEach((p, key) => {
+    if (wanted.has(key)) return;
+    p.el.remove();
+    shown.delete(key);
+  });
+  let next = listEl.firstChild;
+  wanted.forEach((make, key) => {
+    let p = shown.get(key);
+    if (!p) shown.set(key, p = make());
+    if (p.el === next) next = next.nextSibling;
+    else listEl.insertBefore(p.el, next);
+    showVotes(p);
+  });
+  if (fromTop) listEl.scrollTop = 0;
+  else if (fixed && listEl.contains(fixed)) listEl.scrollTop += fixed.getBoundingClientRect().top - at;
+}
+
+// The row that stays where it is while others come and go: the one touched a
+// moment ago, else the one in the middle. None at the top of an untouched
+// list: the new requests must show
+let touched = null;
+let touchedAt = -Infinity; // the last tap or scroll
+function fixedRow() {
+  if (performance.now() - touchedAt < 4000 && listEl.contains(touched)) return touched;
+  if (!listEl.scrollTop) return null;
+  const r = listEl.getBoundingClientRect();
+  const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  return el && el.closest('.row');
+}
+const touch = () => { touchedAt = performance.now(); };
+listEl.addEventListener('pointerdown', (e) => { touched = e.target.closest('.row'); touch(); });
+['pointerup', 'pointercancel', 'scroll'].forEach((name) => listEl.addEventListener(name, touch));
+listEl.addEventListener('touchmove', () => document.activeElement.blur(), { passive: true }); // no keyboard over the list
+
+// What comes from the computer waits for the end of a tap or of a scroll
+let waiting = null;
+function refresh() {
+  clearTimeout(waiting);
+  const ms = touchedAt + 700 - performance.now();
+  if (ms > 0) waiting = setTimeout(refresh, ms);
+  else render();
 }
 
 // --- SoundCloud search (whole catalog) ---
@@ -372,32 +497,21 @@ let scTimer = null;
 let scSeq = 0;
 async function scSearch() {
   clearTimeout(scTimer); // Enter / 🔎: no second search from the typing timer
-  const seq = ++scSeq;
   const q = searchEl.value.trim();
-  if (q.length < 2) {
-    scItems = [];
-    scMsg = T('sc_type');
-    render();
-    return;
-  }
-  scMsg = T('sc_searching');
+  if (q === scFor) { render(true); return; } // back on this tab
+  const seq = ++scSeq;
+  scFor = q;
   scItems = [];
-  render();
-  let msg;
-  let found = [];
-  try {
-    const r = await (await fetch(`/scsearch?q=${encodeURIComponent(q)}`)).json();
-    found = r.tracks || [];
-    msg = found.length ? '' : r.ok === false
-      ? T(r.code === 'rate' ? 'slow_down' : 'sc_unavailable')
-      : T('sc_none');
-  } catch {
-    msg = T('sc_unavailable');
-  }
+  scMsg = T(q.length < 2 ? 'sc_type' : 'sc_searching');
+  render(true);
+  if (q.length < 2) return;
+  let data = {};
+  try { ({ data } = await ask(`/scsearch?q=${encodeURIComponent(q)}`, 25000)); } catch { /* offline */ }
   if (seq !== scSeq) return; // an older search answering late
-  scItems = found;
-  scMsg = msg;
-  render();
+  scItems = data.tracks || [];
+  scMsg = scItems.length ? '' : T(data.ok ? 'sc_none' : data.code === 'rate' ? 'slow_down' : 'sc_unavailable');
+  if (!data.ok) scFor = null; // may be tried again
+  if (mode === 'sc') render(true);
 }
 function setMode(m) {
   mode = m;
@@ -405,56 +519,54 @@ function setMode(m) {
   tabSc.classList.toggle('on', m === 'sc');
   searchEl.placeholder = m === 'sc' ? T('search_sc') : T('search_lib');
   goEl.style.display = m === 'sc' ? '' : 'none';
-  if (m === 'sc') scSearch(); else render();
+  clearTimeout(scTimer);
+  if (m === 'sc') scSearch(); else render(true);
+}
+// The button and the key of the keyboard: the results show without it
+function goSearch() {
+  searchEl.blur();
+  if (mode === 'sc') scSearch();
+}
+function onType() {
+  if (mode === 'lib') { render(true); return; }
+  clearTimeout(scTimer);
+  scTimer = setTimeout(scSearch, 550); // auto-search after typing
 }
 tabLib.addEventListener('click', () => setMode('lib'));
 tabSc.addEventListener('click', () => setMode('sc'));
-goEl.addEventListener('click', scSearch);
-searchEl.addEventListener('input', () => {
-  if (mode === 'lib') { render(); return; }
-  clearTimeout(scTimer);
-  scTimer = setTimeout(scSearch, 550); // auto-search after typing
-});
+goEl.addEventListener('click', goSearch);
+searchEl.addEventListener('input', onType);
 searchEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); if (mode === 'sc') scSearch(); }
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); goSearch(); }
+});
+document.getElementById('clear').addEventListener('click', () => {
+  searchEl.value = '';
+  searchEl.focus();
+  onType();
 });
 
-async function loadLib() {
-  try {
-    // Guest feed: the tracks on the DJ's screen, names + BPM only
-    const l = await (await fetch('/guest/lib')).json();
-    items = l.items || [];
-    if (mode === 'lib') render();
-  } catch { /* will retry */ }
-}
-async function pollVotes() {
-  try {
-    const r = await (await fetch('/requests')).json();
-    let changed = false;
-    // New list on the DJ's side (or OpenMix restarted): votes can be cast again
-    if (typeof r.party === 'string' && r.party !== votedParty) {
-      if (votedParty && voted.size) {
-        voted.clear();
-        changed = true;
-      }
-      votedParty = r.party;
-      saveVoted();
-    }
-    if (voted.size && Date.now() - votedAt > VOTED_TTL) {
-      voted.clear();
-      saveVoted();
-      changed = true;
-    }
-    votes = {};
-    (r.votes || []).forEach((v) => { votes[v.name] = v.votes; });
-    if (mode === 'lib' || changed) render();
-  } catch { /* offline */ }
-  setTimeout(pollVotes, 4000);
-}
 setMode('lib');
-loadLib();
-setInterval(loadLib, 15000);
-pollVotes();
+every(15000, async () => {
+  // Guest feed: the tracks on the DJ's screen, names + BPM only
+  const { data } = await ask('/guest/lib', 8000);
+  items = data.items.filter((it) => !it.pl).map((it) => ({ name: it.name, bpm: it.bpm, plain: plain(it.name) }));
+  refresh();
+});
+const pollVotes = every(4000, async () => {
+  const { data } = await ask('/requests', 8000);
+  // New list on the DJ's side (or OpenMix restarted): votes can be cast again
+  if (typeof data.party === 'string' && data.party !== votedParty) {
+    if (votedParty) voted.clear();
+    votedParty = data.party;
+    saveVoted();
+  }
+  if (voted.size && Date.now() - votedAt > VOTED_TTL) {
+    voted.clear();
+    saveVoted();
+  }
+  votes = new Map(data.votes.map((v) => [v.name, v]));
+  refresh();
+});
 </script>
 </body>
 </html>

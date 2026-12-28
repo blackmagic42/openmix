@@ -1836,7 +1836,8 @@ body.waves-lg .wave-row canvas { height: 70px; }
 #lib-table td.col-num { color: var(--text-faint); font-variant-numeric: tabular-nums; font-size: 10.5px; }
 .col-bpm { width: 70px; }
 .col-dur { width: 70px; }
-#lib-table td.col-bpm, #lib-table td.col-dur {
+.col-added { width: 122px; white-space: nowrap; }
+#lib-table td.col-bpm, #lib-table td.col-dur, #lib-table td.col-added {
   font-variant-numeric: tabular-nums;
   color: var(--text-dim);
   font-family: var(--font-tech);

@@ -88,7 +88,7 @@ class WavReader final : public IAudioFileReader {
         if (n < 16 || !readExact(d, n)) return fail(e, msg, DecodeError::Io, "bad ds64 chunk");
         ds64Data = le64(d + 8);
         haveDs64 = true;
-        if (!skip(static_cast<uint64_t>(size - n) + (size & 1))) return fail(e, msg, DecodeError::Io, "truncated file");
+        if (!skipBytes(static_cast<uint64_t>(size - n) + (size & 1))) return fail(e, msg, DecodeError::Io, "truncated file");
       } else if (std::memcmp(c, "fmt ", 4) == 0) {
         unsigned char d[40] = {};
         const uint32_t n = std::min<uint32_t>(size, 40);
@@ -112,7 +112,7 @@ class WavReader final : public IAudioFileReader {
         if (channels_ < 1 || channels_ > 64 || rate_ < 1000 || rate_ > 1000000 || block_ != channels_ * (bits_ / 8))
           return fail(e, msg, DecodeError::Io, "bad fmt values");
         fmt = true;
-        if (!skip(static_cast<uint64_t>(size - n) + (size & 1))) return fail(e, msg, DecodeError::Io, "truncated file");
+        if (!skipBytes(static_cast<uint64_t>(size - n) + (size & 1))) return fail(e, msg, DecodeError::Io, "truncated file");
       } else if (std::memcmp(c, "data", 4) == 0) {
         if (!fmt) return fail(e, msg, DecodeError::Io, "data chunk before the fmt chunk");
         if (rf64 && size == 0xFFFFFFFFu) {
@@ -123,17 +123,36 @@ class WavReader final : public IAudioFileReader {
         } else {
           left_ = size;
         }
+        // the frames really there (a truncated chunk keeps what is there)
+        const std::streamoff start = f_.tellg();
+        f_.seekg(0, std::ios::end);
+        const std::streamoff end = f_.tellg();
+        f_.seekg(start);
+        if (!f_ || start < 0 || end < start) return fail(e, msg, DecodeError::Io, "cannot read the file size");
+        const uint64_t present = static_cast<uint64_t>(end - start);
+        total_ = static_cast<int64_t>((toEof_ ? present : std::min(left_, present)) / static_cast<uint64_t>(block_));
         return true;  // positioned on the first sample
       } else {
-        if (!skip(static_cast<uint64_t>(size) + (size & 1))) return fail(e, msg, DecodeError::Io, "truncated file");
+        if (!skipBytes(static_cast<uint64_t>(size) + (size & 1))) return fail(e, msg, DecodeError::Io, "truncated file");
       }
     }
   }
 
   int sampleRate() const noexcept override { return rate_; }
   int sourceChannels() const noexcept override { return channels_; }
+  int64_t totalFrames() const noexcept override { return total_; }
+  int bitsPerSample() const noexcept override { return bits_; }
   DecodeError error() const noexcept override { return err_; }
   std::string message() const override { return msg_; }
+
+  bool skip(int64_t frames) override {
+    if (err_ != DecodeError::None || frames < 0 || frames > total_ - at_) return false;
+    const uint64_t bytes = static_cast<uint64_t>(frames) * static_cast<uint64_t>(block_);
+    if (!skipBytes(bytes)) return false;
+    if (!toEof_) left_ -= bytes;
+    at_ += frames;
+    return true;
+  }
 
   int64_t read(float* out, int64_t maxFrames) override {
     if (err_ != DecodeError::None || maxFrames <= 0 || !out) return 0;
@@ -152,6 +171,7 @@ class WavReader final : public IAudioFileReader {
       left_ -= got;
     }
     if (frames <= 0) return 0;
+    at_ += frames;
     const size_t n = static_cast<size_t>(frames);
     planar_.resize(n * channels_);
     const int bps = bits_ / 8;
@@ -182,6 +202,9 @@ class WavReader final : public IAudioFileReader {
       } else {  // 8-bit unsigned
         for (size_t i = 0; i < n; i++) dst[i] = (static_cast<int>(src[i * stride]) - 128) * (1.0f / 128.0f);
       }
+      if (tag_ == 3)  // (a NaN or an infinity would poison every filter downstream)
+        for (size_t i = 0; i < n; i++)
+          if (!std::isfinite(dst[i])) dst[i] = 0.0f;
     }
     l_.resize(n);
     r_.resize(n);
@@ -203,7 +226,7 @@ class WavReader final : public IAudioFileReader {
     f_.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
     return static_cast<size_t>(f_.gcount()) == n;
   }
-  bool skip(uint64_t n) {
+  bool skipBytes(uint64_t n) {
     if (!n) return true;
     f_.seekg(static_cast<std::streamoff>(n), std::ios::cur);
     return static_cast<bool>(f_);
@@ -213,6 +236,7 @@ class WavReader final : public IAudioFileReader {
   int rate_ = 0, channels_ = 0, bits_ = 0, tag_ = 0, block_ = 0;
   bool toEof_ = false;
   uint64_t left_ = 0;
+  int64_t total_ = 0, at_ = 0;  // frames of the file, and how many are behind
   std::vector<unsigned char> raw_;
   std::vector<float> planar_, l_, r_;
   DecodeError err_ = DecodeError::None;
@@ -444,6 +468,16 @@ void appendStr(std::string& s, const char* key, const std::string& v) {
 }
 
 }  // namespace
+
+bool IAudioFileReader::skip(int64_t frames) {
+  std::vector<float> scratch(static_cast<size_t>(std::clamp<int64_t>(frames, 1, 4096)) * 2);
+  while (frames > 0) {
+    const int64_t n = read(scratch.data(), std::min<int64_t>(frames, static_cast<int64_t>(scratch.size() / 2)));
+    if (n <= 0) return false;
+    frames -= n;
+  }
+  return frames == 0;
+}
 
 std::unique_ptr<IAudioFileReader> openWavReader(const std::string& pathUtf8, DecodeError* err, std::string* message) {
   auto r = std::make_unique<WavReader>();

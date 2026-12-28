@@ -1,8 +1,9 @@
 // OpenMix native engine, renderer proxy (owner: jsproxy, native/engine/SPEC.md §7.2, §17.7):
-// the PCM handoff scheduler. The engine plays exactly the samples Chromium
-// decoded (cues and grids are seconds on Chromium's decoder timeline), so
-// every track, stem and sampler sound decoded in the renderer is handed to
-// the engine host:
+// the PCM handoff scheduler. A file the engine reads itself (track-file.js)
+// never goes through here: its stream is only followed (FileStream). Every
+// other track, stem and sampler sound is decoded in the renderer, on the
+// timeline of Chromium's decoders (cues and grids are seconds on it), and
+// handed to the engine host:
 //   - `pcm.begin` (ctl port) first; chunks only after its reply;
 //   - float32 PLANAR chunks of `chunkFrames` frames, filled with
 //     AudioBuffer.copyFromChannel (a native memcpy, no JavaScript loop) into
@@ -154,6 +155,39 @@ class PcmStream {
   }
 }
 
+/**
+ * A stream the engine fills by itself from a file (track-file.js): nothing to
+ * send, only its life to follow, with the same loadIds, owner and end as the
+ * streams of the renderer.
+ */
+class FileStream {
+  constructor(sched, loadId, { file, kind = 'track' }) {
+    this.sched = sched;
+    this.loadId = loadId;
+    this.kind = kind;
+    this.file = file;
+    this.buffer = null;
+    this.owner = null;                     // the deck, once deck.load names the stream
+    this.state = 'file';                   // file -> done | error | aborted
+    this.opened = false;                   // its file.open event came: the stream exists
+    this.t0 = sched.env.now();
+    this.tDone = 0;
+    this.error = null;
+    this.whenDone = new Promise((resolve) => { this._resolveDone = resolve; });
+  }
+
+  get complete() { return this.state === 'done'; }
+  get active() { return this.state === 'file'; }
+
+  _finish(state, error) {
+    if (!this.active) return;
+    this.state = state;
+    this.error = error || null;
+    this.tDone = this.sched.env.now();
+    this._resolveDone(state);
+  }
+}
+
 export class PcmScheduler {
   /**
    * link: { request(cmd) -> Promise<reply>, send(cmd), postPcm(msg) }
@@ -191,6 +225,33 @@ export class PcmScheduler {
     };
     Promise.resolve(this.link.request(cmd)).then((r) => this._onBegin(s, r),
       (e) => this._onBegin(s, { ok: false, error: String((e && e.message) || e) }));
+    // Detect lost replies independently of engine heartbeats.
+    let phase = s.state, acked = 0, idle = 0, last = this.env.now();
+    const check = () => {
+      if (!s.active || this.streams.get(loadId) !== s) return;
+      const now = this.env.now();
+      if (phase !== s.state || acked !== s.acked || (s.state === 'send' && !s.inFlight)) idle = 0;
+      else if (now - last < 1500) idle += now - last;
+      last = now;
+      phase = s.state;
+      acked = s.acked;
+      if (idle >= 10000) {
+        const error = 'PCM timeout in ' + phase;
+        if (phase === 'begin' && cmd.id != null) this.link?.onRefused?.([cmd.id], error);
+        this._abandon(s, error);
+        return;
+      }
+      timer = this.env.setTimeout(check, 1000);
+    };
+    let timer = this.env.setTimeout(check, 1000);
+    s.whenDone.then(() => this.env.clearTimeout(timer));
+    return s;
+  }
+
+  /** A stream the engine fills from `file` (track-file.js asks for it with this loadId). */
+  startFile(opts) {
+    const s = new FileStream(this, this.nextLoadId++, opts);
+    this.streams.set(s.loadId, s);
     return s;
   }
 
@@ -208,7 +269,7 @@ export class PcmScheduler {
 
   /** Reorders the queue: the chunk at `sec` (+ the one before) first, then `extraSec` chunks. */
   focus(s, sec, extraSec = []) {
-    if (!s || !s.active) return;
+    if (!s || !s.active || s.file) return;   // (the engine decodes a file from its start)
     const toChunk = (x) => Math.floor((Math.max(0, Number(x) || 0) * s.sampleRate) / s.chunkFrames);
     const focus = [toChunk(sec), ...extraSec.filter((x) => x != null).map(toChunk)];
     s.queue = chunkOrder(s.nChunks, focus, (c) => s.sent[c] !== 0);
@@ -347,17 +408,22 @@ export class PcmScheduler {
 
   /** pcm port: {loadId, offset, code}. */
   onAck(msg) {
-    if (!msg) return;
+    if (!msg || !Number.isSafeInteger(msg.loadId)) return;
     const s = this.streams.get(msg.loadId);
     if (!s || s.state !== 'send') return;
-    const c = Math.round(msg.offset / s.chunkFrames);
-    if (!(c >= 0 && c < s.nChunks) || s.sent[c] !== 1) return;
+    const { offset, code } = msg;
+    // Only an exact acknowledgement of an outstanding chunk may advance
+    // the transfer. Never round an offset or coerce a missing code to success.
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= s.frames ||
+        offset % s.chunkFrames !== 0 || !Number.isInteger(code) ||
+        code < -2147483648 || code > 2147483647) return;
+    const c = offset / s.chunkFrames;
+    if (s.sent[c] !== 1 || s.inFlight <= 0) return;
     s.inFlight--;
-    const code = msg.code | 0;
     if (code === PCM_OK) {
       s.sent[c] = 2;
       s.acked++;
-      if (s.acked === s.nChunks) {
+      if (s.acked === s.nChunks && s.inFlight === 0) {
         s.state = 'end';
         this.link.postPcm({ loadId: s.loadId, end: true });
         return;
@@ -366,15 +432,19 @@ export class PcmScheduler {
       return;
     }
     if (code === PCM_NOT_FOUND && !s.retried[c]) {
-      // the engine reset its epoch or the stream raced an abort: once more after 50 ms
       s.retried[c] = 1;
-      s.sent[c] = 0;
+      // State 3 reserves this chunk until the retry delay expires. A seek
+      // rebuilding the queue must not send it early or enqueue it twice.
+      s.sent[c] = 3;
       this.stats.retries++;
       this.env.setTimeout(() => {
-        if (s.state !== 'send') return;
+        if (this.streams.get(s.loadId) !== s || s.state !== 'send' || s.sent[c] !== 3) return;
+        s.sent[c] = 0;
         s.queue.splice(s.qi, 0, c);
         this.kick();
       }, RETRY_MS);
+      // Other chunks can use the newly available slot immediately.
+      this.kick();
       return;
     }
     this._abandon(s, code === PCM_NOT_FOUND ? 'not found' : `chunk error ${code}`);
@@ -383,7 +453,9 @@ export class PcmScheduler {
   /** ctl events pcm.done / pcm.error. */
   onDone(loadId) {
     const s = this.streams.get(loadId);
-    if (!s) return;
+    // A premature or duplicate completion must never release the source PCM
+    // or unlock a recovering deck before the complete transfer is confirmed.
+    if (!s || (s.file ? !s.opened : s.state !== 'end' || s.acked !== s.nChunks || s.inFlight !== 0)) return;
     this.streams.delete(loadId);
     s._finish('done');
     if (this.whenDone) this.whenDone(s);

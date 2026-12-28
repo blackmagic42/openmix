@@ -67,36 +67,46 @@ test('stems are not stubbed when a handoff fails; a new track aborts the stems s
   assert.equal(d.stems, null, 'engine.js loadTrack drops the stems');
 });
 
-test('fallback: stems rebuilt from the cached separation, re-enabled with their gains', async () => {
-  const sep = { vocals: 'C:/c/v.wav', drums: 'C:/c/d.wav', bass: 'C:/c/b.wav', other: 'C:/c/o.wav' };
+test('C++ failure preserves stem gains and released buffers without waiting for separation or starting Web Audio', async () => {
   const calls = [];
   const api = {
-    stemsSeparate: async (p) => { calls.push(['separate', p]); return { ok: true, stems: sep }; },
+    stemsSeparate: (p) => { calls.push(['separate', p]); return new Promise(() => {}); },
     readFile: async (p) => { calls.push(['read', p]); return new Uint8Array(16); }
   };
-  const { d, host, clock, engine, webLog } = await withTrack({ api });
-  d.stems = { vocals: buf(30), drums: buf(30), bass: buf(30), other: null };
+  const { d, host, clock, engine, webLog, events } = await withTrack({ api });
+  const stems = { vocals: buf(30), drums: buf(30), bass: buf(30), other: null };
+  d.stems = stems;
   await clock.advance(50);
-  assert.equal(typeof d.stems.vocals.getChannelData, 'undefined', 'stubs before the fallback');
-  d.loadStems(d.stems);
+  assert.equal(d._stemStreams, null, 'completed transfers no longer retain PCM buffers');
+  for (const k of ['vocals', 'drums', 'bass']) {
+    assert.equal(typeof stems[k].getChannelData, 'undefined', `${k} released after confirmation`);
+  }
+  d.loadStems(stems);
   d.stemGains.vocals.gain.setTargetAtTime(0, 0, 0.01);
+  d.stemGains.drums.gain.value = 0.35;
   d.play();
   await clock.advance(1);
   host.play(0);
   host.state();
-  await clock.advance(1);
+  await clock.advance(100);
+  const position = d.currentTime();
   engine._onExit({ code: 1 });
-  await clock.advance(3000);
-  assert.equal(engine.status, 'web');
-  assert.deepEqual(calls[0], ['separate', 'C:/m/a.mp3']);
-  assert.equal(calls.filter((c) => c[0] === 'read').length, 4);
-  const web = engine._web.decks[0];
-  assert.ok(webLog.indexOf('deck0.loadStems') >= 0 && webLog.indexOf('deck0.loadStems') < webLog.indexOf('deck0.play'),
-    'stems enabled before playback resumes');
-  assert.equal(typeof web.stems.vocals.getChannelData, 'function', 'real buffers again');
-  assert.equal(web.stemGains.vocals.gain.value, 0, 'muted vocals stay muted');
-  assert.equal(web.stemGains.drums.gain.value, 1);
-  assert.equal(d.stems, web.stems, 'the facade forwards');
+  await clock.advance(1);
+  assert.equal(engine.status, 'failed');
+  assert.equal(engine._link.closed, true);
+  assert.equal(events.filter((e) => e.type === 'engine-failed').length, 1);
+  assert.deepEqual(calls, [], 'no separation or disk reads on failure');
+  await clock.advance(8500);
+  assert.equal(engine._web, null);
+  assert.deepEqual(webLog, [], 'no secondary playback engine');
+  assert.deepEqual(calls, [], 'no delayed reconstruction');
+  assert.equal(d.stems, stems);
+  assert.equal(d._stemStreams, null);
+  assert.equal(d.stemsOn, true);
+  assert.equal(d.stemGains.vocals.gain.value, 0, 'muted vocals stay muted');
+  assert.equal(d.stemGains.drums.gain.value, 0.35);
+  assert.equal(d.stemGains.bass.gain.value, 1);
+  assert.ok(Math.abs(d.currentTime() - position) < 0.000001, 'transport stays frozen');
 });
 
 test('stems.js: decodeStemSet merges bass + other and aligns to the track', async () => {
@@ -135,21 +145,28 @@ test('sampler: preloadSample hands the sound off (headroom 0) with sampler.load 
   assert.equal(all.indexOf('sampler.load'), all.indexOf('pcm.begin') + 1, 'same batch, right after its pcm.begin');
 });
 
-test('sampler: 32 slots, the least recently used one evicted', async () => {
+test('sampler: all 128 slots available before least recently used slot eviction', async () => {
   const t = await makeEngine(NativeEngine);
-  const bufs = Array.from({ length: 33 }, () => buf(0.1));
-  for (const b of bufs.slice(0, 32)) {
+  const capacity = t.engine.sampler.slots.length;
+  assert.equal(capacity, 128, 'native sampler bank capacity');
+  const bufs = Array.from({ length: capacity + 1 }, () => buf(0.01));
+  for (const b of bufs.slice(0, capacity)) {
     t.engine.preloadSample(b);
     await t.clock.advance(1);
   }
-  t.engine.preloadSample(bufs[0]);       // slot 0 used again: slot 1 is now the least recent
+  assert.equal(t.engine.sampler.stats.evictions, 0, 'no premature eviction');
+  assert.deepEqual(t.host.cmds('sampler.load').map((c) => c.slot), Array.from({ length: capacity }, (_, i) => i));
+  t.engine.preloadSample(bufs[0]);
   await t.clock.advance(1);
-  t.engine.preloadSample(bufs[32]);
+  t.engine.preloadSample(bufs[capacity]);
   await t.clock.advance(1);
   const loads = t.host.cmds('sampler.load');
-  assert.equal(loads.length, 33);
-  assert.equal(loads[32].slot, 1, 'LRU slot reused');
+  assert.equal(loads.length, capacity + 1);
+  assert.equal(loads[capacity].slot, 1, 'LRU slot reused');
+  assert.equal(t.engine.sampler.stats.evictions, 1);
+  assert.equal(t.engine.sampler.map.get(bufs[0]), 0, 'recently used sound preserved');
   assert.equal(t.engine.sampler.map.get(bufs[1]), undefined, 'evicted buffer forgotten');
+  assert.equal(t.engine.sampler.map.get(bufs[capacity]), 1, 'new sound mapped correctly');
 });
 
 test('sampler: a pad hit through the context shims = sampler.play {slot, voice, gain}; stop = sampler.stop', async () => {
@@ -224,12 +241,32 @@ test('sampler: sounds decoded before the engine is ready are handed off at ready
   assert.equal(t.om.host.cmds('sampler.load').length, 2);
 });
 
-test('the deck facade after fallback: stem gain shims forward to the Web deck', async () => {
-  const t = await withTrack();
-  t.engine._onExit({ code: 1 });
-  await drive(t.clock, t.engine.whenSettled);
-  await t.clock.advance(2000);
-  const web = t.engine._web.decks[0];
-  t.d.stemGains.drums.gain.value = 0.25;
-  assert.equal(web.stemGains.drums.gain.value, 0.25);
+test('stems: completed transfers release PCM references and gain controls survive a C++ host failure', async () => {
+  const { engine, d, clock, host, webLog } = await withTrack();
+  d.stems = { vocals: buf(30), drums: buf(30), bass: buf(30), other: null };
+  await clock.advance(50);
+  assert.equal(d._stemStreams, null, 'completed streams must release their PCM references');
+  const stems = d.stems;
+  for (const k of ['vocals', 'drums', 'bass']) {
+    assert.equal(typeof stems[k].getChannelData, 'undefined');
+  }
+  d.loadStems(stems);
+  const gain = d.stemGains.drums.gain;
+  gain.setTargetAtTime(0.25, engine.ctx.currentTime, 0.01);
+  await clock.advance(5);
+  assert.equal(host.cmds('deck.stemGain').at(-1).v, 0.25);
+  engine._onExit({ code: 1 });
+  await clock.advance(100);
+  assert.equal(engine.status, 'failed');
+  assert.equal(engine._web, null);
+  assert.equal(d.stems, stems);
+  assert.equal(d.stemGains.drums.gain, gain);
+  assert.equal(gain.value, 0.25);
+  const sent = host.commands.length;
+  gain.value = 0.5;
+  await clock.advance(2000);
+  assert.equal(gain.value, 0.5);
+  assert.equal(host.commands.length, sent, 'no commands sent to a closed engine');
+  assert.equal(d._stemStreams, null);
+  assert.deepEqual(webLog, []);
 });

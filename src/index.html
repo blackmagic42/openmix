@@ -90,7 +90,16 @@
         <div id="lib-list-wrap">
           <table id="lib-table">
             <thead>
-              <tr><th class="col-num">#</th><th class="col-prev" data-i18n="col_preview">Preview</th><th data-sort="title" data-i18n="col_title">Title</th><th class="col-artist" data-sort="artist" data-i18n="col_artist">Artist</th><th class="col-bpm" data-sort="bpm">BPM</th><th class="col-key" data-sort="key">Key</th><th class="col-dur" data-sort="dur" data-i18n="col_duration">Duration</th></tr>
+              <tr>
+                <th class="col-num">#</th>
+                <th class="col-prev" data-i18n="col_preview">Preview</th>
+                <th data-sort="title" data-i18n="col_title">Title</th>
+                <th class="col-artist" data-sort="artist" data-i18n="col_artist">Artist</th>
+                <th class="col-bpm" data-sort="bpm">BPM</th>
+                <th class="col-key" data-sort="key">Key</th>
+                <th class="col-dur" data-sort="dur" data-i18n="col_duration">Duration</th>
+                <th class="col-added hidden" data-sort="addedAt" data-i18n="col_added_at">Date added</th>
+              </tr>
             </thead>
             <tbody id="lib-body"></tbody>
           </table>
@@ -202,12 +211,8 @@
         <div class="set-row">
           <label data-i18n="settings_audio_engine">Audio engine</label>
           <div class="set-inline">
-            <select id="set-engine">
-              <option value="web" data-i18n="engine_web">Standard (Web Audio)</option>
-              <option value="native" data-i18n="engine_native">Native (beta)</option>
-              <option value="native-exclusive" data-i18n="engine_native_exclusive">Native (beta, exclusive mode)</option>
-            </select>
-            <span id="set-engine-status" class="set-info"></span>
+            <strong>OpenMix C++</strong>
+            <span id="set-engine-status" class="set-info" role="status" aria-live="polite"></span>
           </div>
           <div class="set-inline" style="margin-top:6px"><input type="checkbox" id="set-keylock-precision"> <span class="set-info" data-i18n="keylock_precision_label" data-i18n-title="keylock_precision_title" title="Aligns the keylock grains to a fraction of a sample. Off (default): exactly the same sound as the standard engine, which can be up to 1.5 cents off on some keys.">Precise keylock (native engine): finer grain alignment, pitch within half a cent</span>
             <span id="set-keylock-precision-hint" class="set-info"></span></div>

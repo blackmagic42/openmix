@@ -87,6 +87,14 @@ export class EngineLink {
     const id = this.nextId++;
     cmd.id = id;
     const p = new Promise((resolve) => this.pending.set(id, { resolve, cmd: cmd.cmd }));
+    // A lost attachment reply must not block stem recovery indefinitely.
+    // PCM progress and audio-thread confirmation have separate deadlines.
+    if (cmd.cmd === 'deck.stems') {
+      const timer = this.env.setTimeout(() => {
+        this.onReply({ id, ok: false, error: 'deck.stems timeout' });
+      }, 10000);
+      p.then(() => this.env.clearTimeout(timer));
+    }
     this.send(cmd, opts);
     return p;
   }
@@ -134,8 +142,26 @@ export class EngineLink {
   }
 
   _remember(entry) {
+    // Keep every outstanding batch until the engine acknowledges it.
+    // A fixed history loses commands whenever the host falls behind.
     this.recent.push(entry);
-    if (this.recent.length > 32) this.recent.shift();
+  }
+
+  /** Retire acknowledged batches, preserving any outstanding retries. */
+  onAck(ack) {
+    if (this.closed || !Number.isSafeInteger(ack) || ack <= 0 || !this.recent.length) return;
+    const retrying = this.resendQueue.length
+      ? new Set(this.resendQueue.map((entry) => entry.first))
+      : null;
+    let kept = 0;
+    for (const entry of this.recent) {
+      if (entry.last > ack || retrying?.has(entry.first) || this._inFlight?.first === entry.first) {
+        this.recent[kept++] = entry;
+      } else {
+        this._fullCount.delete(entry.first);
+      }
+    }
+    this.recent.length = kept;
   }
 
   _scheduleResend() {
@@ -166,29 +192,20 @@ export class EngineLink {
   /**
    * {"ev":"error","error":"full","cmd":<first cmd name>,"ids":[...],"seq":<first seq>}
    * (engine-host.js): the whole batch was refused, nothing applied. Matched by
-   * the seq of its first command; the text and the latest batch stay as fallbacks.
+   * the seq of its first command. Legacy hosts may echo the exact batch text.
+   * An unknown sequence must never replay an unrelated command.
    */
   onFull(ev) {
+    if (this.closed || !ev) return;
     this.stats.full++;
-    // (the latest message posted with that first seq: a resend joins batches under the first one's seq)
-    const findLast = (pred) => {
-      for (let i = this.recent.length - 1; i >= 0; i--) if (pred(this.recent[i])) return this.recent[i];
-      return null;
-    };
-    let hit = null;
-    const raw = ev && ev.cmd;
-    if (ev && typeof ev.seq === 'number') hit = findLast((b) => b.first === ev.seq);
-    if (!hit && typeof raw === 'string') hit = findLast((b) => b.text === raw);
+    const hit = ev.seq != null
+      ? this.recent.findLast((b) => b.first === ev.seq)
+      : this.recent.findLast((b) => b.text === ev.cmd);
     if (!hit) {
-      let parsed = raw;
-      if (typeof raw === 'string') {
-        try { parsed = JSON.parse(raw); } catch { parsed = null; }
-      }
-      const first = Array.isArray(parsed) ? parsed[0] && parsed[0].seq : parsed && parsed.seq;
-      if (first != null) hit = findLast((b) => b.first === first);
+      this.stats.unmatchedFull = (this.stats.unmatchedFull || 0) + 1;
+      this.env.log.warn?.(`[engine] unmatched full refusal (seq ${ev.seq ?? '?'})`);
+      return;
     }
-    if (!hit && this.recent.length) hit = this.recent[this.recent.length - 1];
-    if (!hit) return;
     const key = hit.first;
     // the resend message in flight was refused: its batches are still at the head of the queue
     const inFlightHit = !!this._inFlight && this._inFlight.first === key;

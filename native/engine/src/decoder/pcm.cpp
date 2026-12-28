@@ -118,6 +118,7 @@ PcmError PcmStore::begin(const PcmDesc& d) {
     // Reservation: concurrent begin() calls can never overshoot the limits.
     std::lock_guard<std::mutex> lk(m_);
     ep = epoch_.load();
+    if (d.epoch && d.epoch != ep) return PcmError::Aborted;
     if (liveLocked(key(ep, d.loadId))) return PcmError::Exists;
     if (live_ >= kPcmMaxStreams || entries_.size() >= kMapCapacity || (maxBytes_ && bytes_.load() + need > maxBytes_)) {
       refused_++;
@@ -180,13 +181,14 @@ PcmError PcmStore::begin(const PcmDesc& d) {
   return PcmError::None;
 }
 
-PcmError PcmStore::write(uint32_t loadId, int64_t offsetFrames, int frames, int channels, const float* planar) {
+PcmError PcmStore::write(uint32_t loadId, int64_t offsetFrames, int frames, int channels, const float* planar,
+                         uint32_t epoch) {
   Entry* en = nullptr;
   TrackBuffer* tbp = nullptr;
   int64_t c = 0;
   {
     std::lock_guard<std::mutex> lk(m_);
-    en = liveLocked(key(epoch_.load(), loadId));
+    en = liveLocked(key(epoch ? epoch : epoch_.load(), loadId));
     if (!en) return PcmError::NotFound;
     if (en->dropWhenUnused) return PcmError::Aborted;
     tbp = en->tb.get();
@@ -240,9 +242,9 @@ PcmError PcmStore::write(uint32_t loadId, int64_t offsetFrames, int frames, int 
   return published ? PcmError::None : PcmError::Duplicate;
 }
 
-PcmError PcmStore::end(uint32_t loadId) {
+PcmError PcmStore::end(uint32_t loadId, uint32_t epoch) {
   std::lock_guard<std::mutex> lk(m_);
-  Entry* en = liveLocked(key(epoch_.load(), loadId));
+  Entry* en = liveLocked(key(epoch ? epoch : epoch_.load(), loadId));
   if (!en) return PcmError::NotFound;
   if (en->dropWhenUnused) return PcmError::Aborted;
   if (!en->tb->complete()) return PcmError::Incomplete;
@@ -250,9 +252,9 @@ PcmError PcmStore::end(uint32_t loadId) {
   return PcmError::None;
 }
 
-void PcmStore::abort(uint32_t loadId) {
+void PcmStore::abort(uint32_t loadId, uint32_t epoch) {
   std::lock_guard<std::mutex> lk(m_);
-  Entry* en = liveLocked(key(epoch_.load(), loadId));
+  Entry* en = liveLocked(key(epoch ? epoch : epoch_.load(), loadId));
   if (!en) return;
   if (en->users == 0) dropLocked(*en);  // freed by freePending() on the control thread
   else en->dropWhenUnused = true;

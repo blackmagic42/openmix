@@ -113,7 +113,9 @@ OM_TEST(mode_and_format_names) {
   RecFormat f;
   OM_CHECK(recFormatFromName("wav24", f) && f == RecFormat::S24);
   OM_CHECK(std::string(deviceModeName(DeviceMode::Exclusive)) == "exclusive");
-  OM_CHECK(DeviceConfig().minPeriodMs == 5.0 && !DeviceConfig().followDefault);
+  const DeviceConfig cfg;
+  OM_CHECK_NEAR(cfg.minPeriodMs * 48000.0 / 1000.0, 128.0, 1e-9);
+  OM_CHECK(cfg.periodFrames == 0 && !cfg.followDefault);
 }
 
 OM_TEST(device_api_passive_check_and_factory) {

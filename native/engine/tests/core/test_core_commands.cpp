@@ -59,6 +59,65 @@ struct Row {
 
 }  // namespace
 
+// Commands scheduled for the same sample must retain their arrival order,
+// including commands that remain pending across an audio callback boundary.
+OM_TEST(core_scheduled_commands_preserve_fifo_and_sample_timing) {
+  auto trace = std::make_unique<ApplyTrace>();
+  TestEngine t(true, [&](EngineOptions& o) {
+    o.applyHook = &ApplyTrace::hook;
+    o.applyHookUser = trace.get();
+  });
+  OM_CHECK(t.handoff(1, 48000));
+  OM_CHECK(t.cmd(R"({"cmd":"deck.load","deck":0,"loadId":1,"grid":{"bpm":120,"beatOffset":0}})") == CommandResult::Ok);
+  t.e->pump();
+  OM_CHECK(t.e->render(nullptr, 256) == 256);
+  t.e->pump();
+  trace->n = 0;
+  const auto initial = t.state();
+  const double rate = initial.device.sample_rate;
+  OM_CHECK(rate == 48000.0);
+  const double start = initial.t;
+  // Interleave two deadlines. Swapping a consumed entry with the last
+  // pending entry would apply 1,6,3 instead of 1,3,6 at the first deadline.
+  const int offsets[] = {64, 320, 64, 320, 320, 64};
+  const uint32_t expected[] = {1, 3, 6, 2, 4, 5};
+  for (int i = 0; i < 6; ++i) {
+    char msg[192];
+    const int len = std::snprintf(msg, sizeof(msg),
+        R"({"cmd":"deck.cuePoint","deck":0,"t":0.%d,"seq":%d,"when":%.12f})",
+        i + 1, i + 1, start + offsets[i] / rate);
+    OM_CHECK(len > 0 && len < static_cast<int>(sizeof(msg)));
+    OM_CHECK(t.cmd(msg) == CommandResult::Ok);
+  }
+  OM_CHECK(t.e->render(nullptr, 256) == 256);
+  t.e->pump();
+  OM_CHECK(trace->n == 3);
+  OM_CHECK(t.countEvents("applied") == 3);
+  OM_CHECK(std::fabs(t.state().decks[0].cue_point - 0.6) < 1e-9);
+  OM_CHECK(t.e->render(nullptr, 256) == 256);
+  t.e->pump();
+  OM_CHECK(trace->n == 6);
+  OM_CHECK(t.countEvents("applied") == 6);
+  for (int i = 0; i < 6; ++i) {
+    const uint32_t seq = expected[i];
+    OM_CHECK(trace->cmds[i].type == Cmd::DeckCuePoint);
+    OM_CHECK(trace->cmds[i].seq == seq);
+    const auto ev = t.find("applied", [seq](const json::Value& v) {
+      return v["seq"].asNumber(0) == seq;
+    });
+    OM_CHECK(!ev.isNull());
+    OM_CHECK(!ev["late"].asBool(true));
+    const double target = start + offsets[seq - 1] / rate;
+    OM_CHECK(std::fabs(ev["t"].asNumber(-1) - target) < 0.5 / rate);
+  }
+  const auto finalState = t.state();
+  OM_CHECK(std::fabs(finalState.decks[0].cue_point - 0.5) < 1e-9);
+  OM_CHECK(finalState.ack == initial.ack);
+  OM_CHECK(finalState.health.pending_full == 0);
+  OM_CHECK(finalState.health.events_lost == 0);
+  OM_CHECK(finalState.health.rt_allocs == 0 && finalState.health.rt_frees == 0);
+}
+
 OM_TEST(core_every_command_reaches_its_route_and_module) {
   auto trace = std::make_unique<ApplyTrace>();
   TestEngine t(true, [&](EngineOptions& o) {
@@ -139,6 +198,7 @@ OM_TEST(core_every_command_reaches_its_route_and_module) {
       {"deck.play", Route::Audio, R"({"cmd":"deck.play","deck":0)"},
       {"deck.pause", Route::Audio, R"({"cmd":"deck.pause","deck":0)"},
       {"deck.seek", Route::Audio, R"({"cmd":"deck.seek","deck":0,"t":1.25)"},
+      {"deck.jump", Route::Audio, R"({"cmd":"deck.jump","deck":0,"by":0.5)"},
       {"deck.cuePoint", Route::Audio, R"({"cmd":"deck.cuePoint","deck":0,"t":0.75)"},
       {"deck.tempo", Route::Audio, R"({"cmd":"deck.tempo","deck":0,"r":1.06)"},
       {"deck.key", Route::Audio, R"({"cmd":"deck.key","deck":0,"semi":-2)"},

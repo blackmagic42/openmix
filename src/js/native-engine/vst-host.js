@@ -45,7 +45,7 @@ export class NativeVstHost {
 
   get _store() { return this.engine.env.storage; }
 
-  get available() { return this._web ? this._web.available : this._available; }
+  get available() { return this.engine.status === 'native' && this._available; }
   /** The master insert slot can be used (native engine running, no fallback). */
   get masterAvailable() { return !this._web && this._available && this.engine.status === 'native'; }
   get error() { return this._web ? this._web.error : this._error; }
@@ -87,24 +87,29 @@ export class NativeVstHost {
   // ---- lifecycle -----------------------------------------------------------------
 
   async init() {
-    const outcome = await this.engine.whenSettled;
-    if (this._web || outcome === 'web') {
-      await this._toWeb(this.engine._web || this.engine._webPending);
-      return !!this.available;
+    await this.engine.whenSettled;
+    this._available = false;
+    if (this.engine.status !== 'native') {
+      this._error = this.engine.fallbackReason || 'C++ audio engine unavailable';
+      return false;
     }
-    // VST3 stays opt-in in native mode too (owner decision: Settings > VST3,
-    // off by default): main's vst-info answers reason 'disabled' while it is
-    // off, and then nothing is listed, scanned, loaded or restored. Any other
-    // reason concerns the Web engine's own host module, not the engine's.
+    // VST3 remains opt-in. The C++ engine owns every audio insert.
     const api = this.engine.env.api;
     if (api && typeof api.vstInfo === 'function') {
       let info = null;
-      try { info = await api.vstInfo(); } catch { /* no answer: the engine decides */ }
-      if (info && info.available === false && info.reason === 'disabled') {
-        this._available = false;
-        this._error = 'disabled';
+      try { info = await api.vstInfo(); } catch {
+        this._error = 'VST3 settings unavailable';
         return false;
       }
+      if (!info || (info.available === false && info.reason === 'disabled')) {
+        this._error = info ? 'disabled' : 'VST3 settings unavailable';
+        return false;
+      }
+    }
+    // The engine may have exited while the settings request was pending.
+    if (this.engine.status !== 'native' || !this.engine._link || this.engine._link.closed) {
+      this._error = this.engine.fallbackReason || 'C++ audio engine unavailable';
+      return false;
     }
     this._available = true;
     this._error = null;

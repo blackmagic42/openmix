@@ -81,81 +81,95 @@ async function session(opts = {}) {
   return { ...t, order, webLog, vstLog, vh, d0, d1 };
 }
 
-test('engine exit: kill awaited first, outputs before any sound, WSOLA before key/keylock, frozen positions, same identities', async () => {
+test('C++ host exit freezes transport immediately, preserves the mix and settles pending requests without Web Audio', async () => {
   const s = await session();
-  const { engine, clock, order, webLog, d0, d1 } = s;
+  const { engine, clock, host, order, webLog, d0, d1 } = s;
   const ctxShim = engine.ctx;
   const fx0 = engine.fx[0];
+  const originalBuffer = d0.buffer;
+  const link = engine._link;
+  host.silent = true;
+  const pending = link.request({ cmd: 'rec.status' });
+  await clock.advance(1);
   const posAtDeath = d0.currentTime();
+  const timeAtDeath = engine.engineNow();
   assert.ok(posAtDeath > 30, `playing: ${posAtDeath}`);
-  // the engine host dies
+  assert.ok(link.pending.size > 0);
   s.om.exitCb({ code: 3221225477 });
+  assert.equal(engine.status, 'failed');
   await clock.advance(100);
-  assert.equal(engine.status, 'falling-back');
-  assert.deepEqual(order, ['kill requested'], 'nothing before the host exited');
-  assert.equal(webLog.length, 0, 'no Web engine while the host may still play');
-  await clock.advance(2000);
-  assert.equal(engine.status, 'web');
-  assert.equal(order[1], 'host exited');
-  const idx = (re) => webLog.findIndex((l) => re.test(l));
-  assert.equal(idx(/^new AudioEngine/), 0);
-  assert.ok(idx(/^setSinkId h1/) > 0, 'master output');
-  assert.ok(idx(/^setPhonesDevice p1/) > idx(/^setSinkId/), 'headphones');
-  const firstPlay = idx(/\.play$/);
-  assert.ok(firstPlay > idx(/^setPhonesDevice/), 'outputs set before any playback');
-  assert.ok(idx(/^wsola ready/) >= 0 && idx(/^wsola ready/) < idx(/deck0\.setKeylock/), 'WSOLA nodes before keylock');
-  assert.match(webLog[idx(/deck0\.setKeylock/)], /wsola=true/);
-  assert.match(webLog[idx(/deck0\.setKey /)], /setKey 2 wsola=true/);
-  assert.ok(idx(/deck0\.loadTrack/) < idx(/deck0\.seek/) && idx(/deck0\.seek/) < firstPlay);
-  assert.ok(idx(/deck0\.setTempo 1\.04/) > idx(/deck0\.loadTrack/));
-  // frozen when the kill completed (step 2 after step 1: 300 ms at tempo 1.04 after the exit event),
-  // not later: the restore itself (WSOLA wait, 400 ms) does not move it
-  const seekLine = webLog[idx(/deck0\.seek/)];
-  const resumed = Number(seekLine.split(' ')[1]);
-  const expected = posAtDeath + 0.3 * 1.04;
-  assert.ok(Math.abs(resumed - expected) < 0.002, `resumed at ${resumed}, expected ${expected}`);
-  assert.ok(idx(/deck1\.play/) < 0, 'deck 1 was not playing');
-  // mixer and FX re-applied
-  assert.ok(webLog.includes('setCrossfader 0.25'));
-  assert.ok(webLog.includes('setMasterVolume 0.7'));
-  assert.ok(webLog.includes('fx0.setType reverb') && webLog.includes('fx0.setEnabled true'));
-  assert.ok(webLog.includes('updateFxSends'));
-  // identities: the same facades, now forwarding
-  const web = engine._web;
+  assert.equal(link.closed, true);
+  assert.equal(link.pending.size, 0);
+  const reply = await pending;
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /engine host exited/);
+  assert.equal(engine.isNative, false);
+  assert.equal(engine.masterPeak(), 0);
+  assert.equal(engine.phonesOk, false);
+  assert.equal(engine.recording, false);
+  assert.equal(engine.recDest, null);
+  assert.equal((await engine.startRecording()).ok, false);
+  await clock.advance(10000);
+  assert.equal(engine.status, 'failed');
+  assert.equal(engine.engineNow(), timeAtDeath);
+  assert.ok(Math.abs(d0.currentTime() - posAtDeath) < 0.000001, 'no position drift during failure');
+  assert.deepEqual(order, [], 'an exited host needs no kill request');
+  assert.deepEqual(webLog, [], 'no Web Audio initialization or playback');
+  assert.equal(engine._web, null);
   assert.equal(engine.decks[0], d0);
   assert.equal(engine.decks[1], d1);
   assert.equal(engine.ctx, ctxShim);
   assert.equal(engine.fx[0], fx0);
-  assert.equal(d0.playing, true);
-  assert.equal(d0.buffer, web.decks[0].buffer);
+  assert.equal(d0.buffer, originalBuffer);
   assert.deepEqual(d0.hotCues.slice(0, 3), [5, null, 9]);
+  assert.equal(d0.keylock, true);
+  assert.equal(d0.keyShift, 2);
+  assert.equal(d1.volume, 0.4);
+  assert.equal(d1.eq.low, -1);
+  assert.equal(d1.playing, false);
   assert.equal(fx0.type, 'reverb');
-  assert.equal(web.fxAssign[0][1], true);
+  assert.equal(fx0.enabled, true);
+  assert.equal(engine.fxAssign[0][1], true);
   assert.equal(engine.crossfader, 0.25);
-  const decoded = await ctxShim.decodeAudioData(new ArrayBuffer(4));
-  assert.equal(decoded.web, true, "Library's context shim now decodes with the Web engine");
-  assert.equal(engine.recDest.stream, 'web-stream');
+  assert.equal(engine.masterVolume, 0.7);
   assert.equal(s.fallbacks.length, 1);
   assert.match(s.fallbacks[0], /engine host exited/);
+  assert.equal(engine.nativeInfo().reason, s.fallbacks[0]);
+  assert.equal(s.events.filter((e) => e.type === 'engine-failed').length, 1);
 });
 
-test('VST: the plugin loaded when the engine died is a suspect and is skipped by the fallback restore', async () => {
+test('VST: C++ host failure preserves suspects and the next native session restores only safe plugins', async () => {
   const s = await session();
   const { engine, clock, vstLog, vh, storage } = s;
   s.om.exitCb({ code: 1 });
-  await clock.advance(3000);
-  assert.equal(engine.status, 'web');
+  await clock.advance(100);
+  assert.equal(engine.status, 'failed');
+  assert.equal(engine._web, null);
+  assert.deepEqual(s.webLog, []);
+  assert.deepEqual(vstLog, [], 'no Web VST host started');
+  assert.equal(vh.available, false);
+  assert.equal(vh.masterAvailable, false);
   const suspects = JSON.parse(storage.getItem(SUSPECTS_KEY));
   assert.deepEqual(suspects, [{ deck: 1, path: 'C:/VST3/Crashy.vst3' }]);
-  assert.ok(vstLog.includes('vst.init'));
-  assert.ok(!vstLog.some((l) => /Crashy/.test(l)), 'suspect skipped');
-  assert.ok(vstLog.includes('vst.load 2 C:/VST3/Good.vst3'), 'the others are restored');
-  assert.ok(vstLog.includes('vst.mix 2 0.5'));
-  assert.equal(vh.lastCrash, 'Crashy');
-  assert.equal(vh.slots, vh._web.slots, 'the same NativeVstHost object, forwarding');
+  const next = await makeEngine(NativeEngine, { storage: {
+    [SUSPECTS_KEY]: storage.getItem(SUSPECTS_KEY),
+    vstSlot1: storage.getItem('vstSlot1'),
+    vstSlot2: storage.getItem('vstSlot2')
+  } });
+  const restored = next.engine.createVstHost();
+  assert.equal(await drive(next.clock, restored.init()), true);
+  await drive(next.clock, restored.restore());
+  await next.clock.advance(1);
+  assert.equal(next.engine.status, 'native');
+  assert.deepEqual(next.host.cmds('vst.load').map((c) => [c.deck, c.path]), [[2, 'C:/VST3/Good.vst3']]);
+  assert.equal(restored.slots[1], null, 'suspect skipped');
+  assert.equal(restored.slots[2].mix, 0.5, 'safe plugin mix preserved');
+  assert.equal(restored.lastCrash, JSON.parse(storage.getItem('vstSlot1')).plugin.name);
+  assert.deepEqual(next.webLog, []);
+  next.engine._closeLink('test complete');
 });
 
-test('hello timeout (10 s): the UI stays usable on the mirrors meanwhile, then everything goes to the Web engine', async () => {
+test('C++ handshake timeout preserves mixer settings and rejects pending decoding explicitly', async () => {
   const clock = new FakeClock();
   const win = makeWindow();
   const om = makeOmEngine(clock, win, { neverPorts: true });
@@ -166,45 +180,61 @@ test('hello timeout (10 s): the UI stays usable on the mirrors meanwhile, then e
   engine.decks[2].setEq('mid', 0.5);
   assert.equal(engine.crossfader, 0.8, 'mirrors answer at once');
   assert.equal(engine.decks[2].volume, 0.3);
-  const decode = engine.ctx.decodeAudioData(new ArrayBuffer(4));
+  const decode = engine.ctx.decodeAudioData(new ArrayBuffer(4)).then(() => null, (err) => err);
   await clock.advance(9000);
   assert.equal(engine.status, 'connecting');
   await clock.advance(1500);
-  assert.equal(engine.status, 'web');
+  assert.equal(engine.status, 'failed');
+  assert.equal(await engine.whenSettled, 'failed');
   assert.match(t.fallbacks[0], /hello timeout/);
-  assert.ok(t.webLog.includes('setCrossfader 0.8'));
-  assert.equal(engine._web.decks[2].volume, 0.3);
-  assert.equal((await decode).web, true, 'the pending decode went to the Web engine');
-  assert.ok(om.calls.includes('kill'), 'the half-started host is killed');
+  assert.equal(engine.crossfader, 0.8);
+  assert.equal(engine.decks[2].volume, 0.3);
+  assert.equal(engine.decks[2].eq.mid, 0.5);
+  const error = await decode;
+  assert.ok(error instanceof Error, 'pending decode must settle with an explicit error');
+  assert.match(error.message, /hello timeout|unavailable|not active/i);
+  assert.equal(engine._web, null);
+  assert.deepEqual(t.webLog, []);
+  assert.equal(t.events.filter((e) => e.type === 'engine-failed').length, 1);
 });
 
-test('no native module: immediate fallback, nothing killed', async () => {
+test('missing C++ module reports the failure without starting another engine', async () => {
   const clock = new FakeClock();
   const win = makeWindow();
   const om = makeOmEngine(clock, win, { available: false });
   const t = await makeEngine(NativeEngine, { clock, win, om });
-  assert.equal(t.engine.status, 'web');
+  assert.equal(t.engine.status, 'failed');
+  assert.equal(await t.engine.whenSettled, 'failed');
   assert.match(t.fallbacks[0], /unavailable/);
   assert.ok(!om.calls.includes('kill'));
   assert.ok(!om.calls.includes('connect'));
+  assert.equal(t.engine._web, null);
+  assert.deepEqual(t.webLog, []);
+  assert.equal((await t.engine.startRecording()).ok, false);
 });
 
-test('device.open failure -> fallback; device {stalled} -> fallback', async () => {
+test('device initialization failure and unrecoverable stalls never activate Web Audio', async () => {
   const clock = new FakeClock();
   const win = makeWindow();
   const om = makeOmEngine(clock, win, { onHost: (h) => { h.deviceOpen = { ok: false, error: 'AUDCLNT_E_DEVICE_INVALIDATED' }; } });
   const t = await makeEngine(NativeEngine, { clock, win, om });
-  assert.equal(t.engine.status, 'web');
+  assert.equal(t.engine.status, 'failed');
   assert.match(t.fallbacks[0], /device\.open failed/);
+  assert.equal(t.engine._link.closed, true);
+  assert.deepEqual(t.webLog, []);
 
   const t2 = await makeEngine(NativeEngine);
   t2.host.emit({ ev: 'device', reason: 'stalled', status: {} });
   await t2.clock.advance(2000);
-  assert.equal(t2.engine.status, 'web');
+  assert.equal(t2.engine.status, 'failed');
   assert.match(t2.fallbacks[0], /stalled/);
+  assert.equal(t2.engine._link.closed, true);
+  assert.equal(t2.engine.phonesOk, false);
+  assert.equal(t2.engine.masterPeak(), 0);
+  assert.deepEqual(t2.webLog, []);
 });
 
-test('one fallback per session: later triggers are ignored', async () => {
+test('repeated failure notifications preserve the first diagnostic and never duplicate playback', async () => {
   const s = await session();
   s.om.exitCb({ code: 1 });
   s.host.emit({ ev: 'device', reason: 'stalled' });
@@ -212,27 +242,49 @@ test('one fallback per session: later triggers are ignored', async () => {
   s.om.exitCb({ code: 2 });
   await s.clock.advance(100);
   assert.equal(s.fallbacks.length, 1);
-  assert.equal(s.webLog.filter((l) => l === 'new AudioEngine').length, 1);
+  assert.match(s.fallbacks[0], /code 1\)/);
+  assert.equal(s.engine.status, 'failed');
+  assert.equal(s.engine._web, null);
+  assert.deepEqual(s.webLog, []);
+  assert.equal(s.events.filter((e) => e.type === 'engine-failed').length, 1);
 });
 
-test('VST: the engine dies WHILE a plugin is loading: that plugin stays a suspect and is not loaded by the fallback', async () => {
+test('VST: a plugin hanging during loading remains quarantined on the next C++ startup', async () => {
   const vstLog = [];
+  const plugin = { path: 'C:/VST3/Hang.vst3', uid: 'h', name: 'Hang' };
   const t = await makeEngine(NativeEngine, {
-    storage: { vstSlot0: JSON.stringify({ plugin: { path: 'C:/VST3/Hang.vst3', uid: 'h', name: 'Hang' }, mix: 1, state: null }) },
+    storage: { vstSlot0: JSON.stringify({ plugin, mix: 1, state: null }) },
     VstHost: fakeVstHostClass(vstLog)
   });
   const vh = t.engine.createVstHost();
   await drive(t.clock, vh.init());
-  t.host.silent = true;                         // the load never answers: the host hangs in the plugin
-  const p = vh.load(0, { path: 'C:/VST3/Hang.vst3', uid: 'h', name: 'Hang' });
-  await t.clock.advance(3500);                  // liveness: 3 s silence + 1 s ping
+  t.host.silent = true;
+  const pending = vh.load(0, plugin);
+  await t.clock.advance(3500);
   await t.clock.advance(1500);
-  assert.equal(t.engine.status, 'web');
-  const r = await p;
-  assert.equal(r.ok, false);
-  assert.deepEqual(JSON.parse(t.storage.getItem(SUSPECTS_KEY)), [{ deck: 0, path: 'C:/VST3/Hang.vst3' }]);
-  assert.ok(!vstLog.some((l) => /Hang/.test(l)), 'not reloaded on the Web engine');
-  assert.equal(vh.lastCrash, 'Hang');
+  assert.equal(t.engine.status, 'failed');
+  assert.equal(t.engine._web, null);
+  assert.equal(t.engine._link.closed, true);
+  assert.equal(t.engine._link.pending.size, 0);
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.deepEqual(JSON.parse(t.storage.getItem(SUSPECTS_KEY)), [{ deck: 0, path: plugin.path }]);
+  assert.deepEqual(vstLog, []);
+  assert.deepEqual(t.webLog, []);
+  const next = await makeEngine(NativeEngine, { storage: {
+    [SUSPECTS_KEY]: t.storage.getItem(SUSPECTS_KEY),
+    vstSlot0: t.storage.getItem('vstSlot0')
+  } });
+  const restored = next.engine.createVstHost();
+  assert.equal(await drive(next.clock, restored.init()), true);
+  await drive(next.clock, restored.restore());
+  await next.clock.advance(1);
+  assert.equal(next.engine.status, 'native');
+  assert.equal(next.host.cmds('vst.load').length, 0);
+  assert.equal(restored.slots[0], null);
+  assert.equal(restored.lastCrash, 'Hang');
+  assert.deepEqual(next.webLog, []);
+  next.engine._closeLink('test complete');
 });
 
 test('VST stays opt-in in native mode: vst-info "disabled" (Settings > VST3 off) = no scan, no load, no restore', async () => {
@@ -290,7 +342,7 @@ test('VST underruns(): the snapshot insert counter once it reports the plugin (S
   assert.equal(vh.underruns(0), 0);
 });
 
-test('PCM memory limit (review round, process / IPC #6): a track refused "memory" is reloaded once, then the fallback carries code "memory" for a translated reason; stems / sampler sounds refused tell app.js once', async () => {
+test('PCM memory limit (review round, process / IPC #6): a track refused "memory" is reloaded once, then only its deck is emptied and app.js told; stems / sampler sounds refused tell app.js once', async () => {
   const t = await makeEngine(NativeEngine);
   t.host.beginReply = { ok: false, error: 'memory' };
   // a sampler sound refused: one 'pcm-memory' event, not repeated within 10 s
@@ -301,14 +353,18 @@ test('PCM memory limit (review round, process / IPC #6): a track refused "memory
   assert.deepEqual(t.events.filter((e) => e.type === 'pcm-memory').map((e) => e.kind), ['sample']);
   assert.ok(t.log.lines.some((l) => /PCM memory limit reached: sample refused \(\d+ MB held by the engine\)/.test(l)));
   assert.equal(t.engine.status, 'native', 'a refused sampler sound is no reason to fall back');
-  // a track refused: reloaded once (a new pcm.begin), refused again: fallback with the code
+  // a track refused: reloaded once (a new pcm.begin), refused again: this deck is given up
   const begins0 = t.host.cmds('pcm.begin').filter((c) => c.kind === 'track').length;
-  t.engine.decks[0].loadTrack({ buffer: buf(30), bpm: 120, track: { name: 'big' } });
-  await drive(t.clock, t.engine.whenSettled);
+  const track = { name: 'big' };
+  t.engine.decks[0].loadTrack({ buffer: buf(30), bpm: 120, track });
   await t.clock.advance(3000);
   assert.equal(t.host.cmds('pcm.begin').filter((c) => c.kind === 'track').length - begins0, 2, 'sent, then reloaded once');
-  assert.equal(t.engine.status, 'web');
-  assert.equal(t.engine.fallbackCode, 'memory');
-  assert.equal(t.fallbacks.length, 1);
-  assert.deepEqual(t.fallbackCodes, ['memory'], 'onFallback(reason, code)');
+  assert.deepEqual(t.events.filter((e) => e.type === 'track-refused'),
+    [{ type: 'track-refused', deck: 0, track, error: 'memory', memory: true }]);
+  assert.equal(t.engine.decks[0].buffer, null);
+  assert.deepEqual(t.host.cmds('deck.unload').map((c) => c.deck), [0]);
+  assert.equal(t.engine.status, 'native', 'the other decks play on');
+  assert.equal(t.engine._link.closed, false);
+  assert.equal(t.fallbacks.length, 0);
+  assert.deepEqual(t.webLog, [], 'no Web Audio engine after a PCM memory refusal');
 });

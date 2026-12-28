@@ -87,19 +87,33 @@ test('jank during the ping wait does not count either', async () => {
   assert.deepEqual(dead, [], 'a busy renderer cannot tell');
 });
 
-test('the facade falls back when the host goes silent (no state, no hb, no pong)', async () => {
+test('an unresponsive C++ host freezes transport and reports failure without Web Audio', async () => {
   const t = await makeEngine(NativeEngine);
-  t.host.silent = true;          // hung host: nothing comes back
+  const link = t.engine._link;
+  t.host.silent = true;
+  const pending = link.request({ cmd: 'rec.status' });
   await run(t.clock, 3000);
   assert.equal(t.engine.status, 'native');
   await run(t.clock, 1200);
   await t.clock.advance(100);
-  assert.equal(t.engine.status, 'web');
+  assert.equal(t.engine.status, 'failed');
+  assert.equal(t.engine.isNative, false);
   assert.match(t.fallbacks[0], /not responding/);
-  assert.equal(t.om.calls.filter((c) => c === 'kill').length, 1, 'the host is killed');
+  assert.equal(link.closed, true);
+  assert.equal(link.pending.size, 0);
+  assert.equal((await pending).ok, false);
+  assert.equal(t.engine._web, null);
+  assert.deepEqual(t.webLog, []);
+  assert.equal(t.engine.masterPeak(), 0);
+  const frozen = t.engine.engineNow();
+  await run(t.clock, 10000);
+  assert.equal(t.engine.engineNow(), frozen);
+  assert.equal(t.fallbacks.length, 1);
+  assert.equal(t.events.filter((e) => e.type === 'engine-failed').length, 1);
+  assert.deepEqual(t.webLog, []);
 });
 
-test('a busy renderer with a live host never falls back', async () => {
+test('a busy renderer with a live C++ host never reports a false failure', async () => {
   const t = await makeEngine(NativeEngine);
   for (let k = 0; k < 100; k++) {
     if (k % 3 === 0) t.host.hb();

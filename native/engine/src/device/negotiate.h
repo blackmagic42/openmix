@@ -103,14 +103,14 @@ class IAudioClientOps {
 struct NegotiateRequest {
   OutputMode mode = OutputMode::Shared;
   int periodFrames = 0;      // override (0 = policy)
-  double minPeriodMs = 5.0;  // low-latency floor
+  double minPeriodMs = DeviceConfig::kDefaultMinPeriodMs;
   int sampleRate = 0;        // exclusive: requested rate (0 = mix rate)
   bool raw = false;
   static NegotiateRequest from(const DeviceConfig& c) noexcept {
     NegotiateRequest r;
     r.mode = c.mode;
     r.periodFrames = c.periodFrames;
-    r.minPeriodMs = c.minPeriodMs > 0 ? c.minPeriodMs : 5.0;
+    if (c.minPeriodMs > 0) r.minPeriodMs = c.minPeriodMs;
     r.sampleRate = c.sampleRate;
     r.raw = c.raw;
     return r;

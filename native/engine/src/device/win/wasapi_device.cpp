@@ -596,10 +596,24 @@ class WasapiDevice final : public AudioDevice {
     std::unique_lock<std::mutex> lk(ctlM_);
     if (closing_.load() || !opened_ || !started_ || lost_.load()) return;
     const OutputMode mode = neg_.mode == DeviceMode::Exclusive ? OutputMode::Exclusive : OutputMode::SharedLowLatency;
+    const DeviceMode previousMode = neg_.mode;
+    const int previousPeriod = neg_.periodFrames;
     stopLocked();
+    // Discard requests posted by the previous render thread while it was stopping.
+    stepRequest_.store(0, std::memory_order_relaxed);
+    if (lost_.load()) return;
     releaseStreamLocked();
     std::string err;
-    if (!openStreamLocked(mode, periodFrames, &err) || !startLocked(&err)) {
+    const bool reopened = openStreamLocked(mode, periodFrames, &err);
+    const bool advanced = reopened && neg_.periodFrames > previousPeriod;
+    if (reopened) {
+      // Publish the new policy before startLocked launches the render thread.
+      // A locked period or a fallback must not cause repeated stream restarts.
+      const bool adaptive = advanced && neg_.mode == previousMode;
+      stepper_.reset(neg_.periodFrames, adaptive ? origStep_ : 0,
+                     std::min(origMax_, neg_.maxStepFrames));
+    }
+    if (!reopened || !startLocked(&err)) {
       lost_ = true;
       lk.unlock();
       DeviceEventInfo ev;
@@ -608,8 +622,7 @@ class WasapiDevice final : public AudioDevice {
       emit(ev);
       return;
     }
-    stepper_.reset(neg_.periodFrames, origStep_, origMax_);
-    periodSteps_.fetch_add(1, std::memory_order_relaxed);
+    if (advanced) periodSteps_.fetch_add(1, std::memory_order_relaxed);
     const int p = neg_.periodFrames;
     lk.unlock();
     DeviceEventInfo ev;

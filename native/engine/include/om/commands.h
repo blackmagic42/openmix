@@ -81,6 +81,7 @@ enum class Cmd : uint16_t {
   DeckPlay,        // deck.play
   DeckPause,       // deck.pause
   DeckSeek,        // deck.seek
+  DeckJump,        // deck.jump      (from what is playing when it applies: no time is lost)
   DeckCuePoint,    // deck.cuePoint  (deck.cuePoint = t)
   DeckTempo,       // deck.tempo
   DeckKey,         // deck.key
@@ -145,9 +146,10 @@ struct RtCommand {
   EngineTime when = 0;   // apply at this engine time, sample-exact (0 = next block)
   union Payload {
     struct { double t; } seek;                       // DeckSeek, DeckCuePoint (heard position, s)
-    struct { double r; } tempo;                      // DeckTempo
+    struct { double r; uint8_t nudge; } tempo;       // DeckTempo (nudge: a hand on this deck, the followers stay)
+    struct { double by; } jump;                      // DeckJump (track seconds)
     struct { int32_t semi; } key;                    // DeckKey
-    struct { uint8_t on; } flag;                     // DeckKeylock, DeckPfl, ColorEnabled, SyncJogHold, SyncArm, SyncPrecision, KeylockPrecision, DeckStemsOn, SeqPlay
+    struct { uint8_t on; } flag;                     // DeckKeylock, DeckPfl, ColorEnabled, SyncJogHold, SyncArm, SyncReanchor (exact), SyncPrecision, KeylockPrecision, DeckStemsOn, SeqPlay
     struct { double start, end; } loop;              // DeckLoop (track seconds)
     struct { double beats; } loopBeats;              // DeckLoopBeats (NaN = null)
     struct { double beats, mix; uint8_t immediate; } roll;  // DeckRoll, DeckRollMix, DeckRollStop, DeckPadRoll (beats <= 0 = null)

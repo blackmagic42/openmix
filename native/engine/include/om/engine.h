@@ -164,6 +164,14 @@ bool parsePolicy(std::string_view json, EnginePolicy& out, std::string* err);
 // after normalization (no "..", no device or UNC prefix).
 bool policyAllowsVst(const EnginePolicy& p, const std::string& path);
 
+// Arrays computed while a file loads (Engine::loadFile), each given once: the
+// two zoom levels of the waveform and the colour bands (400 points per second).
+enum class TrackArray : uint8_t { Top = 0, Bottom, FineTop, FineBottom, Low, Mid, High, Count };
+struct TrackArrayData {
+  std::vector<float> f32;  // every array but the fine envelope
+  std::vector<int8_t> s8;  // FineTop, FineBottom
+};
+
 enum class CommandResult : uint8_t {
   Ok = 0,
   Invalid,  // malformed JSON or an invalid command: nothing applied
@@ -225,6 +233,17 @@ class Engine {
   PcmError pcmWrite(uint32_t loadId, int64_t offsetFrames, int frames, int channels, const float* planar);
   PcmError pcmEnd(uint32_t loadId);
   void pcmAbort(uint32_t loadId);
+
+  // Loads a track from its file on a worker thread: PCM stream, waveform,
+  // colour bands, beat grid and key from one decode; or the separated stems
+  // of a loaded track from their four files (src/core/track_loader.h
+  // describes the requests and the events). Only queues the load. TRUSTED:
+  // the paths come from main through the engine host, never from the ctl port
+  // (SPEC.md §15.6).
+  bool loadFile(std::string_view json, std::string* err);
+  // Moves out one array of a loaded file, once its "file.wave" event came;
+  // false when there is none (or it was given already).
+  bool takeTrackArray(uint32_t loadId, TrackArray which, TrackArrayData& out);
 
   // Latest snapshot published by the audio thread (lock-free copy).
   bool readState(om_state& out);

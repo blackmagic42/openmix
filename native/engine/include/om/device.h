@@ -81,7 +81,10 @@ struct DeviceConfig {
   bool followDefault = false;
   OutputMode mode = OutputMode::Shared;
   int periodFrames = 0;        // 0 = policy: shared default / low-latency >= minPeriodMs / exclusive smallest stable
-  double minPeriodMs = 5.0;    // low-latency shared: smallest multiple of the fundamental period >= this
+  // Target 128 frames at 48 kHz, preserving the time budget at other rates.
+  // Automatic negotiation rounds up to a supported period and allows glitch recovery.
+  static constexpr double kDefaultMinPeriodMs = 1000.0 * 128.0 / 48000.0;
+  double minPeriodMs = kDefaultMinPeriodMs;
   int sampleRate = 0;          // exclusive only (0 = mix-format rate)
   bool raw = false;            // AUDCLNT_STREAMOPTIONS_RAW when supported (bypass Windows enhancements)
 };
@@ -332,6 +335,10 @@ void demoteAudioThread(void* handle);
 // the core's control thread and the recorder's writer (SPEC.md §3.1).
 // Windows: THREAD_PRIORITY_ABOVE_NORMAL; no-op in the portable build.
 void raiseServiceThreadPriority() noexcept;
+// The calling worker thread (track loader): normal priority while a deck
+// waits for its audio, below normal for the analysis nobody waits for.
+// No-op in the portable build.
+void setWorkerThreadBackground(bool background) noexcept;
 // Disables execution-speed power throttling (EcoQoS) for the whole process
 // (and keeps timer-resolution requests honoured while throttled); the
 // control thread calls it at start and every 10 s.

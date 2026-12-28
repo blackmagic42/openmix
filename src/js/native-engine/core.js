@@ -15,6 +15,7 @@ import { makeEnv, clamp, withTimeout, failure } from './env.js';
 import { ClockSync } from './clock.js';
 import { EngineLink } from './link.js';
 import { PcmScheduler, headroomFromPeaks, DEFAULT_CHUNK_FRAMES } from './pcm.js';
+import { TrackFiles } from './track-file.js';
 import { LivenessMonitor } from './liveness.js';
 import { NativeDeck, Gate, STEMS } from './deck.js';
 import { NativeFxUnit, engineFxType, COLOR_TYPES } from './fx.js';
@@ -39,6 +40,8 @@ export const PING_TIMEOUT_MS = 500;
 const P = AudioEngine.prototype;
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const idx = (v) => (isNum(v) && v >= 0 ? v : null);
+/** A buffer an engine can still be given: an AudioBuffer, or files the engine reads itself. */
+const hasSamples = (b) => !!b && (!!b.file || typeof b.copyFromChannel === 'function');
 
 /**
  * app.js's engine: localStorage.audioEngine 'web' (default) -> new AudioEngine()
@@ -68,13 +71,8 @@ export async function rememberOutputDevices(envOver) {
 }
 
 export function createAudioEngine(opts = {}) {
-  const env = makeEnv(opts.env);
-  const pref = opts.engine || env.storage.get(ENGINE_KEY) || 'web';
-  if (pref !== 'native' && pref !== 'native-exclusive') {
-    const Ctor = env.AudioEngine || AudioEngine;
-    return new Ctor();
-  }
-  return new NativeEngine({ ...opts, mode: pref === 'native-exclusive' ? 'exclusive' : 'lowlatency' });
+  // Always start the C++ engine, independently of legacy engine preferences.
+  return new NativeEngine(opts);
 }
 
 export class NativeEngine {
@@ -145,6 +143,7 @@ export class NativeEngine {
       whenDone: (s) => this._onPcmDone(s),
       whenFailed: (s, err) => this._onPcmFail(s, err)
     });
+    this.files = new TrackFiles(this);
     this.sampler = new SamplerBank(this);
     this.seq = new NativeSequencer(this);   // the Studio's sequencer: sampler sounds and the synth (SPEC.md §10.10)
     this.shadow = new ShadowDecoder(this);
@@ -193,7 +192,87 @@ export class NativeEngine {
     });
   }
 
-  async _connect() {
+  // Only an exit notification can initiate recovery. A stalled host may still
+  // own the device and play audio, so a watchdog timeout alone is insufficient.
+  _recoverAfterExit() {
+    if (!this.everNative || this._recoveryUsed || this.fallbackCode === 'memory') return;
+    if (this.status !== 'failed' || !this._fallbackP) return;
+    this._recoveryUsed = true;
+    const cleanup = this._fallbackP;
+    this._connectP = cleanup.then(() => {
+      if (this.status !== 'failed' || this._fallbackP !== cleanup) return this.status;
+      return this._connect(true);
+    });
+  }
+
+  _prepareRecovery() {
+    this._fallbackP = null;
+    this.status = 'connecting';
+    this.whenSettled = new Promise((resolve) => { this._settle = resolve; });
+    this._portsP = this._listenPorts();
+    this.clock = new ClockSync();
+    this._epoch = null;
+    this._ack = 0;
+    this._lastState = null;
+    this._device = null;
+    this._deviceStatus = null;
+    this._rateKnown = false;
+    this._phonesSet = false;
+    this._phonesOk = false;
+    this._pcmBytes = 0;
+    this._leadEst = 0.03;
+    this._masterGate = new Gate();
+    this._autoMasterIdx = null;
+    this.pcm = new PcmScheduler({
+      env: this.env,
+      whenDone: (s) => this._onPcmDone(s),
+      whenFailed: (s, err) => this._onPcmFail(s, err)
+    });
+    this._emit({ type: 'engine-recovering' });
+  }
+
+  // Keep the old clock frozen until the replacement device is ready. Read the
+  // mirrors now so a pause, seek or track change during recovery takes priority.
+  _rebaseTransport() {
+    const now = this.clock.engineTime(this.env.now() / 1000);
+    const unavailable = [];
+    for (const d of this.decks) {
+      const pos = d.currentTime();
+      for (const key of Object.keys(d._gates)) d._gates[key] = new Gate();
+      d._stream = null;
+      d._stemStreams = null;
+      d._loadId = 0;
+      d._reloads = 0;
+      d._gridDirty = false;
+      d._endedSeen = null;
+      d._lastEndedT = null;
+      d._peak = 0;
+      d._scrubbing = false;
+      d._spinning = false;
+      d._rollingEngine = false;
+      d._roll = null;
+      const hasStems = ['vocals', 'drums', 'bass'].every((k) => hasSamples(d._stems?.[k]));
+      // The replacement host has no attached stems after deck.load. Even at
+      // unity gain, an early deck.stemsOn would be ignored by the C++ deck.
+      // Preserve the activation intent separately from the native state.
+      // Preloaded, inactive stems must remain inactive.
+      d._stemRecoveryPending = !!(d._stemRecoveryPending || d._stemsOn);
+      d._stemsOn = false;
+      if (d._stemRecoveryPending) {
+        // _handoffStems restores the gains after all three PCM transfers.
+        // Only a matching audio snapshot unlocks a fresh manual PLAY.
+        d._playing = false;
+        unavailable.push({ deck: d.id, pending: hasStems });
+      }
+      if (!hasStems) d._stems = null;
+      if (d._playing && d._buffer) d._model.jumpMoving(pos, now, d._tempo);
+      else d._model.jumpStopped(pos, now);
+    }
+    this._frozenNow = null;
+    return unavailable;
+  }
+
+  async _connect(recovering = false) {
     const env = this.env;
     const om = env.omEngine;
     let connected = false;
@@ -202,41 +281,83 @@ export class NativeEngine {
       const info = await withTimeout(env, Promise.resolve(typeof om.info === 'function' ? om.info() : { available: true }),
         HELLO_TIMEOUT_MS, 'unavailable (no answer)');
       if (!info || !info.available) throw failure('unavailable', info && info.reason);
-      if (typeof om.onExit === 'function') om.onExit((d) => this._onExit(d));
+      if (recovering) {
+        // Require an explicit confirmation from the main process. One bounded
+        // attempt prevents a crash loop and protects against duplicate exits.
+        if (info.running !== false || this.status !== 'failed') return this.status;
+        this._prepareRecovery();
+      } else if (typeof om.onExit === 'function') {
+        om.onExit((d) => {
+          this._onExit(d);
+          this._recoverAfterExit();
+        });
+      }
       const deadline = env.now() + HELLO_TIMEOUT_MS;
       const left = () => Math.max(1, deadline - env.now());
       connected = true;
       const conn = await withTimeout(env, Promise.resolve(om.connect()), left(), 'hello timeout');
       if (conn && conn.ok === false) throw failure('engine host failed to start', conn.error);
+      if (this.status !== 'connecting') return this.status;
       const [ctl, pcm] = await withTimeout(env, this._portsP, left(), 'hello timeout');
-      this._link = new EngineLink({
+      if (this.status !== 'connecting') {
+        ctl.close();
+        pcm.close();
+        return this.status;
+      }
+      const link = new EngineLink({
         env, ctl, pcm,
         engineNow: () => this.engineNow(),
-        onEvent: (d) => this._onCtl(d),
-        onPcm: (m) => this.pcm.onAck(m)
+        onEvent: (d) => { if (this._link === link && !link.closed) this._onCtl(d); },
+        onPcm: (m) => {
+          if (this._link !== link || link.closed) return;
+          if (m && m.array) this.files.onArray(m);
+          else this.pcm.onAck(m);
+        }
       });
-      this.pcm.link = this._link;
+      this._link = link;
+      this.pcm.link = link;
       const hello = await withTimeout(env,
-        this._link.request({ cmd: 'hello', protocol: PROTOCOL, client: 'openmix-renderer', reset: true }), left(), 'hello timeout');
+        link.request({ cmd: 'hello', protocol: PROTOCOL, client: 'openmix-renderer', reset: true }), left(), 'hello timeout');
       if (!hello.ok) throw failure('hello refused', hello.error);
       if (isNum(hello.protocol) && hello.protocol !== PROTOCOL) throw failure('protocol mismatch', `engine ${hello.protocol}, proxy ${PROTOCOL}`);
+      if (this.status !== 'connecting' || link.closed) return this.status;
       this._helloInfo = hello;
-      this._epoch = hello.epoch;
       this._ack = 0;
       const cf = isNum(hello.chunkFrames) && hello.chunkFrames > 0 ? hello.chunkFrames : DEFAULT_CHUNK_FRAMES;
       this.pcm.chunkFrames = cf;
       if (isNum(hello.sampleRate) && hello.sampleRate > 0) this._deviceRate = hello.sampleRate;
       await this._pings(CONNECT_PINGS);
-      await this._finishOrphanRecording(left);
+      if (this.status !== 'connecting' || link.closed) return this.status;
+      if (recovering && this.clock.rtt == null) throw failure('clock synchronization failed');
+      if (!recovering) await this._finishOrphanRecording(left);
+      if (this.status !== 'connecting' || link.closed) return this.status;
       const open = await withTimeout(env, this._openSavedDevice(), DEVICE_OPEN_TIMEOUT_MS, 'device.open timeout');
       if (!open || !open.ok) throw failure('device.open failed', open && open.error);
+      if (this.status !== 'connecting' || link.closed || this._link !== link) return this.status;
       this._applyDeviceStatus(open.status);
       this._rateKnown = true;
-      if (this.status !== 'connecting') return this.status;   // fell back meanwhile (engine exit...)
+      const unavailable = recovering ? this._rebaseTransport() : [];
+      this._epoch = hello.epoch;
+      this.fallbackReason = null;
+      this.fallbackCode = null;
       this.status = 'native';
       this.everNative = true;
       this._startTimers();
       this._resync();
+      if (recovering) {
+        for (const d of this.decks) {
+          if (!d._stemsOn || !d._stems) continue;
+          for (const stem of STEMS) {
+            const v = d.stemGains[stem].gain.value;
+            if (v !== 1) this._send({ cmd: 'deck.stemGain', deck: d.id, stem, v, tau: 0.01 });
+          }
+        }
+        if (this._phonesId) {
+          this.setPhonesDevice(this._phonesId).catch((e) => env.log.warn?.('[engine] headphone recovery:', e));
+        }
+        for (const item of unavailable) this._emit({ type: 'stems-unavailable', ...item });
+        this._emit({ type: 'engine-recovered', pausedDecks: unavailable.map((x) => x.deck) });
+      }
       this._settle('native');
       this.sampler.onReady();
       this.seq.onReady();
@@ -247,7 +368,7 @@ export class NativeEngine {
     } catch (e) {
       const reason = e && e.reason ? e.reason : String((e && e.message) || e);
       await this._fallback(reason, { kill: connected });
-      return 'web';
+      return this.status;
     }
   }
 
@@ -299,6 +420,7 @@ export class NativeEngine {
     this._timers.length = 0;
     if (this._liveness) this._liveness.stop();
     this.pcm.stopAll();
+    this.files.stop();
     if (this._link) this._link.close(reason);
     for (const [, r] of this._pingWaiters) r();
     this._pingWaiters.clear();
@@ -306,47 +428,42 @@ export class NativeEngine {
 
   // ---- fallback --------------------------------------------------------------------
 
+  /** C++ is the only playback engine. Preserve the mirrors and report failures once. */
   _fallback(reason, opts = {}) {
     if (this._fallbackP) return this._fallbackP;
-    this.status = 'falling-back';
+    this._frozenNow = this.engineNow();
+    this.status = 'failed';
     this.fallbackReason = reason;
     this.fallbackCode = opts.code || null;
-    this._fallbackP = (async () => {
-      try {
-        await runFallback(this, reason, { kill: opts.kill !== false, suspects: !!opts.suspects });
-      } catch (e) {
-        this.env.log.error?.('[engine] fallback failed:', e);
-        try {
-          if (!this._web && this._webPending) this._attachWeb(this._webPending);
-        } catch (e2) {
-          this.env.log.error?.('[engine] fallback attach failed:', e2);
+    this._masterPeak = 0;
+    this._phonesOk = false;
+    const rec = this._rec;
+    // Keep the interrupted WAV accessible even if reconnecting fails again.
+    // Only a new recording with a known path can replace the previous one.
+    this._interruptedRecordingPath = rec?.path || this._interruptedRecordingPath || '';
+    this._rec = null;
+    this._fallbackP = Promise.resolve().then(() => {
+      if (opts.suspects) {
+        for (const host of this._vstHosts) {
+          try { host.markLoadedSuspects(); } catch (e) { this.env.log.warn?.('[engine] VST diagnostics:', e); }
         }
       }
-      this.status = 'web';
-      this._settle('web');
+      try { this._closeLink(reason); } catch (e) { this.env.log.error?.('[engine] connection cleanup:', e); }
+      this.env.log.error?.(`[engine] C++ audio unavailable: ${reason}`);
+      this._settle('failed');
+      if (rec) this._emit({ type: 'rec.status', active: false, error: reason, path: rec.path });
+      this._emit({ type: 'engine-failed', reason, code: this.fallbackCode });
       if (typeof this.onFallback === 'function') {
         try { this.onFallback(reason, this.fallbackCode); } catch (e) { this.env.log.error?.(e); }
       }
-      return 'web';
-    })();
+      return 'failed';
+    });
     return this._fallbackP;
   }
 
-  /** From now on every facade forwards to the Web engine. */
-  _attachWeb(web) {
-    this._web = web;
-    this._webPending = null;
-    this.decks.forEach((d, i) => { d._web = web.decks[i]; });
-    this.fx.forEach((u, k) => { u._web = web.fx[k]; });
-    this.padFx.forEach((p, i) => { if (p && web.padFx[i]) p._web = web.padFx[i]; });
-    if (this._masterFx && web.masterFx) this._masterFx._web = web.masterFx;
-    this.status = 'web';
-  }
-
   _onExit(d) {
-    if (this.status === 'web' || this.status === 'falling-back') return;
+    if (this.status === 'failed') return;
     const code = d && d.code != null ? d.code : '?';
-    // kill anyway (SPEC.md §17.6 step 1): main resolves at once when the process is already gone
     this._fallback(`engine host exited (code ${code})`, { suspects: this.status === 'native' });
   }
 
@@ -365,7 +482,14 @@ export class NativeEngine {
       case 'clock.pong': this._onPong(ev); break;
       case 'applied': this._onApplied(ev); break;
       case 'pcm.done': this.pcm.onDone(ev.loadId); break;
-      case 'pcm.error': this.pcm.onError(ev.loadId, ev.error); break;
+      case 'pcm.error':
+        if (ev.error === 'outOfMemory') ev.error = 'memory'; // (what pcm.begin answers)
+        this.files.onError(ev);
+        this.pcm.onError(ev.loadId, ev.error);
+        break;
+      case 'file.open': this.files.onOpen(ev); break;
+      case 'file.wave': this.files.onWave(ev); break;
+      case 'file.done': this.files.onDone(ev); break;
       case 'deck.ended': {
         const d = this.decks[ev.deck];
         if (d && d._buffer && !d._web) d._ended(isNum(ev.t) ? ev.t : null, this.engineNow());
@@ -414,14 +538,38 @@ export class NativeEngine {
     if (this._web || this.status === 'falling-back' || !s || s.epoch !== this._epoch) return;
     if (this._liveness) this._liveness.heard();
     const now = this.engineNow();
-    if (isNum(s.ack) && s.ack > this._ack) this._ack = s.ack;
+    if (Number.isSafeInteger(s.ack) && s.ack >= this._ack) {
+      this._ack = s.ack;
+      this._link?.onAck(s.ack);
+    }
     if (isNum(s.t)) {
       const lead = s.t - now;
       if (lead > -0.25 && lead < 1) this._leadEst = this._leadEst * 0.8 + Math.max(0, lead) * 0.2;
     }
     this._lastState = s;
     const ack = this._ack;
-    if (Array.isArray(s.decks)) s.decks.forEach((ds, i) => { if (this.decks[i]) this.decks[i]._adopt(ds, s, ack, now); });
+    if (Array.isArray(s.decks)) s.decks.forEach((ds, i) => {
+      const deck = this.decks[i];
+      if (!deck || !ds) return;
+      if (deck._stemRecoveryPending && ds.playing) return;
+      deck._adopt(ds, s, ack, now);
+      // Only a snapshot from the current audio thread can confirm restoration.
+      // Never use the cumulative proxy ack to validate an older snapshot.
+      const recovery = deck._stemStreams?.recovery;
+      if (!deck._stemRecoveryPending || !recovery || this.status !== 'native') return;
+      if (s.epoch !== recovery.epoch || ds.loadId !== recovery.loadId ||
+          deck._loadId !== recovery.loadId || !Number.isSafeInteger(s.ack) ||
+          s.ack < recovery.seq || ds.stemsReady !== true || ds.stemsOn !== true ||
+          ds.playing !== false || ds.armed === true || !Array.isArray(ds.stemGains) ||
+          ds.stemGains.length !== STEMS.length) return;
+      const confirmed = STEMS.every((stem, index) => {
+        const target = recovery.gains[index];
+        const actual = ds.stemGains[index];
+        return isNum(actual) && isNum(target) && deck.stemGains[stem].gain.value === target &&
+          (target === 0 ? actual === 0 : Math.abs(actual - target) <= 1e-6);
+      });
+      if (confirmed) recovery.confirm();
+    });
     if (s.sync) {
       for (const d of this.decks) d._adoptSync(s.sync, ack, now);
       if (this._masterGate.open(ack, now)) this._masterIdx = idx(s.sync.masterIdx);
@@ -596,23 +744,30 @@ export class NativeEngine {
   _loadDeck(deck) {
     if (this.status !== 'native' || !this._link) return;
     const b = deck._buffer;
-    if (!b || typeof b.copyFromChannel !== 'function') return;
-    const { headroom, peak } = b.numberOfChannels > 2 ? { headroom: 0, peak: 0 } : headroomFromPeaks(deck._peaks);
-    const format = deck._track && Number(deck._track.bitsPerSample) > 16 ? 'f32' : 's16';
-    const s = this.pcm.start({
-      kind: 'track', buffer: b, format, headroom, peak, owner: deck,
-      priority: () => deck._pcmPriority(), focusSec: Math.max(0, deck.currentTime())
-    });
+    if (!hasSamples(b)) return;
+    const s = b.file ? b.file.attach(deck) : this._handoffTrack(deck, b);
     deck._stream = s;
     deck._loadId = s.loadId;
     deck._endedSeen = null;
     deck._sentBeats = deck._beats;
     const cmd = { cmd: 'deck.load', deck: deck.id, loadId: s.loadId, grid: deck._gridPayload() };
     this._link.request(cmd).then((r) => {
-      if (!r.ok && deck._stream === s && s.active) this._onPcmFail(s, `deck.load: ${r.error || 'failed'}`);
+      // (a stream the engine fills by itself may have ended before this reply)
+      if (r.ok || this.status !== 'native' || deck._stream !== s || !(s.active || s.file)) return;
+      this._reloadTrack(deck, s, `deck.load: ${r.error || 'failed'}`);
     });
     const now = this.engineNow();
     for (const g of Object.values(deck._gates)) g.mark(cmd.seq, false, now);
+  }
+
+  /** A track decoded by Chromium: its samples are copied to the engine. */
+  _handoffTrack(deck, b) {
+    const { headroom, peak } = b.numberOfChannels > 2 ? { headroom: 0, peak: 0 } : headroomFromPeaks(deck._peaks);
+    const format = deck._track && Number(deck._track.bitsPerSample) > 16 ? 'f32' : 's16';
+    return this.pcm.start({
+      kind: 'track', buffer: b, format, headroom, peak, owner: deck,
+      priority: () => deck._pcmPriority(), focusSec: Math.max(0, deck.currentTime())
+    });
   }
 
   /** After a (re)load of a deck whose state is not the load defaults: tempo, key, loop, position, play. */
@@ -635,7 +790,11 @@ export class NativeEngine {
   }
 
   _dropDeckPcm(deck) {
-    if (deck._stream && deck._stream.active) this.pcm.abort(deck._stream);
+    const s = deck._stream;
+    if (s && !s.complete) {
+      this.pcm.abort(s);
+      if (s.file) s.file.release();
+    }
     deck._stream = null;
     deck._loadId = 0;
     this._dropStems(deck);
@@ -643,38 +802,115 @@ export class NativeEngine {
 
   _dropStems(deck) {
     const ss = deck._stemStreams;
-    if (ss) for (const k of ['vocals', 'drums', 'bass']) if (ss[k] && ss[k].active) this.pcm.abort(ss[k]);
+    if (!ss) return;
+    // Invalidate callbacks before aborting any outstanding PCM transfers.
     deck._stemStreams = null;
+    if (ss.recovery) {
+      this.env.clearTimeout(ss.recovery.timer);
+      ss.recovery = null;
+    }
+    for (const k of ['vocals', 'drums', 'bass']) {
+      if (ss[k]?.active) this.pcm.abort(ss[k]);
+    }
   }
 
   _handoffStems(deck) {
-    if (this.status !== 'native' || !this._link || !deck._loadId) return;
+    if (this.status !== 'native' || !this._link || this._link.closed || !deck._loadId) return;
     const st = deck._stems;
-    const real = (b) => b && typeof b.copyFromChannel === 'function';
-    if (!st || !real(st.vocals) || !real(st.drums) || !real(st.bass)) return;
+    if (!st || !hasSamples(st.vocals) || !hasSamples(st.drums) || !hasSamples(st.bass)) return;
     const pos = Math.max(0, deck.currentTime());
     const mk = (b) => this.pcm.start({
       kind: 'stem', buffer: b, format: 's16', headroom: 0, peak: 0, owner: deck,
-      priority: () => (deck._stemsOn ? 0.5 : 2), focusSec: pos
+      // Prioritize recovery over background preparation. Playing tracks stay first.
+      priority: () => (deck._stemsOn || deck._stemRecoveryPending ? 0.5 : 2), focusSec: pos
     });
-    const streams = { vocals: mk(st.vocals), drums: mk(st.drums), bass: mk(st.bass) };
+    const { file } = st.vocals;
+    const streams = file ? file.attach(deck) : { vocals: mk(st.vocals), drums: mk(st.drums), bass: mk(st.bass) };
     deck._stemStreams = streams;
-    this._link.request({
+    const sourceLink = this._link;
+    const sourceLoadId = deck._loadId;
+    const accepted = sourceLink.request({
       cmd: 'deck.stems', deck: deck.id, vocals: streams.vocals.loadId, drums: streams.drums.loadId, bass: streams.bass.loadId
     }).then((r) => {
-      if (!r.ok) this.env.log.warn?.(`[engine] stems deck ${deck.id + 1}: ${r.error || 'refused'}`);
-    });
-    Promise.all([streams.vocals.whenDone, streams.drums.whenDone, streams.bass.whenDone]).then((states) => {
-      if (deck._stemStreams !== streams || deck._stems !== st || deck._web) return;
-      if (!states.every((x) => x === 'done')) return;
-      // RAM (§17.8): the engine holds them now; the renderer keeps stubs (rebuilt on fallback)
-      for (const k of ['vocals', 'drums', 'bass']) {
-        const b = st[k];
-        if (b && typeof b.getChannelData === 'function') {
-          st[k] = { length: b.length, duration: b.duration, sampleRate: b.sampleRate, numberOfChannels: b.numberOfChannels };
+      if (!r.ok && file) for (const k of ['vocals', 'drums', 'bass']) this.files.drop(streams[k]);
+      if (!r.ok && deck._stemStreams === streams && deck._stems === st &&
+          deck._loadId === sourceLoadId && this._link === sourceLink) {
+        this.env.log.warn?.(`[engine] stems deck ${deck.id + 1}: ${r.error || 'refused'}`);
+        this._dropStems(deck);
+        if (deck._stemRecoveryPending && this.status === 'native' && !sourceLink.closed) {
+          // Keep the original buffers and gain targets for a manual retry.
+          deck._stemsOn = false;
+          deck._playing = false;
+          this._emit({ type: 'stems-unavailable', deck: deck.id, pending: false, error: r.error || 'refused' });
         }
       }
-      this._logRam(`stems deck ${deck.id + 1}`);
+      return r.ok;
+    });
+    Promise.all([accepted, streams.vocals.whenDone, streams.drums.whenDone, streams.bass.whenDone]).then(([ok, ...states]) => {
+      if (!ok || deck._stemStreams !== streams || deck._stems !== st || deck._web) return;
+      if (!states.every((x) => x === 'done')) return;
+      if (this.status !== 'native' || !this._link || this._link.closed) return;
+      const restoring = !!deck._stemRecoveryPending;
+      const link = this._link;
+      const epoch = this._epoch;
+      const loadId = deck._loadId;
+      const current = () => this.status === 'native' && this._link === link && !link.closed &&
+        this._epoch === epoch && deck._loadId === loadId && deck._stemStreams === streams &&
+        deck._stems === st && !deck._web;
+
+      const release = () => {
+        if (!current() || restoring !== !!deck._stemRecoveryPending) return;
+        // Normal transfers finish after the three PCM acknowledgements.
+        // Recovery additionally requires confirmation from the audio thread.
+        for (const k of ['vocals', 'drums', 'bass']) {
+          const b = st[k];
+          if (b && typeof b.getChannelData === 'function') {
+            st[k] = { length: b.length, duration: b.duration, sampleRate: b.sampleRate, numberOfChannels: b.numberOfChannels };
+          }
+        }
+        deck._stemStreams = null;
+        if (restoring) {
+          deck._stemsOn = true;
+          deck._stemRecoveryPending = false;
+          this._emit({ type: 'stems-restored', deck: deck.id });
+        }
+        this._logRam(`stems deck ${deck.id + 1}`);
+      };
+      if (!restoring) return release();
+
+      // setStemsOn resets every gain to unity in C++. Apply the saved gains
+      // immediately afterwards, with no ramp, while transport remains locked.
+      deck._stemsOn = false;
+      const gains = STEMS.map((stem) => deck.stemGains[stem].gain.value);
+      const failed = () => {
+        if (!current() || !deck._stemRecoveryPending) return;
+        // Retain the original PCM and gain values for an explicit retry.
+        streams.recovery = null;
+        deck._stemStreams = null;
+        deck._stemsOn = false;
+        this._emit({ type: 'stems-unavailable', deck: deck.id, pending: false });
+      };
+      if (!gains.every((v) => isNum(v) && v >= 0 && v <= 2)) return failed();
+      let seq = this._send({ cmd: 'deck.stemsOn', deck: deck.id, on: true });
+      for (let i = 0; i < STEMS.length && seq > 0; i++) {
+        seq = this._send({ cmd: 'deck.stemGain', deck: deck.id, stem: STEMS[i], v: gains[i], tau: 0 });
+      }
+      if (!Number.isSafeInteger(seq) || seq <= 0) return failed();
+
+      // _onState checks the actual gains, selected source, epoch, loadId and
+      // acknowledgement of the last gain before calling confirm. A timeout
+      // leaves PLAY, scratch and spin locked and makes a retry possible.
+      const timer = this.env.setTimeout(failed, 3000);
+      const recovery = {
+        epoch, loadId, seq, gains, timer,
+        confirm: () => {
+          if (!current() || streams.recovery !== recovery || !deck._stemRecoveryPending) return;
+          this.env.clearTimeout(timer);
+          streams.recovery = null;
+          release();
+        }
+      };
+      streams.recovery = recovery;
     });
   }
 
@@ -716,27 +952,73 @@ export class NativeEngine {
     }
     const deck = s.owner;
     if (s.kind === 'stem') {
-      if (deck && deck._stemStreams && Object.values(deck._stemStreams).includes(s)) deck._stemStreams = null;
+      const streams = deck?._stemStreams;
+      if (streams && ['vocals', 'drums', 'bass'].some(k => streams[k] === s)) {
+        // Detach first so a late callback cannot affect a subsequent retry.
+        deck._stemStreams = null;
+        if (streams.recovery) this.env.clearTimeout(streams.recovery.timer);
+        for (const k of ['vocals', 'drums', 'bass']) {
+          const sibling = streams[k];
+          if (sibling && sibling !== s && sibling.active) this.pcm.abort(sibling);
+        }
+        // Unreadable files are of no use for a retry: the stems are asked for again.
+        if (s.file && !memory) deck._stems = null;
+        if (deck._stemRecoveryPending) {
+          deck._stemsOn = false;
+          this._emit({ type: 'stems-unavailable', deck: deck.id, pending: false });
+        }
+      }
       this.env.log.warn?.(`[engine] stems handoff failed (${error})`);
       if (memory) this._tellMemory('stems');
       return;
     }
     if (!deck || deck._stream !== s) return;
+    if (s.file && s.opened) {
+      // The file could not be read to its end. What is decoded stays on the deck
+      // and keeps playing: a reload would cut the sound, to stop at the same place.
+      s.file.release();
+      this._emit({ type: 'track-incomplete', deck: deck.id, track: deck._track, error });
+      return;
+    }
+    this._reloadTrack(deck, s, error, memory);
+  }
+
+  /** The engine does not have this deck's track: it is loaded again once, then given up. */
+  _reloadTrack(deck, s, error, memory = false) {
     if (deck._reloads < 1) {
-      // reloaded once (new loadId), with the deck's state re-applied
+      // A replacement track resets native stem routing and gains. Protect
+      // the saved mix exactly as we do after a confirmed host exit.
       deck._reloads++;
       this.env.log.warn?.(`[engine] deck ${deck.id + 1}: PCM handoff failed (${error}), reloading`);
       const pos = deck.currentTime();
-      const playing = deck._playing;
+      const protect = !!(deck._stemRecoveryPending || deck._stemsOn);
+      const reusable = ['vocals', 'drums', 'bass'].every((k) => hasSamples(deck._stems?.[k]));
+      if (deck._stemStreams?.recovery) {
+        this.env.clearTimeout(deck._stemStreams.recovery.timer);
+      }
+      this._dropStems(deck);
+      if (!reusable) deck._stems = null;
+      if (protect) {
+        deck._stemRecoveryPending = true;
+        deck._stemsOn = false;
+        deck._playing = false;
+        deck._scrubbing = false;
+        deck._spinning = false;
+        deck._roll = null;
+        deck._model.jumpStopped(pos, this.engineNow());
+      }
       if (s.active) this.pcm.abort(s);
       this._loadDeck(deck);
-      this._restoreDeckState(deck, pos, playing);
-      if (deck._stems) this._handoffStems(deck);
+      this._restoreDeckState(deck, pos, deck._playing && !protect);
+      if (reusable) this._handoffStems(deck);
+      if (protect) this._emit({ type: 'stems-unavailable', deck: deck.id, pending: reusable });
       return;
     }
-    // (a reload refused "memory" again: the Web engine plays the renderer's copy)
-    if (memory) this._fallback('PCM memory limit reached', { suspects: false, code: 'memory' });
-    else this._fallback(`the engine could not take the track (${error})`, { suspects: false });
+    // Only this deck is emptied, and app.js says why: the others go on playing.
+    const track = deck._track;
+    this.env.log.error?.(`[engine] deck ${deck.id + 1}: the engine could not take the track (${error})`);
+    deck.unload();
+    this._emit({ type: 'track-refused', deck: deck.id, track, error, memory });
   }
 
   /** A stems / sampler handoff refused for memory: app.js tells the user (at most once per 10 s per kind). */
@@ -763,10 +1045,17 @@ export class NativeEngine {
 
   // ---- decoding and outputs (context shim) ------------------------------------------------
 
+  _requireNative() {
+    if (this.status !== 'native' || !this._link || this._link.closed) {
+      throw new Error(this.fallbackReason || 'C++ audio engine not active');
+    }
+  }
+
   async _decode(ab) {
-    if (!this._web && !this._rateKnown) await this.whenSettled;
-    if (!this._web && this.status === 'falling-back') await this._fallbackP;
-    if (this._web) return this._web.ctx.decodeAudioData(ab);
+    if (this.status === 'connecting') await this.whenSettled;
+    this._requireNative();
+    // Temporary offline decoder until file decoding moves into libopenmix.
+    // It never owns a playback device or starts a second mixer.
     const rate = this._deviceRate;
     if (!this._decodeCtx || this._decodeRate !== rate) {
       const Off = this.env.OfflineAudioContext;
@@ -774,7 +1063,9 @@ export class NativeEngine {
       this._decodeCtx = new Off(2, 1, rate);
       this._decodeRate = rate;
     }
-    return this._decodeCtx.decodeAudioData(ab);
+    const buffer = await this._decodeCtx.decodeAudioData(ab);
+    this._requireNative();
+    return buffer;
   }
 
   async _describe(id, key) {
@@ -803,9 +1094,8 @@ export class NativeEngine {
 
   async _setSink(id) {
     id = id || '';
-    if (!this._web && this.status === 'connecting') await this.whenSettled;
-    if (!this._web && this.status === 'falling-back') await this._fallbackP;
-    if (this._web) return this._web.ctx.setSinkId(id);
+    if (this.status === 'connecting') await this.whenSettled;
+    this._requireNative();
     if (id === this._openedSinkId) {
       // the saved device was opened at connect: no second open
       this._sinkId = id;
@@ -847,24 +1137,26 @@ export class NativeEngine {
 
   async setPhonesDevice(deviceId) {
     const id = deviceId || '';
-    if (this._web) return this._web.setPhonesDevice(id);
-    if (id === this._phonesId && (!id || this._phonesSet)) return true;
     if (this.status === 'connecting') await this.whenSettled;
-    if (this.status === 'falling-back') await this._fallbackP;
-    if (this._web) return this._web.setPhonesDevice(id);
+    const link = this._link;
+    if (this.status !== 'native' || !link || link.closed) return false;
+    if (id === this._phonesId && (!id || this._phonesSet)) return true;
+    const request = ++this._phonesRequestId || (this._phonesRequestId = 1);
+    const current = () => this.status === 'native' && this._link === link && !link.closed && this._phonesRequestId === request;
     this._phonesId = id;
     this._phonesSet = false;
     let fields = { name: null };
     if (id) {
       const desc = await this._describe(id, PHONES_DEVICE_KEY);
+      if (!current()) return false;
       if (!desc) {
         this._phonesId = '';
         return false;
       }
       fields = deviceFields(desc);
     }
-    const r = await this._link.request({ cmd: 'device.phones', ...fields });
-    if (this._web) return this._web.setPhonesDevice(id);
+    const r = await link.request({ cmd: 'device.phones', ...fields });
+    if (!current()) return false;
     if (!r.ok) {
       this._phonesId = '';
       return false;
@@ -1190,7 +1482,9 @@ export class NativeEngine {
     const rec = this._rec;
     this._rec = null;
     if (this.status !== 'native' || !this._link) {
-      return { ok: false, error: 'engine stopped', path: rec ? rec.path : '' };
+      const path = rec?.path || this._interruptedRecordingPath || '';
+      this._interruptedRecordingPath = '';
+      return { ok: false, error: 'engine stopped', path };
     }
     const r = await this._link.request({ cmd: 'rec.stop' });
     if (!r.path && rec) r.path = rec.path;

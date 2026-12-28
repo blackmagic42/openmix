@@ -13,8 +13,13 @@
 //   Engine#pcmBegin({ loadId, kind, format, sourceChannels, sampleRate, frames, headroom, peak }) -> code
 //   Engine#pcmWrite(loadId, offsetFrames, frames, channels, Float32Array planar) -> code
 //   Engine#pcmEnd(loadId) -> code      Engine#pcmAbort(loadId)
+//   Engine#loadFile(jsonText) -> null | "error"       (engine-host.js only: a path checked by main)
+//   Engine#trackArray(loadId, name) -> Float32Array | Int8Array | null   (once each, after "file.wave";
+//     name: top, bottom, fineTop, fineBottom, low, mid, high)
 //   Engine#now() -> number             Engine#stop()    Engine#destroy()
 //   listDevices() -> jsonText
+//   analyseFile(jobJsonText) -> Promise<jsonText>           (analysis process only; several at once,
+//     each on a thread of the libuv pool)
 //   vstScan(pathsJsonText) -> jsonText                      (scan process only)
 //   shadowRun(jobJsonText, Float32Array left, Float32Array right) -> jsonText  (shadow process only)
 // Codes are om_result values (0 = OM_OK).
@@ -29,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "om/om_engine.h"
@@ -46,6 +52,8 @@ class EngineWrap : public Napi::ObjectWrap<EngineWrap> {
                         InstanceMethod("setPolicy", &EngineWrap::SetPolicy),
                         InstanceMethod("pcmBegin", &EngineWrap::PcmBegin), InstanceMethod("pcmWrite", &EngineWrap::PcmWrite),
                         InstanceMethod("pcmEnd", &EngineWrap::PcmEnd), InstanceMethod("pcmAbort", &EngineWrap::PcmAbort),
+                        InstanceMethod("loadFile", &EngineWrap::LoadFile),
+                        InstanceMethod("trackArray", &EngineWrap::TrackArray),
                         InstanceMethod("now", &EngineWrap::Now)});
   }
 
@@ -306,6 +314,48 @@ class EngineWrap : public Napi::ObjectWrap<EngineWrap> {
     return info.Env().Undefined();
   }
 
+  Napi::Value LoadFile(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (!Alive(info)) return env.Undefined();
+    if (info.Length() < 1 || !info[0].IsString()) {
+      Napi::TypeError::New(env, "loadFile(jsonText)").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const std::string text = info[0].As<Napi::String>().Utf8Value();
+    char err[256] = {0};
+    if (om_engine_load_file(engine_, text.data(), text.size(), err, sizeof(err)) == OM_OK) return env.Null();
+    return Napi::String::New(env, err[0] ? err : "invalid load");
+  }
+
+  Napi::Value TrackArray(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (!Alive(info)) return env.Undefined();
+    if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsString()) {
+      Napi::TypeError::New(env, "trackArray(loadId, name)").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    static const char* const kNames[] = {"top", "bottom", "fineTop", "fineBottom", "low", "mid", "high"};  // om_track_array
+    const std::string name = info[1].As<Napi::String>().Utf8Value();
+    int32_t which = -1;
+    for (int32_t i = 0; i < 7; i++)
+      if (name == kNames[i]) which = i;
+    struct Copy {
+      Napi::Env env;
+      bool bytes;
+      Napi::Value out;
+    } copy{env, which == OM_ARRAY_FINE_TOP || which == OM_ARRAY_FINE_BOTTOM, env.Null()};
+    // Copied: Electron forbids an ArrayBuffer over the engine's own memory.
+    const auto give = [](void* user, const void* data, size_t bytes) {
+      Copy& c = *static_cast<Copy*>(user);
+      Napi::ArrayBuffer ab = Napi::ArrayBuffer::New(c.env, bytes);
+      std::memcpy(ab.Data(), data, bytes);
+      if (c.bytes) c.out = Napi::Int8Array::New(c.env, bytes, ab, 0);
+      else c.out = Napi::Float32Array::New(c.env, bytes / sizeof(float), ab, 0);
+    };
+    om_engine_take_array(engine_, info[0].As<Napi::Number>().Uint32Value(), which, give, &copy);
+    return copy.out;
+  }
+
   Napi::Value Now(const Napi::CallbackInfo& info) {
     return Napi::Number::New(info.Env(), engine_ ? om_engine_now(engine_) : 0.0);
   }
@@ -326,6 +376,36 @@ Napi::Value ListDevices(const Napi::CallbackInfo& info) {
   std::string out;
   om_list_output_devices(&CollectText, &out);
   return Napi::String::New(info.Env(), out);
+}
+
+class AnalyseWorker : public Napi::AsyncWorker {
+ public:
+  AnalyseWorker(Napi::Env env, std::string job)
+      : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)), job_(std::move(job)) {}
+  Napi::Promise Promise() const { return deferred_.Promise(); }
+
+ protected:
+  void Execute() override {
+    const om_result r = om_analyse_file(job_.data(), job_.size(), &CollectText, &out_);
+    if (r != OM_OK) out_ = r == OM_ERR_INVALID ? "{\"ok\":false,\"error\":\"invalid job\"}" : "{\"ok\":false,\"error\":\"internal\"}";
+  }
+  void OnOK() override { deferred_.Resolve(Napi::String::New(Env(), out_)); }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  std::string job_, out_;
+};
+
+Napi::Value AnalyseFile(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) {
+    Napi::TypeError::New(env, "analyseFile(jobJsonText)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  auto* worker = new AnalyseWorker(env, info[0].As<Napi::String>().Utf8Value());  // deletes itself when done
+  const Napi::Promise promise = worker->Promise();
+  worker->Queue();
+  return promise;
 }
 
 Napi::Value VstScan(const Napi::CallbackInfo& info) {
@@ -357,10 +437,123 @@ Napi::Value ShadowRun(const Napi::CallbackInfo& info) {
   return Napi::String::New(env, out);
 }
 
+}  // namespace
+
+// Offline WAV analysis for the isolated decoder utility process.
+// No raw PCM crosses the process boundary. Never call on the audio thread.
+#include <chrono>
+#include <cmath>
+#include "om/track_decode.h"
+
+namespace {
+
+template <typename Array, typename Sample>
+bool SetEnvelopeArray(Napi::Object destination, const char* name, const std::vector<Sample>& source) {
+  const auto env = destination.Env();
+  auto array = Array::New(env, source.size());
+  if (array.IsEmpty() || env.IsExceptionPending()) return false;
+  if (!source.empty()) {
+    if (!array.Data() || array.ByteLength() != source.size() * sizeof(Sample)) return false;
+    std::memcpy(array.Data(), source.data(), array.ByteLength());
+  }
+  destination.Set(name, array);
+  return !env.IsExceptionPending();
+}
+
+// wavEnvelope(path, expectedSampleRate, expectedFrames, expectedChannels)
+// The caller supplies the exact decoded timeline used by the deck. Reject
+// differing timelines, resampling and multichannel downmixes so existing
+// cue points and stereo extrema remain aligned during the migration.
+Napi::Value WavEnvelope(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  const auto started = std::chrono::steady_clock::now();
+  auto fail = [&](const char* error) -> Napi::Value {
+    if (env.IsExceptionPending()) return env.Undefined();
+    auto out = Napi::Object::New(env);
+    out.Set("ok", Napi::Boolean::New(env, false));
+    out.Set("error", Napi::String::New(env, error));
+    return out;
+  };
+  if (info.Length() != 4 || !info[0].IsString() || !info[1].IsNumber() ||
+      !info[2].IsNumber() || !info[3].IsNumber()) return fail("invalid arguments");
+  try {
+    const double sr = info[1].As<Napi::Number>().DoubleValue();
+    const double count = info[2].As<Napi::Number>().DoubleValue();
+    const double channels = info[3].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(sr) || sr < 4000 || sr > 384000 || sr != std::floor(sr) ||
+        !std::isfinite(count) || count < 1 || count > 4294967295.0 || count != std::floor(count) ||
+        (channels != 1 && channels != 2)) return fail("invalid reference");
+    const auto rate = static_cast<int>(sr);
+    const auto frames = static_cast<uint64_t>(count);
+    const auto bins = [frames, rate](uint64_t pps) {
+      return (frames * pps + static_cast<uint64_t>(rate) - 1) / static_cast<uint64_t>(rate);
+    };
+    // Bound the result before opening the reader. During the handoff the C++
+    // vectors and the JavaScript typed arrays coexist in the helper.
+    constexpr uint64_t kMaxEnvelopeBytes = 32ULL * 1024 * 1024;
+    const uint64_t bytes = 2 * bins(400) * sizeof(float) + 2 * bins(4000) * sizeof(int8_t);
+    if (bytes > kMaxEnvelopeBytes) return fail("waveform memory limit");
+
+    const std::string path = info[0].As<Napi::String>().Utf8Value();
+    if (path.empty() || path.size() > 16384 || path.find('\0') != std::string::npos)
+      return fail("invalid path");
+    om::DecodeError error = om::DecodeError::None;
+    std::string message;
+    auto reader = om::openWavReader(path, &error, &message);
+    if (!reader) return fail(error == om::DecodeError::None ? "unsupported" : om::decodeErrorName(error));
+    if (reader->sampleRate() != rate || reader->sourceChannels() != static_cast<int>(channels))
+      return fail("source format mismatch");
+
+    om::TrackDecodeOptions options;
+    options.targetRate = rate;
+    options.perSecond = 400;
+    options.fine = true;
+    options.maxFrames = frames;
+    options.reserveFrames = frames;
+    auto decoded = om::decodeTrackStream(*reader, options);
+    reader.reset();
+    if (!decoded.ok()) return fail(om::decodeErrorName(decoded.error));
+    const auto& wave = decoded.waveform;
+    if (decoded.sourceFrames != frames || decoded.outputFrames != frames || wave.frames != frames ||
+        wave.sampleRate != rate || wave.top.size() != bins(400) || wave.bottom.size() != bins(400) ||
+        wave.fineTop.size() != bins(4000) || wave.fineBottom.size() != bins(4000))
+      return fail("waveform timeline mismatch");
+
+    const auto analyzed = std::chrono::steady_clock::now();
+    auto out = Napi::Object::New(env);
+    if (!SetEnvelopeArray<Napi::Float32Array>(out, "top", wave.top) ||
+        !SetEnvelopeArray<Napi::Float32Array>(out, "bottom", wave.bottom) ||
+        !SetEnvelopeArray<Napi::Int8Array>(out, "fineTop", wave.fineTop) ||
+        !SetEnvelopeArray<Napi::Int8Array>(out, "fineBottom", wave.fineBottom))
+      return fail("waveform allocation failed");
+    const auto finished = std::chrono::steady_clock::now();
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    out.Set("ok", Napi::Boolean::New(env, true));
+    out.Set("sampleRate", Napi::Number::New(env, rate));
+    out.Set("frames", Napi::Number::New(env, count));
+    out.Set("channels", Napi::Number::New(env, channels));
+    out.Set("duration", Napi::Number::New(env, wave.duration()));
+    out.Set("perSecond", Napi::Number::New(env, wave.perSecond));
+    out.Set("finePps", Napi::Number::New(env, wave.finePps));
+    out.Set("bytes", Napi::Number::New(env, static_cast<double>(bytes)));
+    out.Set("decodeMs", Napi::Number::New(env, Milliseconds(analyzed - started).count()));
+    out.Set("copyMs", Napi::Number::New(env, Milliseconds(finished - analyzed).count()));
+    return out;
+  } catch (const std::bad_alloc&) {
+    return fail("outOfMemory");
+  } catch (const std::exception&) {
+    return fail("native waveform analysis failed");
+  } catch (...) {
+    return fail("internal");
+  }
+}
+
 Napi::Object ModuleInit(Napi::Env env, Napi::Object exports) {
+  exports.Set("wavEnvelope", Napi::Function::New(env, WavEnvelope));
   exports.Set("version", Napi::Function::New(env, Version));
   exports.Set("protocol", Napi::Function::New(env, Protocol));
   exports.Set("listDevices", Napi::Function::New(env, ListDevices));
+  exports.Set("analyseFile", Napi::Function::New(env, AnalyseFile));
   exports.Set("vstScan", Napi::Function::New(env, VstScan));
   exports.Set("shadowRun", Napi::Function::New(env, ShadowRun));
   Napi::Function ctor = EngineWrap::Define(env);

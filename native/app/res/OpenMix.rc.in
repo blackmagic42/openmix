@@ -1,0 +1,32 @@
+// Icon and version of OpenMix.exe (filled in by CMake).
+#pragma code_page(65001)
+#include <winver.h>
+
+1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/res/OpenMix.ico"
+
+1 VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "David (blackmagic42)"
+      VALUE "FileDescription", "OpenMix"
+      VALUE "FileVersion", "@PROJECT_VERSION@"
+      VALUE "InternalName", "OpenMix"
+      VALUE "LegalCopyright", "Copyright © 2026 blackmagic42 and OpenMix contributors"
+      VALUE "OriginalFilename", "OpenMix.exe"
+      VALUE "ProductName", "OpenMix"
+      VALUE "ProductVersion", "@PROJECT_VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

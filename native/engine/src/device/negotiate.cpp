@@ -58,7 +58,7 @@ int lowLatencyPeriodFrames(int sampleRate, double minPeriodMs, int overrideFrame
     if (p == 0 && maxP >= minP) p = minP + (maxP - minP) / fundamental * fundamental;  // above the max: the largest valid one
     return p;
   }
-  const double floorMs = minPeriodMs > 0 ? minPeriodMs : 5.0;
+  const double floorMs = minPeriodMs > 0 ? minPeriodMs : DeviceConfig::kDefaultMinPeriodMs;
   const int target = static_cast<int>(std::ceil(floorMs * sampleRate / 1000.0 - 1e-9));
   const int p = validSharedPeriodAtLeast(target, fundamental, minP, maxP);
   if (p == 0) return 0;
@@ -259,7 +259,12 @@ Outcome tryLowLatency(Ctx& c, bool c3, uint32_t d3, uint32_t f3, uint32_t mn3, u
   c.note("initSharedLowLatency " + std::to_string(p) + " " + c.hrs(hr));
   if (hrOk(hr)) {
     c.finish(DeviceMode::SharedLowLatency, mix, p);
-    c.out.stepFrames = c.req.periodFrames > 0 ? 0 : static_cast<int>(f3);
+    // Every period increase reopens the stream. Some USB drivers expose a
+    // one-frame quantum, which would require 144 restarts from 336 to 480.
+    // Increase by at least 0.5 ms, rounded up to a supported quantum.
+    const int quantum = static_cast<int>(f3);
+    const int minStep = static_cast<int>(std::ceil(mix.sampleRate / 2000.0));
+    c.out.stepFrames = c.req.periodFrames > 0 ? 0 : validSharedPeriodAtLeast(minStep, quantum, quantum, 0);
     c.out.maxStepFrames = static_cast<int>(d3);
     return Outcome::Ok;
   }

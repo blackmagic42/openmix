@@ -130,7 +130,7 @@ OM_TEST(wasapi_real_device_shared_and_lowlatency) {
     OM_CHECK(a.p99JitterMs < 0.1);  // SPEC.md §4.1 target
     OM_CHECK(a.latMinMs > 0);       // presentTime is in the future of the callback
     if (mode == OutputMode::SharedLowLatency && st.mode == DeviceMode::SharedLowLatency)
-      OM_CHECK(1000.0 * st.periodFrames / st.sampleRate >= 5.0 - 1e-9);  // never below 5 ms by default
+      OM_CHECK(1000.0 * st.periodFrames / st.sampleRate >= cfg.minPeriodMs - 1e-9);  // automatic target, rounded up to a supported period
   }
   // The same endpoint through the supervisor (real enumeration, notifications, worker thread).
   ZeroProbe probe;

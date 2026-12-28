@@ -546,8 +546,10 @@ first is equivalent.)
 | `om_engine_read_state(e, &om_state)` | latest snapshot (C struct, `include/om/om_state.h`) |
 | `om_engine_now(e)` | engine clock |
 | `om_pcm_begin(e, &om_pcm_desc)` / `om_pcm_write(e, id, offset, frames, channels, planar)` / `om_pcm_end(e, id)` / `om_pcm_abort(e, id)` | PCM handoff data path (§7): float32 planar chunks, converted in the engine |
+| `om_engine_load_file(e, json, len)` / `om_engine_take_array(e, id, which, fn, user)` | a track or a set of stems read by the engine itself, and its waveform arrays (§7.5) |
 | `om_engine_pump(e)` / `om_engine_render(e, out, frames)` | manual mode: control work, ops/vst-ops jobs and NULL-device rendering on the caller's thread (deterministic tests) |
 | `om_list_output_devices(fn, user)` | WASAPI endpoints as JSON, without an engine |
+| `om_analyse_file(jobJson, len, fn, user)` | tempo, key and preview of one file, without an engine (§7.6) |
 | `om_vst_scan(pathsJson, len, fn, user)` | VST3 scan, for the scan process only |
 | `om_shadow_run(jobJson, len, left, right, frames, fn, user)` | shadow decode + comparison, for the `--shadow` process only (§7.4) |
 
@@ -605,6 +607,7 @@ engine.pcmEnd(loadId); engine.pcmAbort(loadId); engine.now(); engine.stop(); eng
 native.listDevices();          // -> JSON text
 native.vstScan(pathsJsonText); // -> JSON text   (scan process only)
 native.shadowRun(jobJsonText, float32Left, float32Right)  // -> JSON text (shadow process only)
+native.analyseFile(jobJsonText) // -> Promise of a JSON text, on the libuv pool (analyser process only, §7.6)
 ```
 
 Events reach JS through one thread-safe function. **`state` events are
@@ -649,6 +652,8 @@ queued in order, `destroy()` joins every thread in ~2 ms.
 - `--shadow` mode: reads one job `{modulePath, job, left, right}` from the
   first parent message, calls `native.shadowRun`, posts the report, exits
   (§7.4).
+- `--analyse` mode: long-lived; every message `{id, modulePath, job}` is
+  answered `{id, result}`, several at once (§7.6).
 - Logs go to stdout with an `[engine]` prefix (main pipes them like the
   renderer console). An uncaught exception exits with code 1 (→ fallback).
 
@@ -673,7 +678,10 @@ touches them as little as possible:
   the VST3 folders, ≤ 2000; the plugins found join the policy's `vstFiles`
   and the new policy is sent to the host), `engine-save-recording` (§14),
   `engine-reveal-file` (recordings folder or a path a save returned),
-  `engine-shadow-decode` (§7.4); the utilityProcess lifecycle, the ports,
+  `engine-shadow-decode` (§7.4), `engine-load-file` (§7.5),
+  `engine-analyse-file` (§7.6: the "OpenMix analysis" process, killed after
+  5 min on one file; when it dies every file it had answers `crashed`); the
+  utilityProcess lifecycle, the ports,
   `engine-exit`, the policy (§15.6: the standard VST3 folder, the per-user
   `%LOCALAPPDATA%\Programs\Common\VST3`, the folders added in Settings —
   read from `turbo-settings.json` — and `OPENMIX_VST_PATH`), the scan and
@@ -901,6 +909,76 @@ decode never runs in the engine host:
 The comparison pipeline is portable (`om_pcm`) and tested with generated
 WAV files through `openWavReader`; only the Media Foundation reader is
 Windows code (`om_shadow_mf`, `src/decoder/win/`).
+
+### 7.5 Files the engine reads by itself (owner: decoder — `formats.h`, `src/formats/`; loading: host — `src/core/track_loader.*`, `stem_set.*`)
+
+A track is decoded **once**, in the engine process, and that one pass gives
+its PCM stream, the waveform at both zoom levels, the colour bands, the beat
+grid and the key. No sample goes through the renderer.
+
+1. **Formats** (`openAudioReader`, found in the content, never in the name):
+   WAV, AIFF / AIFF-C, FLAC and MP3 (layer III, 8-48 kHz, free format
+   excepted), each with a decoder of our own: portable, no library, no codec
+   of the system, every length checked against the bytes that are there.
+   That is why they may run in the engine process while the codecs of §7.4
+   may not. Any other format, and a file too damaged to be read, answers
+   `unsupported`: the page decodes it with Chromium (§7.2) as before.
+2. **Timeline**: cue points and beat grids are seconds on the timeline of
+   Chromium's `decodeAudioData`, so the start and the length are the same to
+   the frame: the encoder delay and padding of an MP3 are cut only when its
+   tag says `LAME`, `Lavf` or `Lavc`, as FFmpeg does. The samples of an MP3
+   are the same within 1e-4 (Chromium decodes it to 16 bits and clips at
+   full scale, the engine keeps what goes above). Known differences, on
+   purpose: after a damaged frame, or a change of the number of channels,
+   Chromium stops the track there; the engine goes on (a damaged frame is
+   silent), with the same timeline before it.
+3. **Request** (`engine-load-file` → main checks the path, §15.6 →
+   `om_engine_load_file`): `{loadId, epoch, path, kind, sampleRate?, begun?,
+   bands, tempo, key, range?, imported?}`, or for a separated set
+   `{kind:"stems", loadIds:[3], epoch, paths:[4], track, lag, begun?}`: the
+   four files give three streams (bass + other), moved onto the timeline of
+   the track `track` (the lag is measured on the middle of the track).
+4. **Events**, in this order: `file.open` (the stream exists: `deck.load`
+   may name it, and the deck may play while the rest is decoded), `pcm.done`,
+   `file.wave` (the arrays are there: `{loadId, array: name}` on the pcm
+   port, one array per message, each given once), `file.done` (tempo, key
+   and the realigned imported grid). `pcm.error` at any point: what a deck
+   already uses stays loaded.
+5. **Threads** of the loader: two decode, one analyses and one reads the
+   stems (these two below normal priority). None of them is the audio
+   thread; the streams are the `PcmStore`'s of §7.3.
+6. **Measured** (6 min track, 48 kHz device, another deck playing): an MP3
+   at 320 kb/s is open in 7 ms and entirely done, analysis included, in
+   0.88 s (WAV 0.5 ms and 0.78 s, FLAC 0.5 ms and 0.85 s; an MP3 of 2 hours
+   139 ms and 14.3 s). The page needs about 1.1 s to decode the same MP3 and
+   2 s more to analyse it.
+
+### 7.6 Analysis of a file for the library (owner: host — `file_analysis.h`, `src/core/file_analysis.cpp`)
+
+The library needs the tempo, the key and a small preview of every file, and
+no PCM: `om::analyseFile` reads a file (the formats of §7.5) once, keeps the
+bands and the envelope only (about 10 MB for one track, whatever its
+format), and answers one object. No engine is needed.
+
+1. **Job**: `{path, columns, tempo, key, range:[lo,hi], maxSeconds}`
+   (`columns` 0 = no preview; `maxSeconds` 0 = no limit).
+2. **Answer**: `{ok:true, duration, sampleRate, channels, bits, preview:{top,
+   bottom, color:[0xRRGGBB…]}|null, tempo:{bpm, beatOffset, beats, barAnchor,
+   rigid, q}|null, key:{code, confidence, score, tuning}|null}`, or `{ok:false,
+   error, message?}` (`tooLong`, `unsupported`, `notFound`, `io`, …). The tempo
+   and the key are the ones of a deck load: same code, same options.
+3. **Where**: never in the engine host, whose threads are for the decks. The
+   Electron app has a second utility process for it (`engine-host.js
+   --analyse`, §6.4), below normal priority, started by the first file and
+   closed after 30 s without one. A native app calls `om::analyseFile` on a
+   thread of its own.
+4. **During a mix** the library goes on, one file at a time, with a pause
+   after each as long as the file took. Before, the page stopped its analysis
+   while a deck played.
+5. **Measured** (tracks of 6 min, tempo + key + preview): 421 ms for one
+   (404 ms of CPU, 41 MB for the process), 151 ms per track three at once.
+   The page needed 2.9 s for one (2.7 s of CPU) and 1.5 s per track three at
+   once.
 
 ---
 
@@ -2183,7 +2261,8 @@ Audio thread (applied at the next block, or at `when`):
 | `deck.play` / `deck.pause` | `deck` | play / pause |
 | `deck.seek` | `deck`, `t` | seek |
 | `deck.cuePoint` | `deck`, `t` | cuePoint = t |
-| `deck.tempo` | `deck`, `r` 0.5..1.6 | setTempo (+ followMaster) |
+| `deck.jump` | `deck`, `by` (track s) | beat jump: from what plays when it applies, the sync keeps its phase |
+| `deck.tempo` | `deck`, `r` 0.5..1.6, `nudge`? | setTempo (+ followMaster, except for a nudge) |
 | `deck.key` | `deck`, `semi` (rounded, −7..7) | setKey |
 | `deck.keylock` | `deck`, `on` | setKeylock |
 | `deck.loop` / `deck.loopExit` | `deck`, `start`, `end` / — | setLoop / exitLoop |
@@ -2215,7 +2294,10 @@ Audio thread (applied at the next block, or at `when`):
 | `hb` | `t`, `block`, `running` — every 250 ms, whatever the audio does |
 | `clock.pong` | `t0`, `te` |
 | `applied` | `seq`, `t`, `late` — a `when` command took effect |
-| `pcm.done` / `pcm.error` | `loadId`, `error`? |
+| `pcm.done` / `pcm.error` | `loadId`, `error`?, `message`? |
+| `file.open` | `loadId`, `frames`, `sampleRate`, `sourceRate`, `channels`, `bits`, `format`, `lag`? (stems) — §7.5 |
+| `file.wave` | `loadId`: its arrays can be asked for on the pcm port |
+| `file.done` | `loadId`, `tempo` {bpm, beatOffset, beats, barAnchor, rigid, q}, `key` {code, confidence, score, tuning}, `imported` {beats, shift} (each null when not asked for, or not found) |
 | `deck.ended` | `deck`, `t` (engine.js onended; derived from the sticky `endedCount`) |
 | `sync.result` | `deck`, `op` (sync/snap), `ok`, `seq` |
 | `device` | `reason` (opened / closed / lost / restored / defaultChanged / formatChanged / fallback / periodStep / stalled), `target`? (`"phones"` for the headphones card), `status` (the `device.status` object: mode, id, name, sampleRate, channels, channelMask, periodFrames, bufferFrames, periodSteps, latencyMs, jitterMs, format, running, lost, fellBack, fallbackReason?, raw, glitches, cueRouted, phones {set, active, lost, name?}, configured {name, nameIndex, followDefault, role, mode}?) |
@@ -2272,6 +2354,13 @@ arbitrary paths:
   refused path answers `code: "notAllowed"`.
 - The shadow decode no longer goes through the engine (§7.4); main
   validates its paths.
+- Tracks, stems (§7.5) and files to analyse (§7.6): the page names them to
+  main (`engine-load-file`, `engine-analyse-file`, main frame of the main
+  window only), never on the ctl port. Main accepts a
+  local file (absolute, no `..`, no UNC or device prefix, no stream) whose
+  extension is one the engine reads (`.wav .aif .aiff .aifc .flac .mp3`),
+  resolves its links, checks the result again, and hands the real path to
+  the host on its own channel.
 
 ---
 
@@ -2651,6 +2740,8 @@ on MSVC (`SMTG_USE_STATIC_CRT ON`):
 | `om_device_wasapi` / `om_device_none` | `src/device/win/*.cpp` / `src/device/none/*.cpp` | WASAPI backend (ole32, avrt, uuid, ksuser) or stand-ins; `om_device_backend` = the one built |
 | `om_pcm` | `src/decoder/*.cpp` | portable: PCM store, conversions, resampler, offset finder, WAV reader, shadow job runner |
 | `om_shadow_mf` / `om_shadow_none` | `src/decoder/win/*.cpp` / `src/decoder/none/*.cpp` | Media Foundation reader (mfplat, mfreadwrite, mfuuid, propsys) or stand-ins; `om_shadow_backend` |
+| `om_formats` | `src/formats/*.cpp` | portable: WAV, AIFF, FLAC and MP3 readers (§7.5) |
+| `om_analysis` | `src/analysis/*.cpp` | portable: colour bands, tempo and beat grid, key |
 | `om_deck`, `om_fx`, `om_sync` | `src/<module>/*.cpp` | portable |
 | `om_mixer` | `src/mixer/*.cpp` | portable; **does not link om_fx** (FX seam, §10.3) |
 | `om_vst` | `src/vst/*.cpp` + `src/vst/win/*.cpp` (VST3 SDK: sdk_hosting + a glue library with module_win32, plugprovider, memorystream) or `src/vst/none/*.cpp` | the SDK part only on Windows with `OM_WITH_VST` |
@@ -2666,8 +2757,9 @@ configures the portable set automatically (no fatal error).
 ### 18.3 Tests and definition of done
 
 - One plain C++ executable per module: `om_test_core`, `om_test_device`,
-  `om_test_decoder`, `om_test_deck`, `om_test_mixer`, `om_test_fx`,
-  `om_test_sync`, `om_test_vst` (= `tests/om_test_main.cpp` +
+  `om_test_decoder`, `om_test_formats`, `om_test_analysis`, `om_test_deck`,
+  `om_test_mixer`, `om_test_fx`, `om_test_sync`, `om_test_vst`
+  (= `tests/om_test_main.cpp` +
   `tests/<module>/*.cpp`), registered in CTest; each links only its module
   (the mixer's tests use fake FX processors and a fake insert).
 - `OM_TEST`, `OM_CHECK`, `OM_CHECK_NEAR`, `OM_TODO` (pending acceptance

@@ -361,3 +361,150 @@ OM_TEST(core_sync_e2e_two_click_tracks_phase_on_the_rendered_audio) {
                    std::string(c.what) + ": p99 " + std::to_string(r.p99Ms) + " ms, target < " + std::to_string(c.maxP99Ms) + " ms");
   }
 }
+
+// ---- hands on a synced mix ------------------------------------------------------
+// Only the deck under the hand may move: the tempo and the place of the others
+// are read in the state at every block.
+namespace {
+
+struct HandsRig {
+  om_engine* e = nullptr;
+  Events ev;
+  std::vector<float> buf = std::vector<float>(static_cast<size_t>(kBlockFrames) * 4);
+  bool ok = true;
+  TrackSpec spec[2];
+
+  // Deck 0 leads, deck 1 follows, both through the transposer (the servo is
+  // the strongest there); 25 s later the lock is at rest.
+  HandsRig() {
+    om_config cfg;
+    om_config_init(&cfg);
+    cfg.null_device = 1;
+    cfg.manual = 1;
+    cfg.null_sample_rate = kFs;
+    cfg.null_block_frames = kBlockFrames;
+    cfg.null_channels = 4;
+    cfg.null_latency_frames = 256;
+    char err[256] = {0};
+    e = om_engine_create(&cfg, err, sizeof(err));
+    if (!e) omtest::fail("om_engine_create", __FILE__, __LINE__, err);
+    om_engine_set_event_callback(e, &Events::sink, &ev);
+    ok = om_engine_start(e, err, sizeof(err)) == OM_OK;
+    const double bpm[2] = {128, 123};
+    for (int d = 0; d < 2; d++) {
+      spec[d].trueBpm = spec[d].bpmField = bpm[d];
+      spec[d].dur = 150;
+      spec[d].fixedGrid = true;
+      ok = ok && handoff(e, 100u + static_cast<uint32_t>(d), spec[d]);
+      const std::string deck = std::to_string(d);
+      cmd("{\"cmd\":\"deck.load\",\"deck\":" + deck + ",\"loadId\":10" + deck + ",\"grid\":" + gridJson(spec[d]) + "}");
+      cmd("{\"cmd\":\"deck.keylock\",\"deck\":" + deck + ",\"on\":true}");
+    }
+    om_engine_pump(e);
+    cmd(R"({"cmd":"deck.play","deck":0})");
+    run(3);
+    cmd(R"({"cmd":"deck.play","deck":1})");
+    run(0.5);
+    cmd(R"({"cmd":"sync.do","deck":1})");
+    run(25);
+  }
+  ~HandsRig() {
+    om_engine_stop(e);
+    om_engine_destroy(e);
+  }
+  void cmd(const std::string& j) { ok = command(e, j) && ok; }
+  om_state state() {
+    om_state s;
+    std::memset(&s, 0, sizeof(s));
+    om_engine_read_state(e, &s);
+    return s;
+  }
+  // Largest relative change of the tempo of a deck during that time.
+  double run(double seconds, int watch = -1) {
+    const double from = watch >= 0 ? state().decks[watch].tempo : 0;
+    double worst = 0;
+    for (int n = static_cast<int>(seconds * kFs / kBlockFrames); n > 0; n--) {
+      if (om_engine_render(e, buf.data(), kBlockFrames) != kBlockFrames) ok = false;
+      if (n % 10 == 0) om_engine_pump(e);
+      if (watch >= 0) worst = std::max(worst, std::fabs(state().decks[watch].tempo / from - 1));
+    }
+    return worst;
+  }
+  // Beats between the two decks, folded.
+  double gap() {
+    const om_state s = state();
+    double g = 0;
+    for (int d = 0; d < 2; d++) g += (d ? -1 : 1) * (s.decks[d].pos - spec[d].t0) / spec[d].period();
+    return g - std::round(g);
+  }
+  void nudge(int d, double tempo, bool on) {
+    cmd("{\"cmd\":\"deck.tempo\",\"deck\":" + std::to_string(d) + ",\"r\":" + num(tempo) + (on ? ",\"nudge\":true}" : "}"));
+  }
+};
+
+}  // namespace
+
+OM_TEST(core_sync_e2e_a_nudge_of_the_master_moves_nobody_else) {
+  HandsRig r;
+  OM_CHECK(std::fabs(r.gap()) < 0.002);
+  const double base = r.state().decks[0].tempo;
+  for (const double push : {1.035, 0.99}) {  // far, then a touch: 15 % and less than 3 % of a beat
+    const double before = r.gap();
+    r.cmd(R"({"cmd":"sync.jogHold","on":true})");
+    r.nudge(0, base * push, true);
+    double moved = r.run(push > 1 ? 2.0 : 0.6, 1);
+    r.nudge(0, base, false);
+    r.cmd(R"({"cmd":"sync.jogHold","on":false})");
+    r.cmd(R"({"cmd":"sync.reanchor","deck":1,"exact":true})");
+    moved = std::max(moved, r.run(0.2, 1));
+    const double after = r.gap();
+    moved = std::max(moved, r.run(6, 1));
+    std::printf("  [info] nudge of the master x%.3f: gap %+.4f -> %+.4f, 6 s later %+.4f beat; tempo of the follower: %.5f %%\n", push, before,
+                after, r.gap(), moved * 100);
+    OM_CHECK(std::fabs(after - before) > 0.01);
+    OM_CHECK(std::fabs(r.gap() - after) < 0.003);
+    OM_CHECK(moved < 0.002);
+  }
+  OM_CHECK(r.ok && r.ev.errors == 0);
+}
+
+OM_TEST(core_sync_e2e_a_hand_on_the_master_keeps_its_crown) {
+  HandsRig r;
+  r.cmd(R"({"cmd":"deck.pause","deck":0})");
+  r.cmd(R"({"cmd":"sync.jogHold","on":true})");
+  double moved = r.run(3, 1);
+  OM_CHECK(r.state().sync.auto_master_idx == 0);
+  r.cmd(R"({"cmd":"deck.play","deck":0})");
+  r.cmd(R"({"cmd":"sync.jogHold","on":false})");
+  r.cmd(R"({"cmd":"sync.reanchor","deck":1,"exact":true})");
+  moved = std::max(moved, r.run(6, 1));
+  std::printf("  [info] 3 s with a hand on the master: tempo of the follower %.5f %%\n", moved * 100);
+  OM_CHECK(r.state().sync.auto_master_idx == 0);
+  OM_CHECK(moved < 0.002);
+  OM_CHECK(r.ok && r.ev.errors == 0);
+}
+
+OM_TEST(core_sync_e2e_a_beat_jump_changes_no_tempo) {
+  HandsRig r;
+  for (const int deck : {1, 0}) {
+    for (const double beats : {4.0, -8.0, 0.5, 0.25}) {
+      const double before = r.gap();
+      const double pos = r.state().decks[deck].pos;
+      r.cmd("{\"cmd\":\"deck.jump\",\"deck\":" + std::to_string(deck) + ",\"by\":" + num(beats * r.spec[deck].period()) + "}");
+      const double moved = r.run(3, 1);
+      const double landed = (r.state().decks[deck].pos - pos) / r.spec[deck].period() - 3 * 128 / 60.0;
+      double drift = r.gap() - before - (deck ? -beats : beats);
+      drift -= std::round(drift);
+      std::printf("  [info] jump of %+.2f beats on deck %d: landed %+.4f, gap off by %+.5f beat, tempo of the follower %.5f %%\n", beats, deck,
+                  landed, drift, moved * 100);
+      OM_CHECK(std::fabs(landed - beats) < 0.02);
+      OM_CHECK(std::fabs(drift) < 0.003);
+      OM_CHECK(moved < 0.001);
+    }
+  }
+  // What it was before: a place worked out on the screen, reached 20 ms late.
+  const double late = r.state().decks[1].pos - 0.02;
+  r.cmd("{\"cmd\":\"deck.seek\",\"deck\":1,\"t\":" + num(late + 4 * r.spec[1].period()) + "}");
+  std::printf("  [info] the same by deck.seek, 20 ms late: tempo of the follower %.3f %%\n", r.run(3, 1) * 100);
+  OM_CHECK(r.ok && r.ev.errors == 0);
+}

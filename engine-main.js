@@ -5,7 +5,8 @@
 // Everything else lives here:
 //  - IPC for the renderer's window.omEngine (preload.js additive block):
 //    engine-info, engine-connect, engine-kill, engine-vst-scan,
-//    engine-save-recording, engine-reveal-file, engine-shadow-decode;
+//    engine-save-recording, engine-reveal-file, engine-shadow-decode,
+//    engine-load-file, engine-analyse-file, engine-wav-envelope;
 //  - the engine host: utilityProcess.fork(engine-host.js) ONCE per app run,
 //    {type:'init', modulePath, dataDir, ownerHwnd, policy}, then per
 //    connection two MessageChannelMain ("ctl": JSON text, "pcm": PCM chunks
@@ -19,6 +20,9 @@
 //  - short-lived helper processes at below-normal priority: the VST scan
 //    (engine-host.js --scan) and the shadow decode (engine-host.js --shadow,
 //    one file per process, main validates the path);
+//  - the analyser of the library's files (engine-host.js --analyse), below
+//    normal too: started by the first file, closed after 30 s without any,
+//    given up when a file takes more than 5 min;
 //  - recordings: Save dialog, then a rename (instant, same drive) or, across
 //    drives only, a copy into "<dest>.part" verified (size, first and last
 //    MiB) and renamed, before the original in <dataDir>/recordings is
@@ -41,11 +45,16 @@ const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
 
+// What the engine decodes by itself (om/formats.h; it goes by the content of the file, not by its name)
+const ENGINE_EXT = new Set(['.wav', '.aif', '.aiff', '.aifc', '.flac', '.mp3']);
+const WAV_EXT = new Set(['.wav']);
 const SHADOW_EXT = new Set(['.mp3', '.wav', '.flac', '.ogg', '.oga', '.m4a', '.aac', '.opus', '.webm', '.aif', '.aiff', '.wma', '.mp4']);
 const MIB = 1024 * 1024;
 const COPY_CHUNK = 4 * MIB;          // cross-drive copy of a recording: aborted between chunks at quit
 const IDLE_SHUTDOWN_MS = 15000;      // a host no page uses is shut down after this
 const QUIT_GRACE_MS = 2000;          // {type:'shutdown'} -> exit, else killed (the recording is finalized first)
+const ANALYSER_IDLE_MS = 30000;      // the analyser process is closed after this without a file
+const ANALYSER_TIMEOUT_MS = 5 * 60 * 1000;  // one file (a disk that no longer answers, a decoder that loops)
 
 // Inside the installer the .node lives next to app.asar (asarUnpack).
 function unpacked(p) {
@@ -194,6 +203,8 @@ function install(opts) {
   const showItemInFolder = opts.showItemInFolder || ((p) => shell.showItemInFolder(p));
   const idleShutdownMs = Number(opts.idleShutdownMs) > 0 ? Number(opts.idleShutdownMs) : IDLE_SHUTDOWN_MS;
   const quitGraceMs = Number(opts.quitGraceMs) > 0 ? Number(opts.quitGraceMs) : QUIT_GRACE_MS;
+  const analyserIdleMs = Number(opts.analyserIdleMs) > 0 ? Number(opts.analyserIdleMs) : ANALYSER_IDLE_MS;
+  const analyserTimeoutMs = Number(opts.analyserTimeoutMs) > 0 ? Number(opts.analyserTimeoutMs) : ANALYSER_TIMEOUT_MS;
   // PCM memory limit of the host (0 / absent: the host takes ~40 % of the RAM)
   const maxPcmBytes = Number(opts.maxPcmBytes) > 0 ? Math.floor(Number(opts.maxPcmBytes)) : 0;
   const mover = makeRecordingMover(opts.fsOps || {});
@@ -218,6 +229,7 @@ function install(opts) {
     const wc = mainContents();
     return !!wc && e && e.sender === wc;
   };
+  const fromMainFrame = (e) => fromMainWindow(e) && !!e.senderFrame && e.senderFrame === e.sender.mainFrame;
 
   // Child stdout / stderr, line by line, like the renderer console.
   function pipeLogs(child, tag) {
@@ -406,6 +418,61 @@ function install(opts) {
     });
   }
 
+  // ---- the library's analyser --------------------------------------------------
+  // Files of the library, a few at a time, in a process of their own: a
+  // damaged one can't stop the music, and none takes its CPU.
+  let analyser = null;   // { child, files: Map(id -> settle), lastId, idle }
+
+  function startAnalyser() {
+    const child = utilityProcess.fork(hostScript, ['--analyse'], { serviceName: 'OpenMix analysis', stdio: 'pipe' });
+    const a = { child, files: new Map(), lastId: 0, idle: null };
+    pipeLogs(child, '--analyse');
+    belowNormal(child);
+    child.on('message', (m) => {
+      const settle = m && a.files.get(m.id);
+      if (settle) settle(m.result);
+    });
+    child.once('exit', (code) => {
+      if (analyser === a) analyser = null;
+      for (const settle of [...a.files.values()]) settle({ ok: false, error: 'crashed', code });
+    });
+    return a;
+  }
+
+  // (nothing to finalize: whatever it was doing is answered "crashed")
+  function stopAnalyser() {
+    const a = analyser;
+    if (!a) return;
+    analyser = null;
+    clearTimeout(a.idle);
+    try { a.child.kill(); } catch { /* gone */ }
+  }
+
+  function analyseFile(job) {
+    return new Promise((resolve) => {
+      try {
+        if (!analyser) analyser = startAnalyser();
+      } catch (err) {
+        resolve({ ok: false, error: String((err && err.message) || err) });
+        return;
+      }
+      const a = analyser;
+      const id = ++a.lastId;
+      clearTimeout(a.idle);
+      const timer = setTimeout(() => {
+        log('analysis given up:', job.path);
+        if (analyser === a) stopAnalyser();
+      }, analyserTimeoutMs);
+      a.files.set(id, (result) => {
+        a.files.delete(id);
+        clearTimeout(timer);
+        if (!a.files.size && analyser === a) a.idle = setTimeout(stopAnalyser, analyserIdleMs);
+        resolve(result);
+      });
+      a.child.postMessage({ id, modulePath, job });
+    });
+  }
+
   // ---- IPC --------------------------------------------------------------------------
   ipcMain.handle('engine-info', async () => {
     const st = await moduleState();
@@ -514,6 +581,111 @@ function install(opts) {
     return true;
   });
 
+  // A local audio file named by the renderer. No UNC path, no device, no stream.
+  const localAudio = (p, ext) => plainLocalPath(p) && !p.slice(2).includes(':') && ext.has(path.extname(p).toLowerCase());
+  const localTrack = (p) => localAudio(p, ENGINE_EXT);
+  const localWav = (p) => localAudio(p, WAV_EXT);
+  const validLoadId = (n) => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff;
+  // The real path of a track the engine can read: { path } or { error }
+  async function realTrack(p) {
+    try {
+      const resolved = await fsp.realpath(p);
+      if (!localTrack(resolved)) return { error: 'invalid target' };
+      return (await fsp.stat(resolved)).isFile() ? { path: resolved } : { error: 'not a file' };
+    } catch {
+      return { error: 'not found' };
+    }
+  }
+
+  // What the engine decodes from files (SPEC.md §7.5): a track, or the four
+  // files of its separated stems. The renderer names them, main checks them: a
+  // command port never opens a path (§15.6). {ok:true} only means "sent"; the
+  // rest arrives as engine events, and so does the refusal of a file that does
+  // not hold what its name says: the page then decodes it with Chromium.
+  ipcMain.handle('engine-load-file', async (e, request) => {
+    if (!fromMainFrame(e)) return { ok: false, error: 'not the main frame' };
+    const r = request || {};
+    const stems = r.kind === 'stems';
+    const named = stems ? r.paths : [r.path];
+    const loadIds = stems ? r.loadIds : [r.loadId];
+    if (!Array.isArray(named) || named.length !== (stems ? 4 : 1) || !named.every(localTrack)) return { ok: false, error: 'unsupported' };
+    if (!Array.isArray(loadIds) || loadIds.length !== (stems ? 3 : 1) || !loadIds.every(validLoadId)) return { ok: false, error: 'invalid loadId' };
+    const paths = [];
+    for (const p of named) {
+      const file = await realTrack(p);
+      if (file.error) return { ok: false, error: file.error };
+      paths.push(file.path);
+    }
+    if (!host) return { ok: false, error: 'engine not running' };
+    host.postMessage({
+      type: 'load-file',
+      request: stems
+        ? { kind: 'stems', loadIds, epoch: r.epoch, paths, track: r.track, begun: !!r.begun, lag: r.lag }
+        : {
+            loadId: r.loadId, epoch: r.epoch, path: paths[0], kind: r.kind, sampleRate: r.sampleRate, begun: !!r.begun,
+            bands: !!r.bands, tempo: !!r.tempo, key: !!r.key, range: r.range, imported: r.imported
+          }
+    });
+    return { ok: true };
+  });
+
+  // Tempo, key and little waveform of a file of the library (SPEC.md §7.6),
+  // without the engine host. {ok:false}: the page decodes the file with
+  // Chromium, unless it is "tooLong".
+  ipcMain.handle('engine-analyse-file', async (e, request) => {
+    if (!fromMainFrame(e)) return { ok: false, error: 'not the main frame' };
+    const r = request || {};
+    if (!localTrack(r.path)) return { ok: false, error: 'unsupported' };
+    const file = await realTrack(r.path);
+    if (file.error) return { ok: false, error: file.error };
+    if (!(await moduleState()).available) return { ok: false, error: 'unsupported' };
+    return analyseFile({
+      path: file.path, columns: r.columns, tempo: !!r.tempo, key: !!r.key, range: r.range, maxSeconds: r.maxSeconds
+    });
+  });
+
+  // Native WAV envelopes run in an isolated, below-normal utility process.
+  // Never queue a second full-file read behind an outdated waveform request.
+  let waveformBusy = false;
+  ipcMain.handle('engine-wav-envelope', async (e, request) => {
+    if (!fromMainFrame(e)) return { ok: false, error: 'not the main frame' };
+    if (waveformBusy) return { ok: false, error: 'busy' };
+    const { path: file, sampleRate, frames, channels } = request || {};
+    if (!localWav(file)) return { ok: false, error: 'invalid waveform path' };
+    if (!Number.isSafeInteger(sampleRate) || sampleRate < 4000 || sampleRate > 384000 ||
+        !Number.isSafeInteger(frames) || frames < 1 || frames > 4294967295 ||
+        (channels !== 1 && channels !== 2)) return { ok: false, error: 'invalid waveform format' };
+    const bins = Math.ceil(frames * 400 / sampleRate);
+    const fineBins = Math.ceil(frames * 4000 / sampleRate);
+    const bytes = 8 * bins + 2 * fineBins;
+    if (bytes > 32 * MIB) return { ok: false, error: 'waveform memory limit' };
+    waveformBusy = true;
+    try {
+      const resolved = await fsp.realpath(file);
+      if (!localWav(resolved)) return { ok: false, error: 'invalid waveform target' };
+      const before = await fsp.stat(resolved);
+      if (!before.isFile() || before.size < 12) return { ok: false, error: 'invalid WAV file' };
+      const job = { path: resolved, sampleRate, frames, channels };
+      const result = await runHelper('--wav-envelope', { modulePath, job }, 'OpenMix WAV waveform', 30000);
+      if (!result || !result.ok) return { ok: false, error: result?.error || 'waveform unavailable' };
+      const after = await fsp.stat(resolved);
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== after.ino)
+        return { ok: false, error: 'WAV changed during analysis' };
+      if (result.sampleRate !== sampleRate || result.frames !== frames || result.channels !== channels ||
+          result.perSecond !== 400 || result.finePps !== 4000 || result.bytes !== bytes ||
+          !(result.top instanceof Float32Array) || result.top.length !== bins ||
+          !(result.bottom instanceof Float32Array) || result.bottom.length !== bins ||
+          !(result.fineTop instanceof Int8Array) || result.fineTop.length !== fineBins ||
+          !(result.fineBottom instanceof Int8Array) || result.fineBottom.length !== fineBins)
+        return { ok: false, error: 'invalid native waveform' };
+      return result;
+    } catch {
+      return { ok: false, error: 'waveform analysis failed' };
+    } finally {
+      waveformBusy = false;
+    }
+  });
+
   // Shadow decodes run one at a time, each in its own below-normal process.
   let shadowQueue = Promise.resolve();
   ipcMain.handle('engine-shadow-decode', (e, job) => {
@@ -558,6 +730,7 @@ function install(opts) {
   // (which skips will-quit) must await it first (SPEC.md §6.5 merge notes).
   async function shutdown() {
     cancelIdleShutdown();
+    stopAnalyser();
     const tasks = [mover.abortCopies(quitGraceMs)];
     if (host) tasks.push(retireHost('OpenMix is closing'));
     for (const p of retiring) tasks.push(p);
@@ -567,6 +740,7 @@ function install(opts) {
   let quitting = false;
   app.on('will-quit', (event) => {
     if (quitting) return;
+    stopAnalyser();
     if (!host && !retiring.size && !mover.running()) return;
     quitting = true;
     event.preventDefault();

@@ -72,16 +72,26 @@ test('unsaved recordings found at startup (rec.list) are offered', async () => {
   assert.deepEqual(ev.files, files);
 });
 
-test('a fallback during a recording reports the kept file; stopping then offers it', async () => {
+test('C++ host exit reports the interrupted recording and preserves its WAV path for saving', async () => {
   const t = await makeEngine(NativeEngine);
-  await drive(t.clock, t.engine.startRecording());
+  const started = await drive(t.clock, t.engine.startRecording());
+  assert.equal(started.ok, true);
+  assert.equal(started.path, PATH);
+  assert.equal(t.engine.recording, true);
   t.engine._onExit({ code: 1 });
-  await t.clock.advance(2000);
-  const ev = t.events.find((e) => e.type === 'rec.status' && e.fallback);
-  assert.equal(ev.path, PATH);
+  await t.clock.advance(100);
+  assert.equal(t.engine.status, 'failed');
+  assert.equal(t.engine.recording, false);
+  assert.equal(t.engine._web, null);
+  assert.deepEqual(t.webLog, []);
+  const interrupted = t.events.filter((e) => e.type === 'rec.status' && e.active === false && e.error);
+  assert.equal(interrupted.length, 1, 'one recording interruption notification');
+  assert.equal(interrupted[0].path, PATH);
+  assert.match(interrupted[0].error, /engine host exited/i);
   const res = await drive(t.clock, stopAndSaveRecording(t.engine, t.om));
-  assert.equal(res.kind, 'saved', 'the file the engine wrote is still offered');
+  assert.equal(res.kind, 'saved', 'the interrupted WAV remains available for saving');
   assert.equal(t.om.calls.find((c) => c[0] === 'saveRecording')[1], PATH);
+  assert.equal(t.host.cmds('rec.stop').length, 0, 'no commands sent to the exited host');
 });
 
 test('reconnect after a renderer reload during a recording: it is finalized at connect, then offered by rec.list', async () => {
@@ -113,14 +123,18 @@ test('reconnect after a renderer reload during a recording: it is finalized at c
   assert.equal(t2.host.cmds('rec.stop').length, 0);
 });
 
-test('REC pressed while the engine falls back: startRecording resolves {ok:false} (app.js shows recording_error)', async () => {
-  // e2e-proxy: app.js used to take the MediaRecorder path then, with engine.recDest still null (TypeError)
+test('REC after a C++ host failure reports an explicit error without starting Web Audio', async () => {
   const t = await makeEngine(NativeEngine);
-  t.host.silent = true;                       // hung host: the liveness rule starts the fallback
-  await t.clock.advance(4300);              // 3 s silence + 1 s ping
-  const during = t.engine.status;
+  t.host.silent = true;
+  await t.clock.advance(4300);
+  assert.equal(t.engine.status, 'failed');
   const r = await drive(t.clock, t.engine.startRecording({ name: 'x' }));
-  assert.ok(during === 'falling-back' || during === 'web', during);
   assert.equal(r.ok, false);
+  assert.match(r.error, /not active|not responding|unavailable/i);
+  assert.equal(t.engine.recording, false);
+  assert.equal(t.engine.recDest, null);
   assert.equal(t.host.cmds('rec.start').length, 0);
+  assert.equal(t.engine._web, null);
+  assert.deepEqual(t.webLog, []);
+  assert.equal(t.events.filter((e) => e.type === 'engine-failed').length, 1);
 });

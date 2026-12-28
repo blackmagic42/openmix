@@ -1,8 +1,9 @@
 // Flat C interface of libopenmix (owner: host): om_engine.h implemented on
-// top of om::Engine, plus the engine-less helpers (device list, VST scan for
-// the scan process, shadow decode for the shadow process). No C++ exception
-// crosses this boundary. The om_state layout is asserted here (no implicit
-// padding: a later out-of-process engine shares it). SPEC.md §6.
+// top of om::Engine, plus the engine-less helpers (device list, analysis of a
+// file for the analysis process, VST scan for the scan process, shadow decode
+// for the shadow process). No C++ exception crosses this boundary. The
+// om_state layout is asserted here (no implicit padding: a later
+// out-of-process engine shares it). SPEC.md §6.
 #include "om/om_engine.h"
 
 #include <cstddef>
@@ -14,6 +15,7 @@
 
 #include "om/device.h"
 #include "om/engine.h"
+#include "om/file_analysis.h"
 #include "om/json.h"
 #include "om/shadow.h"
 #include "om/vst_insert.h"
@@ -247,6 +249,32 @@ void om_pcm_abort(om_engine* e, uint32_t load_id) {
   if (e) e->engine.pcmAbort(load_id);
 }
 
+om_result om_engine_load_file(om_engine* e, const char* json, size_t len, char* err, size_t err_len) {
+  if (!e || !json) return OM_ERR_INVALID;
+  try {
+    std::string msg;
+    if (e->engine.loadFile(std::string_view(json, len), &msg)) return OM_OK;
+    copyErr(err, err_len, msg);
+    return OM_ERR_INVALID;
+  } catch (...) {
+    copyErr(err, err_len, "load failed");
+    return OM_ERR_INTERNAL;
+  }
+}
+
+om_result om_engine_take_array(om_engine* e, uint32_t load_id, int32_t which, om_array_fn fn, void* user) {
+  if (!e || !fn || which < 0 || which >= static_cast<int32_t>(om::TrackArray::Count)) return OM_ERR_INVALID;
+  try {
+    om::TrackArrayData a;
+    if (!e->engine.takeTrackArray(load_id, static_cast<om::TrackArray>(which), a)) return OM_ERR_NOT_FOUND;
+    if (!a.s8.empty()) fn(user, a.s8.data(), a.s8.size());
+    else fn(user, a.f32.data(), a.f32.size() * sizeof(float));
+    return OM_OK;
+  } catch (...) {
+    return OM_ERR_INTERNAL;
+  }
+}
+
 om_result om_engine_pump(om_engine* e) {
   if (!e) return OM_ERR_INVALID;
   try {
@@ -328,6 +356,19 @@ om_result om_vst_scan(const char* paths_json, size_t len, om_event_fn fn, void* 
       }
     }
     const std::string text = om::json::stringify(arr);
+    fn(user, text.data(), text.size());
+    return OM_OK;
+  } catch (...) {
+    return OM_ERR_INTERNAL;
+  }
+}
+
+om_result om_analyse_file(const char* job_json, size_t len, om_event_fn fn, void* user) {
+  if (!job_json || !fn) return OM_ERR_INVALID;
+  try {
+    om::FileAnalysisRequest request;
+    if (!om::parseFileAnalysis(std::string_view(job_json, len), request, nullptr)) return OM_ERR_INVALID;
+    const std::string text = om::fileAnalysisJson(om::analyseFile(request));
     fn(user, text.data(), text.size());
     return OM_OK;
   } catch (...) {

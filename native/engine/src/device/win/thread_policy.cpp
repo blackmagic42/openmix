@@ -45,6 +45,10 @@ void* promoteAudioThread(const char* mmcssTask, std::string* err) {
 
 void raiseServiceThreadPriority() noexcept { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
 
+void setWorkerThreadBackground(bool background) noexcept {
+  SetThreadPriority(GetCurrentThread(), background ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+}
+
 void demoteAudioThread(void* handle) {
   if (handle) AvRevertMmThreadCharacteristics(static_cast<HANDLE>(handle));
 }

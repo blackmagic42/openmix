@@ -33,7 +33,7 @@ const sdkDir = path.join(root, 'native', 'vst3sdk');
 // ONE engine build at a time on the PC: the lock always lives in the real
 // tree, also for builds of a private copy (--source).
 const lockPath = path.join(realEngineDir, '.build.lock');
-const MODULES = ['core', 'device', 'decoder', 'deck', 'mixer', 'fx', 'sync', 'vst'];
+const MODULES = ['core', 'device', 'decoder', 'formats', 'analysis', 'deck', 'mixer', 'fx', 'sync', 'vst'];
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);

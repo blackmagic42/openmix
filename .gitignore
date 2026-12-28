@@ -33,3 +33,5 @@ native/engine/build-host/
 native/engine/goldens/
 native/engine/patches/
 native/engine/.build.lock
+# Native application: build output and captures
+native/app/build/

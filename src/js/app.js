@@ -1,7 +1,7 @@
 import { createAudioEngine, stopAndSaveRecording, revealRecording, recordingStamp, rememberOutputDevices,
   KEYLOCK_PRECISION_KEY, LateBadge } from './native-engine.js';
 import { decodeStemSet } from './stems.js';
-import { Library } from './library.js';
+import { Library, playlistAddedAt } from './library.js';
 import { GamepadManager } from './gamepad.js';
 import { computeBandPeaks, drawZoom, drawOverview, setWavePalette } from './waveform.js';
 import { MidiManager, MIDI_ACTIONS_DECK, MIDI_ACTIONS_GLOBAL } from './midi.js';
@@ -1615,54 +1615,63 @@ const stemPending = [null, null, null, null]; // { track, p } per deck
 let stemsEngine = null;
 window.api.stemsInfo?.().then((r) => { stemsEngine = r; }).catch(() => {});
 
-// Decoding, the INST merge (bass + melodies) and the sample-exact alignment of
-// the stems to the track live in stems.js (alignStems, decodeStemSet), shared
-// with the native engine's fallback (it rebuilds the stems from the cache).
+// The engine reads the four files, merges bass + melodies (INST) and aligns
+// them to the track by itself (deck.openStems). stems.js (alignStems,
+// decodeStemSet) does the same here for the files the engine does not read.
 
 function ensureStems(i, silent) {
   const deck = engine.decks[i];
   const ui = deckUI[i];
   const track = deck.track;
+  const buffer = deck.buffer;
+  const current = () => deck.track === track && deck.buffer === buffer;
   if (deck.stems) return Promise.resolve(true);
-  if (!track || !track.path) {
+  if (!track || !track.path || !buffer) {
     if (!silent) flashStatus(t('stems_need_track'));
     return Promise.resolve(false);
   }
   const pend = stemPending[i];
-  if (pend && pend.track === track) {
+  if (pend && pend.track === track && pend.buffer === buffer) {
     if (!silent) flashStatus(t('stems_deck_running', { n: i + 1 }));
     return pend.p;
   }
   ui.stemBtns.forEach((b) => b.classList.add('loading'));
   if (!silent) flashStatus(t('stems_running'));
   const run = async () => {
-    // the track changed while waiting in the queue: nothing to do
-    if (engine.decks[i].track !== track) return false;
+    // A reload can reuse the same track object with a different PCM buffer.
+    if (!current()) return false;
+    if (deck.stems) return true;
     stemBusy = true;
     try {
       const res = await window.api.stemsSeparate(track.path);
+      if (!current()) return false;
       if (!res.ok) {
         if (!silent) flashStatus(t('stems_separation_error', { error: res.error }));
         else console.log(`[midi] stems deck ${i + 1}: ${res.error}`);
         return false;
       }
-      if (engine.decks[i].track !== track) return false;
-      // INST = bass + melodies: both are always muted/restored
-      // TOGETHER, so they're merged into a single buffer (−25 % memory:
-      // 4 decoded stems weigh ~500 MB per 6-min track), then aligned to the
-      // track (stems.js). The track may have changed during the separation.
-      const set = await decodeStemSet(res.stems, engine.ctx, {
-        orig: deck.buffer,
-        isCancelled: () => engine.decks[i].track !== track
-      });
-      if (!set) return false;
+      let set = await deck.openStems(res.stems);
+      if (set === false || !current()) return false;
+      if (!set) {
+        // Merge bass and melodies, then align to the exact buffer requested
+        // (decoded again when only the engine has its samples).
+        set = await decodeStemSet(res.stems, engine.ctx, {
+          orig: buffer.file ? await samplerDecode(track.path) : buffer,
+          isCancelled: () => !current()
+        });
+        if (!set || !current()) return false;
+        deck.stems = set.stems;
+      }
       if (set.lag) console.log(`[midi] stems deck ${i + 1}: realigned by ${(set.lag * 1000).toFixed(1)} ms to the track`);
-      deck.stems = set.stems;
-      ui.stemBtns.forEach((b) => b.classList.add('ready'));
-      flashStatus(t('stems_ready', { n: i + 1 }));
+      // During recovery the C++ audio thread must confirm the selected
+      // source and all saved gains before the UI can announce readiness.
+      if (!deck._stemRecoveryPending) {
+        ui.stemBtns.forEach((b) => b.classList.add('ready'));
+        flashStatus(t('stems_ready', { n: i + 1 }));
+      }
       return true;
     } catch (err) {
-      if (!silent) flashStatus(t('stems_separation_exception', { error: err.message || err }));
+      if (!silent && current()) flashStatus(t('stems_separation_exception', { error: err.message || err }));
       return false;
     } finally {
       stemBusy = false;
@@ -1670,10 +1679,13 @@ function ensureStems(i, silent) {
   };
   const p = stemJob.then(run, run);
   stemJob = p.catch(() => false);
-  stemPending[i] = { track, p };
+  stemPending[i] = { track, buffer, p };
   p.finally(() => {
-    if (stemPending[i] && stemPending[i].p === p) stemPending[i] = null;
-    if (!stemPending[i]) ui.stemBtns.forEach((b) => b.classList.remove('loading'));
+    if (stemPending[i]?.p !== p) return;
+    stemPending[i] = null;
+    if (current() && !(deck._stemRecoveryPending && deck._stemStreams)) {
+      ui.stemBtns.forEach((b) => b.classList.remove('loading'));
+    }
   });
   return p;
 }
@@ -1717,9 +1729,23 @@ function autoPrepareStems(i) {
 async function stemPress(i, group) {
   const deck = engine.decks[i];
   const ui = deckUI[i];
-  engine.resume();
+  const track = deck.track;
+  const buffer = deck.buffer;
+  const recovering = !!deck._stemRecoveryPending;
+  if (!recovering) engine.resume();
   const firstTime = !deck.stemsOn;
   if (!deck.stems && !(await ensureStems(i, false))) return;
+  // A different track may have replaced this one during separation.
+  if (deck.track !== track || deck.buffer !== buffer || !deck.stems) return;
+  if (deck._stemRecoveryPending) {
+    // Retry a failed transfer without resetting the saved mix. A transfer
+    // already in progress is reused by NativeDeck.loadStems().
+    deck.loadStems(deck.stems);
+    return;
+  }
+  // A press used to rebuild the stems must never toggle a saved mute,
+  // even when the transfer completed before the await returned.
+  if (recovering) return;
   if (!deck.stemsOn) {
     deck.loadStems(deck.stems);
     ui._stemState = { vocals: true, drums: true, inst: true };
@@ -2834,7 +2860,8 @@ function flashStatusAction(msg, label, action) {
 const library = new Library(engine.ctx, {
   onListChanged: renderLibrary,
   onSelectionChanged: () => updateSelectionUI(),
-  // BPM analysis is only allowed to run when NO deck is playing
+  // While a deck plays, the page decodes nothing for the library: only the
+  // files the C++ engine reads are analysed, one at a time (see library.js)
   canAnalyze: () => !engine.decks.some((d) => d.playing),
   onTrackUpdated: (t) => {
     const row = rowByTrack.get(t);
@@ -2937,10 +2964,14 @@ function markTakenRows() {
 
 // Sortable headers: click = ascending → descending → original order
 function updateSortHeaders() {
+  const { col, dir } = library.sort;
   document.querySelectorAll('#lib-table th[data-sort]').forEach((th) => {
-    const on = library.sort.col === th.dataset.sort;
+    if (th.dataset.sort === 'addedAt') th.classList.toggle('hidden', !library.showAddedAt);
+    const on = col === th.dataset.sort;
     th.classList.toggle('sorted', on);
-    th.dataset.dir = on ? (library.sort.dir === 1 ? 'asc' : 'desc') : '';
+    th.dataset.dir = on ? (dir === 1 ? 'asc' : 'desc') : '';
+    if (on) th.setAttribute('aria-sort', dir === 1 ? 'ascending' : 'descending');
+    else th.removeAttribute('aria-sort');
   });
 }
 document.querySelectorAll('#lib-table th[data-sort]').forEach((th) => {
@@ -2974,14 +3005,18 @@ function renderLibrary() {
   // Playlist buttons: back + play visible when a playlist is open
   const plBackBtn = document.getElementById('btn-pl-back');
   const plPlayBtn = document.getElementById('btn-pl-play');
+  const inPlaylist = library.inPlaylist;
   if (plBackBtn) {
-    const inside = library.mode === 'pl' && !!library.plOpen;
-    plBackBtn.classList.toggle('hidden', !inside);
-    plPlayBtn.classList.toggle('hidden', !inside);
+    plBackBtn.classList.toggle('hidden', !inPlaylist);
+    plPlayBtn.classList.toggle('hidden', !inPlaylist);
   }
   updateNewDirBtn();
   const list = library.filtered.slice(0, 3000);
-  const inPlaylist = library.mode === 'pl' && library.plOpen;
+  const showAddedAt = library.showAddedAt;
+  const dateFormat = showAddedAt && new Intl.DateTimeFormat(getLang(), {
+    day: '2-digit', month: '2-digit', year: 'numeric'
+  });
+  const timeFormat = showAddedAt && new Intl.DateTimeFormat(getLang(), { timeStyle: 'medium' });
   list.forEach((track, idx) => {
     const tr = document.createElement('tr');
     if (idx === library.selection) tr.className = 'selected';
@@ -3007,6 +3042,13 @@ function renderLibrary() {
       <td class="col-key"></td>
       <td class="col-dur">${track.duration ? formatTime(track.duration) : ''}</td>
     `;
+    if (showAddedAt) {
+      const cell = tr.insertCell();
+      const addedAt = playlistAddedAt(track);
+      cell.className = 'col-added';
+      cell.textContent = addedAt ? dateFormat.format(addedAt) : '—';
+      cell.title = addedAt ? `${cell.textContent} ${timeFormat.format(addedAt)}` : t('playlist_date_unknown');
+    }
     fillPreviewCell(tr.children[1], track);
     fillKeyCell(tr.children[5], track);
     const isNavRow = track.plRow || track.fsRow || track.scRootRow || track.plRootRow || track.scLikes || track.fsUpRow || track.scAccountRow;
@@ -3145,13 +3187,7 @@ function showPlaylistMenu(e, p) {
     d.addEventListener('click', () => { hideCtxMenu(); fn(); });
     ctxMenu.appendChild(d);
   };
-  addItem(t('play_active_deck_menu'), () => {
-    if (!p.tracks.length) return;
-    const i = activeDeck;
-    deckQueues[i] = p.tracks.slice(1).map(t => ({ ...t }));
-    updateQueueUI(i);
-    loadTrackToDeck(i, { ...p.tracks[0] }, true);
-  });
+  addItem(t('play_active_deck_menu'), () => playPlaylist(p));
   addItem(t('export_usb_label'), async () => {
     if (!p.tracks.length) {
       flashStatus(t('playlist_empty'));
@@ -3160,7 +3196,7 @@ function showPlaylistMenu(e, p) {
     flashStatus(t('export_preparing', { name: p.name }));
     // SoundCloud tracks are streamed, never exported (main leaves them out
     // and counts them: skippedSc)
-    const items = p.tracks.map(ref => library.exportData(ref));
+    const items = library.playlistTracks(p).map(ref => library.exportData(ref));
     const res = await window.api.exportPlaylist(p.name, items);
     if (res.ok) {
       const sc = res.skippedSc ? t('export_sc_skipped', { n: res.skippedSc }) : '';
@@ -3446,17 +3482,28 @@ async function loadTrackToDeck(i, track, autoplay = false) {
   ui.loading = job;
   ui.title.textContent = t('loading_title', { name: track.name });
   try {
-    const { buffer, bpm, beatOffset, beats, gridShift, barAnchor, hotCues, musicKey } = await library.loadForDeck(track,
+    const { buffer, wave, bpm, beatOffset, beats, gridShift, barAnchor, hotCues, musicKey } = await library.loadForDeck(track,
       (msg) => { if (ui.loading === job) ui.title.textContent = `${msg} ${track.name}`; },
-      () => job.cancelled);
+      () => job.cancelled,
+      { openFile: (request) => engine.decks[i].openFile(request) });
     if (job.cancelled) return;
-    const peaks = await computeBandPeaks(buffer);
+    // (the engine measures the waveform of the files it reads itself: it comes after the track)
+    const peaks = wave ? null : await computeBandPeaks(buffer, 400, { path: track.path });
     if (job.cancelled) return;
     // real colored preview in the list (free: peaks already computed)
-    library.setPreviewFromPeaks(track, peaks);
+    if (peaks) library.setPreviewFromPeaks(track, peaks);
     // SAVED hot cues come back on every load (like
     // Rekordbox — David's request, reversing the "blank load" choice)
     engine.decks[i].loadTrack({ buffer, bpm, peaks, track, beatOffset, hotCues: (hotCues || []).slice(), beats, gridShift, barAnchor });
+    if (wave) {
+      wave.then((measured) => {
+        if (!measured) return;
+        library.setPreviewFromPeaks(track, measured);
+        if (engine.decks[i].buffer !== buffer) return; // another track has been loaded since
+        engine.decks[i].peaks = measured;
+        remotePushWave(i);
+      });
+    }
     ui.cueOwner = Array(10).fill(null);
     ui.loopOwner = null;
     ui.title.textContent = track.name;
@@ -6560,41 +6607,16 @@ const recTime = document.getElementById('rec-time');
 let recorder = null;
 let recStart = 0;
 
+// The C++ engine records the master directly to a 24-bit WAV.
 btnRec.addEventListener('click', async () => {
-  engine.resume();
-  // NATIVE engine: the engine writes the master to a 24-bit WAV on disk
-  // itself (never deleted by the app); MediaRecorder stays for the Web engine
-  // (while it falls back, engine.recDest may not exist yet: the native path
-  // answers "native engine not active" instead of throwing)
-  if ((!recorder && (engine.isNative || engine.status === 'falling-back')) || (recorder && recorder.native)) {
-    nativeRecToggle();
+  if (engine.status === 'failed') {
+    flashStatus(t('recording_error', { error: engineReasonText(engine.fallbackReason, engine.fallbackCode) }));
     return;
   }
-  if (!recorder) {
-    const chunks = [];
-    recorder = new MediaRecorder(engine.recDest.stream, {
-      mimeType: 'audio/webm;codecs=opus',
-      audioBitsPerSecond: 192000
-    });
-    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-    recorder.onstop = async () => {
-      const blob = new Blob(chunks, { type: 'audio/webm' });
-      const data = new Uint8Array(await blob.arrayBuffer());
-      const d = new Date();
-      const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}h${String(d.getMinutes()).padStart(2, '0')}`;
-      const res = await window.api.saveRecording(data, `TurboMix ${stamp}.webm`);
-      flashStatus(res.ok ? t('recording_saved', { path: res.path }) : t('recording_canceled'));
-    };
-    recorder.start(1000);
-    recStart = performance.now();
-    btnRec.classList.add('on');
-    recTime.classList.remove('hidden');
-    flashStatus(t('rec_mix_recording_status'));
-  } else {
-    recorder.stop();
-    recorder = null;
-    btnRec.classList.remove('on');
-    recTime.classList.add('hidden');
+  try {
+    await nativeRecToggle();
+  } catch (err) {
+    flashStatus(t('recording_error', { error: err.message || String(err) }));
   }
 });
 
@@ -6661,11 +6683,70 @@ function onNativeEngineEvent(ev) {
     if (ev.reason === 'lost') flashStatus(t('device_lost'));
     else if (ev.reason === 'restored') flashStatus(t('device_restored'));
     refreshEngineStatus();
+  } else if (ev.type === 'engine-recovering') {
+    refreshKeylockPrecision();
+    const message = getLang() === 'fr'
+      ? 'Reconnexion au moteur audio C++…'
+      : 'Reconnecting to the C++ audio engine…';
+    const status = document.getElementById('set-engine-status');
+    if (status) status.textContent = message;
+    if (!libStatus.querySelector('button')) flashStatus(message);
+  } else if (ev.type === 'engine-recovered') {
+    refreshEngineStatus();
+    // Keep the recovery instructions visible for decks awaiting stems.
+    if (!ev.pausedDecks?.length && !libStatus.querySelector('button')) {
+      flashStatus(t('engine_native_active', { device: engine.nativeInfo().device || '' }));
+    }
+  } else if (ev.type === 'stems-unavailable' || ev.type === 'stems-restored') {
+    const i = ev.deck;
+    if (!Number.isInteger(i) || i < 0 || i >= engine.decks.length) return;
+    const deck = engine.decks[i];
+    const ui = deckUI[i];
+    if (!deck?.buffer || !ui?.stemBtns) return;
+    const restored = ev.type === 'stems-restored';
+    if (restored ? (deck._stemRecoveryPending || !deck.stemsOn) : !deck._stemRecoveryPending) return;
+    const pending = !restored && !!ev.pending;
+    const state = {};
+    for (const [group, keys] of Object.entries(STEM_GROUPS)) {
+      state[group] = keys.every(k => deck.stemGains[k].gain.value > 0);
+    }
+    ui._stemState = state;
+    for (const button of ui.stemBtns) {
+      button.classList.toggle('loading', pending);
+      button.classList.toggle('ready', restored);
+      button.classList.toggle('on', restored && !!state[button.dataset.s]);
+      button.disabled = pending;
+    }
+    // Never start playback or reset a saved gain from a UI notification.
+    if (!libStatus.querySelector('button')) {
+      const n = i + 1;
+      if (restored) flashStatus(t('stems_ready', { n }));
+      else if (pending) flashStatus(t('stems_deck_running', { n }));
+      else flashStatus(getLang() === 'fr'
+        ? `Deck ${n} en pause — appuie sur VOX, DRM ou INST pour restaurer les stems et leurs réglages.`
+        : `Deck ${n} paused — press VOX, DRM or INST to restore the stems and their saved levels.`);
+    }
   } else if (ev.type === 'native-active') {
     refreshEngineStatus();
   } else if (ev.type === 'pcm-memory') {
     // the engine's PCM memory limit refused stems or a sampler sound
     flashStatus(t(ev.kind === 'stems' ? 'engine_memory_stems' : 'engine_memory_sample'));
+  } else if (ev.type === 'track-refused') {
+    // the engine could not take this deck's track: the deck is empty again, the others play on
+    const i = ev.deck;
+    const ui = deckUI[i];
+    if (!ui) return;
+    if (!ui.loading) ui.title.textContent = t('load_error_title');
+    ui.cover.classList.add('hidden');
+    ui._coverTrack = null;
+    ui._keySig = null;
+    updateKeyUI(i);
+    resetStemsCol(i);
+    updateTempoLabel(i);
+    flashStatus(t('track_load_failed', { name: ev.track?.name || '', error: engineReasonText(ev.error, ev.memory ? 'memory' : null) }));
+  } else if (ev.type === 'track-incomplete') {
+    // unreadable from some point on: what the engine has goes on playing
+    flashStatus(t('track_incomplete', { n: ev.deck + 1, name: ev.track?.name || '' }));
   }
 }
 
@@ -6963,45 +7044,19 @@ document.getElementById('set-output').addEventListener('change', async (e) => {
   }
 });
 
-// --- AUDIO ENGINE: Standard (Web Audio) or Native (beta); applies at the next launch ---
-const setEngineSel = document.getElementById('set-engine');
-if (setEngineSel) {
-  let pref = 'web';
-  try { pref = localStorage.getItem('audioEngine') || 'web'; } catch { /* storage unavailable */ }
-  setEngineSel.value = ['web', 'native', 'native-exclusive'].includes(pref) ? pref : 'web';
-  setEngineSel.addEventListener('change', () => {
-    try { localStorage.setItem('audioEngine', setEngineSel.value); } catch { /* storage unavailable */ }
-    // device names are known here (Settings has the media permission): the native engine
-    // finds the chosen outputs at its next start even before labels are available
-    rememberOutputDevices().catch(() => {});
-    flashStatus(t('engine_restart_hint'));
-    refreshKeylockPrecision();
-  });
-}
-// --- PRECISE KEYLOCK (native engine only, off by default): the keylock grains aligned to a
-// fraction of a sample (pitch within half a cent). Off = exactly the Web engine's keylock.
-// Saved like the engine choice; the native engine gets it at connect and at every change.
+// The C++ engine owns playback and applies keylock precision immediately.
 const setKeylockPrecisionBox = document.getElementById('set-keylock-precision');
 if (setKeylockPrecisionBox) {
-  let on = false;
-  try { on = localStorage.getItem(KEYLOCK_PRECISION_KEY) === '1'; } catch { /* storage unavailable */ }
-  setKeylockPrecisionBox.checked = on;
+  setKeylockPrecisionBox.checked = engine.keylockPrecision;
+  setKeylockPrecisionBox.disabled = engine.status !== 'native';
   setKeylockPrecisionBox.addEventListener('change', () => {
     const v = setKeylockPrecisionBox.checked;
     try { localStorage.setItem(KEYLOCK_PRECISION_KEY, v ? '1' : '0'); } catch { /* storage unavailable */ }
-    if (typeof engine.setKeylockPrecision === 'function') engine.setKeylockPrecision(v);
-    refreshKeylockPrecision();
+    engine.setKeylockPrecision(v);
   });
 }
-// Only effective with the native engine: a hint while the Web engine plays, and the box
-// greyed out while the Web engine is also the one chosen (nothing to prepare for a restart)
 function refreshKeylockPrecision() {
-  const box = document.getElementById('set-keylock-precision');
-  const hint = document.getElementById('set-keylock-precision-hint');
-  const sel = document.getElementById('set-engine');
-  const nativeActive = !!engine.isNative && engine.status === 'native';
-  if (box) box.disabled = !nativeActive && (!sel || sel.value === 'web');
-  if (hint) hint.textContent = nativeActive ? '' : t('keylock_precision_web_hint');
+  if (setKeylockPrecisionBox) setKeylockPrecisionBox.disabled = engine.status !== 'native';
 }
 // Why the native engine stopped, for the user: a known cause in their
 // language, otherwise the engine's own (technical) reason
@@ -7591,7 +7646,7 @@ async function dlNewFolder() {
 const DIR_MIME = 'application/x-openmix-dir';
 function normFsPath(p) { return String(p || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase(); }
 function parentDir(p) { return String(p || '').replace(/[\\/]+$/, '').replace(/[\\/][^\\/]+$/, ''); }
-const AUDIO_FILE_RE = /\.(mp3|wav|flac|ogg|m4a|aac|opus|webm)$/i;
+const AUDIO_FILE_RE = /\.(mp3|wav|flac|aiff?|aifc|ogg|m4a|aac|opus|webm)$/i;
 function inNative(p) {
   if (!dlInfo || !dlInfo.root || !p) return false;
   const r = normFsPath(dlInfo.root);
@@ -8520,34 +8575,23 @@ async function importRekordboxXml() {
     return;
   }
   // 3) Merge: a playlist with the same name is UPDATED, not duplicated
-  let created = 0;
-  let updated = 0;
-  for (const f of found) {
-    const existing = library.playlists.find((p) => p.name === f.name);
-    if (existing) {
-      existing.tracks = f.tracks;
-      updated++;
-    } else {
-      library.playlists.push({ id: `rb-${Date.now()}-${created}`, name: f.name, tracks: f.tracks });
-      created++;
-    }
-  }
-  library.savePlaylists();
+  const { created, updated } = library.importRekordboxPlaylists(found);
   setLibTab('pl');
   library.closePlaylist();
   const skipMsg = skippedNoFile ? t('skip_streaming_tracks', { n: skippedNoFile }) : '';
   flashStatus(t('rekordbox_imported', { created, updated, skip: skipMsg }));
 }
 document.getElementById('btn-pl-import').addEventListener('click', importRekordboxXml);
-btnPlPlay.addEventListener('click', () => {
-  const p = library.plOpen;
+function playPlaylist(p) {
   if (!p || !p.tracks.length) return;
+  const tracks = library.playlistTracks(p);
   const i = activeDeck;
-  deckQueues[i] = p.tracks.slice(1).map(t => ({ ...t }));
+  deckQueues[i] = tracks.slice(1).map(t => ({ ...t }));
   updateQueueUI(i);
-  loadTrackToDeck(i, { ...p.tracks[0] }, true);
-  flashStatus(t('playlist_first_track_queue', { name: p.name, n: i + 1, count: p.tracks.length - 1 }));
-});
+  loadTrackToDeck(i, { ...tracks[0] }, true);
+  flashStatus(t('playlist_first_track_queue', { name: p.name, n: i + 1, count: tracks.length - 1 }));
+}
+btnPlPlay.addEventListener('click', () => playPlaylist(library.plOpen));
 
 // --- Right-click menu on a track: add to a playlist, remove… ---
 const ctxMenu = document.getElementById('ctx-menu');

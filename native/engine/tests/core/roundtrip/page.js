@@ -4,9 +4,10 @@
 // clock pings, heartbeat, a PCM handoff in float32 planar chunks from a
 // pool of 2 reused buffers posted WITHOUT a transfer list, pcm acks,
 // pcm.done, state events, refused and "full" messages, slow commands
-// answered asynchronously, the VST scan and shadow-decode helper processes,
-// recordings saved / kept / revealed, and engine-kill + engine-exit.
-// Returns the steps and the measured numbers. SPEC.md §6.4, §6.5, §7.2.
+// answered asynchronously, a track and its stems the engine reads from their
+// files, the VST scan and shadow-decode helper processes, recordings saved /
+// kept / revealed, and engine-kill + engine-exit.
+// Returns the steps and the measured numbers. SPEC.md §6.4, §6.5, §7.2, §7.5.
 'use strict';
 
 window.runRoundTrip = async (cfg) => {
@@ -127,13 +128,79 @@ window.runRoundTrip = async (cfg) => {
     pcm.postMessage({ loadId: 7, end: true });
     const pd = await waitEv((e) => (e.ev === 'pcm.done' || e.ev === 'pcm.error') && e.loadId === 7);
     step('pcm.done', pd && pd.ev === 'pcm.done', pd);
-    // the host's PCM memory limit (main passes maxPcmBytes 4 MiB here; ~40 % of the RAM in the app)
-    send({ cmd: 'pcm.begin', id: 4, loadId: 8, kind: 'track', format: 's16', sourceChannels: 2, sampleRate: rate, frames: 2000000, headroom: 1, peak: 0.4 });
+    // the host's PCM memory limit (main passes maxPcmBytes 16 MiB here; ~40 % of the RAM in the app)
+    send({ cmd: 'pcm.begin', id: 4, loadId: 8, kind: 'track', format: 's16', sourceChannels: 2, sampleRate: rate, frames: 5000000, headroom: 1, peak: 0.4 });
     const pm = await waitEv((e) => e.ev === 'reply' && e.id === 4);
     step('pcm.begin over the PCM memory limit: refused "memory"', pm && !pm.ok && pm.error === 'memory', pm);
     pcm.postMessage({ loadId: 99, offset: 0, frames: 10, channels: 2, data: new Float32Array(20) });
     for (let i = 0; i < 50 && acks.length < chunks + 1; i++) await sleep(20);
     step('chunk of an unknown stream acked NotFound', acks.length === chunks + 1 && acks[chunks].code === -7, acks[chunks]);
+
+    // ---- files the engine reads by itself: no sample goes through this page ----
+    const fileEv = (ev, loadId, ms = 8000) => waitEv((e) => (e.ev === ev || e.ev === 'pcm.error') && e.loadId === loadId, ms);
+    const tf = performance.now();
+    const asked = await om.loadFile({ loadId: 20, epoch: hello.epoch, kind: 'track', path: cfg.song, bands: true, tempo: true, key: true, range: [85, 170] });
+    const opened = await fileEv('file.open', 20);
+    metrics.fileOpenMs = opened && Math.round((opened._t - tf) * 100) / 100;
+    const songFrames = Math.floor(cfg.songFrames / (cfg.songRate / rate));
+    step('load-file: the stream exists as soon as the file is open', asked && asked.ok && opened && opened.ev === 'file.open' &&
+      opened.frames === songFrames && opened.sampleRate === rate && opened.sourceRate === cfg.songRate && opened.format === 's16', { asked, opened });
+    send({ cmd: 'deck.load', id: 24, deck: 2, seq: 1, loadId: 20, grid: null });
+    const fl = await waitEv((e) => e.ev === 'reply' && e.id === 24);
+    const fd = await fileEv('pcm.done', 20);
+    const fw = await fileEv('file.wave', 20);
+    metrics.fileWaveMs = fw && Math.round((fw._t - tf) * 100) / 100;
+    step('load-file: on the deck, decoded, waveform ready', fl && fl.ok && fd && fd.ev === 'pcm.done' && fw && fw.ev === 'file.wave', { fl, fd, fw });
+    const arrays = {};
+    for (const name of ['top', 'bottom', 'low', 'mid', 'high', 'fineTop', 'fineBottom', 'nope']) {
+      const n0 = acks.length;
+      pcm.postMessage({ loadId: 20, array: name });
+      for (let i = 0; i < 200 && acks.length === n0; i++) await sleep(5);
+      const a = acks[n0];
+      arrays[name] = a && a.loadId === 20 && a.array === name ? a.data : undefined;
+    }
+    const bins = Math.ceil(songFrames * 400 / rate);
+    const fineBins = Math.ceil(songFrames * 4000 / rate);
+    const peak = arrays.top ? Math.max(...arrays.top) : 0;
+    step('load-file: the waveform arrays, one per message', ['top', 'bottom', 'low', 'mid', 'high'].every((k) => arrays[k] instanceof Float32Array && arrays[k].length === bins) &&
+      ['fineTop', 'fineBottom'].every((k) => arrays[k] instanceof Int8Array && arrays[k].length === fineBins) &&
+      arrays.nope === null && peak > 0.3 && peak < 0.5, { bins, fineBins, peak });
+    const fa = await fileEv('file.done', 20);
+    metrics.fileDoneMs = fa && Math.round((fa._t - tf) * 100) / 100;
+    step('load-file: analyzed (120 BPM)', fa && fa.ev === 'file.done' && fa.tempo && Math.abs(fa.tempo.bpm - 120) < 0.1 &&
+      fa.tempo.beats.length >= 27 && 'key' in fa, { ...fa, tempo: fa && fa.tempo && { ...fa.tempo, beats: fa.tempo.beats.length } });
+
+    const setAsked = await om.loadFile({ kind: 'stems', loadIds: [21, 22, 23], epoch: hello.epoch, paths: cfg.stems, track: 20, lag: null, begun: false });
+    const set = await Promise.all([21, 22, 23].map((id) => fileEv('pcm.done', id)));
+    const so = events.filter((e) => e.ev === 'file.open' && e.loadId > 20 && e.loadId < 24);
+    step('load-file: the four stem files, on the timeline of the track', setAsked && setAsked.ok && set.every((e) => e && e.ev === 'pcm.done') &&
+      so.length === 3 && so.every((e) => e.lag === Math.round(cfg.stemLag * rate) && e.frames === songFrames), { setAsked, set, so });
+    send({ cmd: 'deck.stems', id: 25, deck: 2, vocals: 21, drums: 22, bass: 23 });
+    const ds = await waitEv((e) => e.ev === 'reply' && e.id === 25);
+    step('deck.stems with them', ds && ds.ok, ds);
+
+    const no1 = await om.loadFile({ loadId: 30, epoch: hello.epoch, kind: 'track', path: cfg.song.replace(/wav$/, 'xyz') });
+    const no2 = await om.loadFile({ loadId: 31, epoch: hello.epoch, kind: 'track', path: '\\\\server\\share\\x.wav' });
+    const no3 = await om.loadFile({ loadId: 32, epoch: hello.epoch, kind: 'track', path: cfg.broken });
+    const e3 = await fileEv('file.open', 32);
+    step('load-file: other formats, UNC paths and broken files are left to the page', !no1.ok && no1.error === 'unsupported' &&
+      !no2.ok && no2.error === 'unsupported' && no3.ok && e3 && e3.ev === 'pcm.error', { no1, no2, no3, e3 });
+    for (const loadId of [20, 21, 22, 23]) send({ cmd: 'pcm.abort', loadId });
+    send({ cmd: 'deck.unload', deck: 2 });
+
+    // ---- the analysis of the library: another process, several files at once ----
+    const all = { path: cfg.song, columns: 150, tempo: true, key: true, range: [85, 170], maxSeconds: 1800 };
+    const ta = performance.now();
+    const [whole, little, long, unreadable] = await Promise.all([
+      all, { path: cfg.stems[1], columns: 10 }, { ...all, maxSeconds: 5 }, { ...all, path: cfg.broken }
+    ].map((job) => om.analyseFile(job)));
+    metrics.analyseMs = Math.round((performance.now() - ta) * 100) / 100;
+    step('analyse-file: tempo, key and little waveform', whole && whole.ok && whole.duration === 14 && whole.sampleRate === 44100 &&
+      Math.abs(whole.tempo.bpm - 120) < 0.1 && whole.tempo.beats.length >= 27 && 'key' in whole &&
+      ['top', 'bottom', 'color'].every((k) => whole.preview[k].length === 150), { ...whole, tempo: whole && whole.tempo && whole.tempo.bpm, preview: null });
+    step('analyse-file: only what is asked for; too long and broken files are said so', little && little.ok && little.preview.top.length === 10 &&
+      little.tempo === null && little.key === null && long && long.error === 'tooLong' && unreadable && unreadable.error === 'unsupported',
+    { little, long, unreadable });
 
     // ---- transport and state ----
     send({ cmd: 'deck.play', deck: 0, seq: 2 });

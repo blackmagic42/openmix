@@ -52,6 +52,7 @@ struct PcmDesc {
   int64_t frames = 0;         // 1 .. kPcmMaxFrames
   float headroom = 0.0f;      // S16: the track's max(1, peak) (>= 1, finite), or 0 = per-chunk headroom
   float peak = 0.0f;          // source peak (diagnostics)
+  uint32_t epoch = 0;         // Aborted when it is no longer the current epoch (0 = any)
 };
 
 enum class PcmError : uint8_t {
@@ -118,11 +119,15 @@ class PcmStore {
   // exactly that chunk's length (the last one may be shorter), channels in
   // 1..8. Chunks may arrive in any order (the proxy sends the region around
   // the play position first). The conversion runs outside the store's mutex.
-  PcmError write(uint32_t loadId, int64_t offsetFrames, int frames, int channels, const float* planar);
+  // `epoch`: the epoch of begin(), for a writer that may outlive the page it
+  // works for (0 = the current one): after a newEpoch() its stream is
+  // NotFound, even when the new page uses the same loadId.
+  PcmError write(uint32_t loadId, int64_t offsetFrames, int frames, int channels, const float* planar,
+                 uint32_t epoch = 0);
   // Declares the stream complete; Incomplete when chunks are missing.
-  PcmError end(uint32_t loadId);
+  PcmError end(uint32_t loadId, uint32_t epoch = 0);
   // Drops a stream that is not attached; an attached one is dropped when released.
-  void abort(uint32_t loadId);
+  void abort(uint32_t loadId, uint32_t epoch = 0);
 
   // ---- attachments (control side) ----
   // The object to attach (nullptr when unknown in the current epoch).

@@ -72,6 +72,8 @@ constexpr double kBoundaryEps = 1e-6;        // nextBoundaryAt: ceil((f - anchor
 // Native precision refinements (setNativePrecision, on by default; off = engine.js parity)
 constexpr double kCoarseNoise = 0.001;       // the 1 s window's noise floor (engine.js: +-0.13 BPM ~ 0.1 %)
 constexpr double kIntegralSec = 30.0;        // integral time of the holding servo (damping >= 0.85 from 75 BPM up)
+constexpr double kJumpOnBeat = 0.005;        // beat: a jump this close to whole beats kept the phase
+constexpr double kHeardSec = 0.35;           // the tempo of a gesture is heard this long after it (read-ahead of the keylock)
 constexpr double kIntegralMaxErr = 0.01;     // beat: larger (transient) errors are not integrated
 
 constexpr int kLastMiUnset = -2;             // engine.js this._lastMi starts undefined
@@ -118,6 +120,9 @@ struct DeckSync {
   double pllCorr = 0.0;       // _pllCorr
   double syncPhaseOff = 0.0;  // _syncPhaseOff (NaN = null)
   bool phaseFree = false;     // _phaseFree
+  bool keepExact = false;     // native precision: the next anchor is taken without the magnet
+  bool anchorSoon = false;    // native precision: a gesture just ended, its end is not heard yet
+  double anchorAt = kNaN;     // native precision: when it will be
   bool ratioCal = false;      // _ratioCal
   bool measActive = false;    // _ratioMeas != null
   RatioMeas meas;
@@ -382,8 +387,8 @@ struct SyncEngine::Impl {
       for (int j = 0; j < kNumDecks; j++) {
         if (j != masterIdx && isPlaying(j) && hasBpm(j)) anyOther = true;
       }
-      if (isPlaying(masterIdx) || !anyOther) {
-        mmStopAt = kNaN;
+      if (isPlaying(masterIdx) || !anyOther || (precision && jogHold && !endedRecently(masterIdx, nowS))) {
+        mmStopAt = kNaN;  // (native precision: a hand on the record does not take the crown away)
       } else {
         const bool ended = endedRecently(masterIdx, nowS);
         if (!isSet(mmStopAt)) mmStopAt = nowS;
@@ -406,6 +411,10 @@ struct SyncEngine::Impl {
       // cut tolerance: a master stopped for a moment keeps its crown 1.2 s;
       // a natural end (less than 2 s ago) hands over at once
       if (!endedRecently(am, nowS)) {
+        if (precision && jogHold) {
+          amStopAt = kNaN;
+          return;
+        }
         if (!isSet(amStopAt)) {
           amStopAt = nowS;
           return;
@@ -625,9 +634,19 @@ struct SyncEngine::Impl {
       if (!isSet(pm) || !isSet(pd)) continue;
       // after a master change the PRESENT alignment becomes the target
       if (!isSet(s.syncPhaseOff)) {
+        // (native precision: once both are really heard where they are)
+        if (precision) {
+          if (s.anchorSoon) {
+            s.anchorSoon = false;
+            s.anchorAt = nowC + kHeardSec;
+          }
+          if (nowC < s.anchorAt || !(d->transportSettled() && settled(m))) continue;
+          s.anchorAt = kNaN;
+        }
         double off = pm - pd;
         off -= jsRound(off);
-        if (std::fabs(off) < kMagnet) off = 0;
+        if (std::fabs(off) < kMagnet && !s.keepExact) off = 0;
+        s.keepExact = false;
         s.syncPhaseOff = off;
       }
       double err = pm - pd - orZero(s.syncPhaseOff);
@@ -933,7 +952,7 @@ bool SyncEngine::sync(int i, const BlockClock&) noexcept {
 }
 
 // engine.js reanchorSync(i): adopt the CURRENT alignment after a manual jog
-void SyncEngine::reanchor(int i) noexcept {
+void SyncEngine::reanchor(int i, bool exact) noexcept {
   Impl& im = *impl_;
   IDeckControl* d = im.deck(i);
   if (!d) return;
@@ -946,12 +965,35 @@ void SyncEngine::reanchor(int i) noexcept {
   const double pd = im.beatPhase(i);
   if (!isSet(pm) || !isSet(pd)) return;
   double err = wrapHalf(pm - pd);
-  if (std::fabs(err) < kMagnet) err = 0;  // VISUAL MAGNET: almost aligned = exactly aligned
+  if (std::fabs(err) < kMagnet && !exact) err = 0;  // VISUAL MAGNET: almost aligned = exactly aligned
   s.syncPhaseOff = err;
   s.errFilt = 0;
   s.servoEngaged = false;
   s.measActive = false;  // the gesture corrupted the window (the calibration acquired is kept)
   s.phaseFree = true;
+  if (im.precision) {
+    s.syncPhaseOff = kNaN;  // anchored by lock() once the end of the gesture is heard
+    s.keepExact = exact;
+    s.anchorSoon = true;
+  }
+}
+
+void SyncEngine::jumped(int i, double from, double to) noexcept {
+  Impl& im = *impl_;
+  const BeatGrid* g = im.gridOf(i);
+  if (!g) return;
+  const double a = grid::beatPhase(*g, from, im.gridOffset);
+  const double b = grid::beatPhase(*g, to, im.gridOffset);
+  if (!isSet(a) || !isSet(b)) return;
+  const double moved = wrapHalf(b - a);
+  const bool onBeat = std::fabs(moved) < kJumpOnBeat;
+  for (int j = 0; j < kNumDecks; j++) {
+    DeckSync& s = im.ds[j];
+    const bool itself = j == i;
+    if (!s.synced || (itself ? i == im.effectiveMaster() : im.getMasterDeck(j) != i)) continue;
+    s.measActive = false;  // the window saw the jump
+    if (!onBeat && isSet(s.syncPhaseOff)) s.syncPhaseOff = wrapHalf(s.syncPhaseOff + (itself ? -moved : moved));
+  }
 }
 
 // engine.js snapToRef(i, maxErr): finishes an almost-aligned release (magnet)

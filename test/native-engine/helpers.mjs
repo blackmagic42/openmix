@@ -1,7 +1,7 @@
 // Test helpers of the native engine's JS proxy (owner: jsproxy, native/engine/SPEC.md §18.3):
 // a fake clock with timers, fake MessagePorts with a delivery latency, a fake
 // engine host speaking the JSON protocol (hello, clock.ping, pcm.*, deck.*,
-// device.*, rec.*, vst.*, state snapshots), a fake window.omEngine, fake
+// device.*, rec.*, vst.*, files the engine reads, state snapshots), a fake window.omEngine, fake
 // AudioBuffers and a fake Web AudioEngine for the fallback. No Electron, no
 // audio: everything runs under `node --test`.
 
@@ -164,8 +164,14 @@ export class FakeHost {
     this.silent = false;               // stop answering anything (hung host)
     this.ackChunks = true;
     this.notFound = new Set();         // loadIds whose chunks answer NotFound
+    this.loads = [];                   // load-file requests received
+    this.fileStages = ['open', 'pcm', 'wave', 'done'];   // what a request goes through by itself
+    this.fileFacts = { frames: 480000, sampleRate, sourceRate: 44100, channels: 2, bits: 16, format: 's16' };
+    this.arrays = [];                  // waveform arrays asked for, in order
+    this.badArray = null;              // name of the one that is missing
     this.deviceOpen = { ok: true, status: { mode: 'lowlatency', name: 'Speakers', sampleRate, channels: 2, periodFrames: 240, latencyMs: 12.5 } };
     this.beginReply = { ok: true };
+    this.aborted = new Set();          // loadIds given up by the page
     this.recFiles = [];
     this.vstLoad = { ok: true, latency: 0 };
     this.decks = [0, 1, 2, 3].map(() => this._emptyDeck());
@@ -224,17 +230,51 @@ export class FakeHost {
         this.reply(c, this.beginReply.ok, this.beginReply.ok ? {} : { error: this.beginReply.error || 'memory' });
         break;
       }
-      case 'pcm.abort': this.streams.delete(c.loadId); break;
+      case 'pcm.abort':
+        this.streams.delete(c.loadId);
+        this.aborted.add(c.loadId);
+        break;
       case 'deck.load': {
         const ok = this.streams.has(c.loadId);
         if (ok) {
           const d = this.decks[c.deck];
-          Object.assign(d, this._emptyDeck(), { loadId: c.loadId, loaded: true, duration: this.streams.get(c.loadId).desc.frames / this.streams.get(c.loadId).desc.sampleRate, seg: d.seg + 1, endedCount: d.endedCount });
+          Object.assign(d, this._emptyDeck(), {
+            loadId: c.loadId, loaded: true,
+            duration: this.streams.get(c.loadId).desc.frames / this.streams.get(c.loadId).desc.sampleRate,
+            seg: d.seg + 1, endedCount: d.endedCount,
+            stemsReady: false, stemsOn: false, stemGains: [1, 1, 1, 1]
+          });
         }
         this.reply(c, ok, ok ? {} : { error: 'unknown loadId' });
         break;
       }
-      case 'deck.stems': this.reply(c, true); break;
+      case 'deck.stems': {
+        const d = this.decks[c.deck];
+        const ids = ['vocals', 'drums', 'bass', 'other']
+          .map(k => c[k]).filter(id => typeof id === 'number');
+        const ok = !!d?.loaded && ids.length > 0 && ids.every(id => this.streams.has(id));
+        if (ok) d.stemsReady = true;
+        this.reply(c, ok, ok ? {} : { error: 'unknown loadId' });
+        break;
+      }
+      case 'deck.stemsOn': {
+        const d = this.decks[c.deck];
+        if (!d) break;
+        d.stemsOn = !!(c.on && d.stemsReady);
+        // The C++ Deck resets all gains on every successful activation.
+        if (d.stemsOn) d.stemGains = [1, 1, 1, 1];
+        break;
+      }
+      case 'deck.stemGain': {
+        const d = this.decks[c.deck];
+        const index = ['vocals', 'drums', 'bass', 'other'].indexOf(c.stem);
+        if (!d || index < 0 || !Number.isFinite(c.v)) break;
+        // Model the target value. Recovery uses tau = 0 for immediate application.
+        // Replace the array so previously published snapshots stay immutable.
+        const gains = d.stemGains || [1, 1, 1, 1];
+        d.stemGains = gains.map((v, i) => i === index ? Math.max(0, Math.min(2, c.v)) : v);
+        break;
+      }
       case 'deck.tempo': this.decks[c.deck].tempo = c.r; if (this.decks[c.deck].rate) this.decks[c.deck].rate = c.r; break;
       case 'sampler.load': this.reply(c, this.streams.has(c.loadId)); break;
       case 'rec.start': this.reply(c, true, { path: 'C:/data/recordings/OpenMix 2026-10-20 21h00.wav' }); break;
@@ -250,8 +290,49 @@ export class FakeHost {
     }
   }
 
+  /** A request of the main process: goes through `fileStages` by itself, 1 ms apart. */
+  loadFile(request) {
+    this.loads.push(request);
+    this.fileStages.forEach((stage, i) => this.clock.setTimeout(() => this.fileStage(request, stage), i + 1));
+  }
+
+  /** One stage of a file the engine reads (track_loader.cpp); nothing is said of a stream given up. */
+  fileStage(request, stage, fields = {}) {
+    const stems = request.kind === 'stems';
+    if (stems && (stage === 'wave' || stage === 'done')) return;
+    for (const loadId of stems ? request.loadIds : [request.loadId]) {
+      if (this.aborted.has(loadId)) continue;
+      if (stage === 'open') {
+        const facts = { ...this.fileFacts, ...fields };
+        if (!request.begun) this.streams.set(loadId, { desc: facts, got: new Set(), ended: false });
+        this.emit({ ev: 'file.open', loadId, ...facts });
+      } else if (stage === 'pcm') {
+        this.emit({ ev: 'pcm.done', loadId });
+      } else if (stage === 'error') {
+        this.streams.delete(loadId);
+        this.emit({ ev: 'pcm.error', loadId, error: 'io', ...fields });
+      } else {
+        this.emit({ ev: `file.${stage}`, loadId, ...fields });
+      }
+    }
+  }
+
+  /** One array of a measured waveform, filled with its rank (1..7). */
+  _fileArray({ loadId, array }) {
+    this.arrays.push(array);
+    const s = this.streams.get(loadId);
+    if (!s || this.badArray === array) return null;
+    const seconds = s.desc.frames / s.desc.sampleRate;
+    const data = /^fine/.test(array) ? new Int8Array(Math.ceil(seconds * 4000)) : new Float32Array(Math.ceil(seconds * 400));
+    return data.fill(1 + ['top', 'bottom', 'low', 'mid', 'high', 'fineTop', 'fineBottom'].indexOf(array));
+  }
+
   _onPcm(m) {
     if (this.silent) return;
+    if (m.array) {
+      this.pcm.postMessage({ loadId: m.loadId, array: m.array, data: this._fileArray(m) });
+      return;
+    }
     this.chunks.push(m);
     if (m.end) {
       const s = this.streams.get(m.loadId);
@@ -351,6 +432,12 @@ export function makeOmEngine(clock, win, opts = {}) {
       om.host = new FakeHost(clock, { ctl: ctlH, pcm: pcmH, ...om.hostOpts });
       if (opts.onHost) opts.onHost(om.host);
       if (!om.neverPorts) clock.setTimeout(() => win.post('openmix-engine-ports', [ctlR, pcmR]), om.connectDelay);
+      return { ok: true };
+    },
+    loadFile: async (request) => {
+      calls.push(['loadFile', request]);
+      if (opts.loadResult) return opts.loadResult;
+      clock.setTimeout(() => om.host.loadFile(request), 0);
       return { ok: true };
     },
     kill: async () => { calls.push('kill'); if (om.host) om.host.silent = true; return true; },

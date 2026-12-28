@@ -196,7 +196,7 @@ test('a chunk answered NotFound is retried once after 50 ms, then the stream is 
   assert.ok(sent.some((c) => c.cmd === 'pcm.abort' && c.loadId === st.loadId));
 });
 
-test('a track whose stream is abandoned is reloaded once (new loadId), then the engine falls back', async () => {
+test('C++ PCM transfer retries once with a new loadId, then gives up this deck only, without Web Audio', async () => {
   const t = await makeEngine(NativeEngine);
   const d = t.engine.decks[0];
   t.host.notFound.add(1);
@@ -206,15 +206,26 @@ test('a track whose stream is abandoned is reloaded once (new loadId), then the 
   assert.equal(d._loadId, 2);
   assert.equal(t.engine.status, 'native');
   assert.equal(d._stream.state, 'done', 'the second stream went through');
-  // a track that fails twice: Web engine
+  assert.equal(t.fallbacks.length, 0);
+  assert.deepEqual(t.webLog, []);
   const t2 = await makeEngine(NativeEngine);
   t2.host.notFound.add(1);
   t2.host.notFound.add(2);
-  t2.engine.decks[0].loadTrack({ buffer: buf(CF * 3), bpm: 120, track: { name: 'y' } });
+  const track = { name: 'y' };
+  t2.engine.decks[0].loadTrack({ buffer: buf(CF * 3), bpm: 120, track });
   await t2.clock.advance(400);
   assert.equal(t2.host.cmds('deck.load').length, 2);
-  assert.equal(t2.engine.status, 'web');
-  assert.match(t2.fallbacks[0], /could not take the track/);
+  assert.equal(t2.engine.status, 'native');
+  assert.equal(t2.engine.decks[0].buffer, null, 'the deck is empty again');
+  assert.deepEqual(t2.host.cmds('deck.unload').map((c) => c.deck), [0]);
+  const refused = () => t2.events.filter((e) => e.type === 'track-refused');
+  assert.deepEqual(refused(), [{ type: 'track-refused', deck: 0, track, error: 'not found', memory: false }]);
+  assert.ok(t2.log.lines.some((l) => /deck 1: the engine could not take the track \(not found\)/.test(l)));
+  await t2.clock.advance(5000);
+  assert.equal(t2.host.cmds('deck.load').length, 2, 'no infinite retry loop');
+  assert.equal(refused().length, 1, 'one diagnostic per failure');
+  assert.equal(t2.fallbacks.length, 0);
+  assert.deepEqual(t2.webLog, []);
 });
 
 test('loading another track aborts the incomplete stream first (same batch, before the new pcm.begin)', async () => {
@@ -350,3 +361,24 @@ test('more than 8 channels: only the first two are handed off (the engine keeps 
   assert.equal(m.data[CF + 3], b.getChannelData(1)[3]);
   assert.equal(t.engine.decks[0]._stream.state, 'done');
 });
+
+for (const phase of ['begin', 'send', 'end']) {
+  test('PCM timeout in ' + phase, async () => {
+    const clock = new FakeClock();
+    const { s, sent, releaseBegin } = schedOnFakeLink(clock, { autoBegin: phase !== 'begin' });
+    const st = s.start({ kind: 'stem', buffer: buf(64) });
+    const { loadId } = st;
+    await clock.advance(5);
+    if (phase === 'end') s.onAck({ loadId, offset: 0, code: 0 });
+    assert.equal(st.state, phase);
+    await clock.advance(30000);
+    assert.equal(st.state, 'error');
+    assert.match(st.error, /timeout/i);
+    releaseBegin();
+    s.onDone(loadId);
+    await clock.advance(5);
+    assert.equal(await st.whenDone, 'error');
+    assert.equal(s.busy, false);
+    assert.equal(sent.filter(c => c.cmd === 'pcm.abort' && c.loadId === loadId).length, 1);
+  });
+}

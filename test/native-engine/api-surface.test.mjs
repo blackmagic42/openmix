@@ -315,19 +315,33 @@ test('§16.2 deck rows: transport, cue, loops, key, rolls, scratch, spin, strip,
   assert.ok(Math.abs(d.meterPeak() - 0.9) < 1e-9);
 });
 
-test('createAudioEngine: "web" (default) builds engine.js exactly as before; "native" a NativeEngine', async () => {
+test('createAudioEngine always starts C++ regardless of legacy engine preferences', async () => {
+  for (const storage of [{}, { audioEngine: 'web' }, { audioEngine: 'native' }, { audioEngine: 'native-exclusive' }]) {
+    const { engine, host } = await makeEngine(createAudioEngine, { storage });
+    assert.ok(engine instanceof NativeEngine);
+    assert.equal(engine.status, 'native');
+    assert.equal(engine.mode, 'lowlatency');
+    assert.equal(host.cmds('device.open').length, 1, 'one output initialization');
+    assert.equal(engine._web, null);
+    engine._closeLink('test complete');
+  }
+});
+
+test('createAudioEngine reports a missing C++ bridge without starting Web Audio', async () => {
   const { makeStorage, makeFakeWebEngineClass } = await import('./helpers.mjs');
   const { safeStorage } = await import('../../src/js/native-engine/env.js');
+  let webStarts = 0;
   const Base = makeFakeWebEngineClass([]);
-  class Web extends Base { constructor() { super(); this.kind = 'web'; } }
-  const web = createAudioEngine({ env: { storage: safeStorage(makeStorage()), AudioEngine: Web, omEngine: null, win: null } });
-  assert.equal(web.kind, 'web');
-  const web2 = createAudioEngine({ env: { storage: safeStorage(makeStorage({ audioEngine: 'web' })), AudioEngine: Web, omEngine: null, win: null } });
-  assert.ok(web2 instanceof Web);
-  const nat = createAudioEngine({ env: { storage: safeStorage(makeStorage({ audioEngine: 'native-exclusive' })), AudioEngine: Web, omEngine: null, win: null, log: { warn() {}, log() {}, error() {} } } });
-  assert.ok(nat instanceof NativeEngine);
-  assert.equal(nat.mode, 'exclusive');
-  await drive({ advance: async () => { await new Promise((r) => setTimeout(r, 1)); } }, nat.whenSettled, 200);
-  assert.equal(nat.status, 'web', 'no bridge: Web engine');
-  assert.ok(nat._web instanceof Web);
+  class Web extends Base { constructor() { super(); webStarts++; } }
+  const engine = createAudioEngine({ env: {
+    storage: safeStorage(makeStorage({ audioEngine: 'web' })),
+    AudioEngine: Web, omEngine: null, win: null,
+    log: { warn() {}, log() {}, error() {} }
+  } });
+  assert.ok(engine instanceof NativeEngine);
+  await drive({ advance: async () => { await new Promise((r) => setTimeout(r, 1)); } }, engine.whenSettled, 200);
+  assert.equal(webStarts, 0, 'Web Audio must never be instantiated');
+  assert.equal(engine.status, 'failed');
+  assert.equal(engine._web, null);
+  assert.match(engine.nativeInfo().reason, /unavailable|bridge/i);
 });

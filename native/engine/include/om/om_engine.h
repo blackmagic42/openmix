@@ -9,8 +9,11 @@
  *   om_engine_set_event_callback() JSON events (state, hb, replies...)
  *   om_engine_read_state()         latest state snapshot as a C struct
  *   om_pcm_*()                     PCM handoff data path (SPEC.md §7)
+ *   om_engine_load_file(),
+ *   om_engine_take_array()         a track decoded and analysed from its file
  *   om_engine_pump/render()        manual mode: deterministic offline tests
  *   om_list_output_devices(),
+ *   om_analyse_file(),
  *   om_vst_scan(), om_shadow_run() helpers usable without an engine (the
  *                                  last two only in their helper processes)
  *
@@ -126,6 +129,26 @@ OM_API om_result om_pcm_write(om_engine* e, uint32_t load_id, int64_t offset_fra
 OM_API om_result om_pcm_end(om_engine* e, uint32_t load_id);
 OM_API void om_pcm_abort(om_engine* e, uint32_t load_id);
 
+/* A track decoded from its file by the engine: PCM stream, waveform, colour
+ * bands, beat grid and key from one pass (request and events: SPEC.md §7.5).
+ * TRUSTED, like the policy: main checked the path (never the ctl port).
+ * Only queues the load; OM_ERR_INVALID with a message when it is refused. */
+OM_API om_result om_engine_load_file(om_engine* e, const char* json, size_t len, char* err, size_t err_len);
+/* Arrays of a loaded file, once its "file.wave" event came. Each is given to
+ * `fn` once, then forgotten: OM_ERR_NOT_FOUND when there is none. The fine
+ * envelope is int8 (full scale = 127), every other array float32. */
+typedef enum om_track_array {
+  OM_ARRAY_TOP = 0,
+  OM_ARRAY_BOTTOM = 1,
+  OM_ARRAY_FINE_TOP = 2,
+  OM_ARRAY_FINE_BOTTOM = 3,
+  OM_ARRAY_LOW = 4,
+  OM_ARRAY_MID = 5,
+  OM_ARRAY_HIGH = 6
+} om_track_array;
+typedef void (*om_array_fn)(void* user, const void* data, size_t bytes);
+OM_API om_result om_engine_take_array(om_engine* e, uint32_t load_id, int32_t which, om_array_fn fn, void* user);
+
 /* Manual mode (om_config.manual = 1). */
 OM_API om_result om_engine_pump(om_engine* e);
 /* Renders `frames` frames of the NULL device into `out` (interleaved,
@@ -139,6 +162,12 @@ OM_API int32_t om_engine_render(om_engine* e, float* out, int32_t frames);
 /* Helpers usable without an engine. Results are delivered as one JSON text
  * to `fn` before the function returns. */
 OM_API om_result om_list_output_devices(om_event_fn fn, void* user);
+/* Tempo, key and little waveform of one file (WAV, AIFF, FLAC, MP3), for the
+ * library (SPEC.md §7.6). job_json: {"path","columns","tempo","key","range",
+ * "maxSeconds"}. A good part of a second per track, on the calling thread:
+ * several may run at once, each on its own thread. A file it cannot read
+ * still delivers a result ({"ok":false,"error"}). */
+OM_API om_result om_analyse_file(const char* job_json, size_t len, om_event_fn fn, void* user);
 /* Scans VST3 files (JSON array of paths). Only in the separate scan process
  * (engine-host.js --scan): loading plugin DLLs may crash. */
 OM_API om_result om_vst_scan(const char* paths_json, size_t len, om_event_fn fn, void* user);

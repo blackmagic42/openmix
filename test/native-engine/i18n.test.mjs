@@ -36,16 +36,26 @@ test('placeholders are present in both languages', () => {
   assert.match(t('engine_native_fallback', { reason: 'X' }), /X/);
 });
 
-test('every key the native-engine code paths of app.js use is defined', () => {
-  const app = readFileSync(new URL('../../src/js/app.js', import.meta.url), 'utf8');
-  const html = readFileSync(new URL('../../src/index.html', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../../src/js/app.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../../src/index.html', import.meta.url), 'utf8');
+const usesKey = (key) => app.includes(`'${key}'`) || html.includes(`"${key}"`);
+const retiredEngineKeys = new Set(['engine_web', 'engine_native', 'engine_native_exclusive', 'engine_restart_hint', 'keylock_precision_web_hint']);
+
+test('C++ audio settings retain the active diagnostic and recording translations', () => {
   for (const key of Object.keys(KEYS)) {
-    assert.ok(app.includes(`'${key}'`) || html.includes(`"${key}"`), `${key} is used by app.js or index.html`);
+    if (!retiredEngineKeys.has(key)) assert.ok(usesKey(key), `${key} is used by app.js or index.html`);
   }
 });
 
-test('the keys of the review round of 2026-11-07 (PCM memory limit) exist in fr and en and are used by app.js', () => {
-  const app = readFileSync(new URL('../../src/js/app.js', import.meta.url), 'utf8');
+test('the interface exposes a single C++ engine without legacy engine choices or Web Audio hints', () => {
+  assert.doesNotMatch(html, /id=["']set-engine["']/);
+  assert.doesNotMatch(app, /localStorage\.(?:getItem|setItem)\(["']audioEngine["']/);
+  for (const key of retiredEngineKeys) assert.equal(usesKey(key), false, `${key} must stay out of the interface`);
+  assert.match(html, /id=["']set-engine-status["']/);
+  assert.match(html, /id=["']set-keylock-precision["']/);
+});
+
+test('PCM memory diagnostics exist in fr and en and are used by app.js', () => {
   for (const key of ['engine_reason_memory', 'engine_memory_stems', 'engine_memory_sample']) {
     assert.ok(hasTranslation('fr', key), `fr: ${key}`);
     assert.ok(hasTranslation('en', key), `en: ${key}`);
@@ -53,10 +63,8 @@ test('the keys of the review round of 2026-11-07 (PCM memory limit) exist in fr 
   }
 });
 
-test('the keys of the owner decisions of 2026-11-09 (precise keylock, VST late badge) exist in fr and en and are used', () => {
-  const app = readFileSync(new URL('../../src/js/app.js', import.meta.url), 'utf8');
-  const html = readFileSync(new URL('../../src/index.html', import.meta.url), 'utf8');
-  for (const key of ['keylock_precision_label', 'keylock_precision_title', 'keylock_precision_web_hint', 'vst_late_title']) {
+test('precise keylock and VST late badge translations exist in fr and en and are used', () => {
+  for (const key of ['keylock_precision_label', 'keylock_precision_title', 'vst_late_title']) {
     assert.ok(hasTranslation('fr', key), `fr: ${key}`);
     assert.ok(hasTranslation('en', key), `en: ${key}`);
     assert.notEqual(t(key), key);

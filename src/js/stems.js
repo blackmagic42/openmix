@@ -62,6 +62,7 @@ export function alignStems(orig, bufs) {
     const v = corrAt(oD, sD, Math.floor(from / D), Math.floor(win / D), L);
     if (v > bestV) { bestV = v; best = L * D; }
   }
+  if (!(bestV > 0)) return 0; // nothing to compare: a silent middle
   // 2) fine: to the exact sample, ±D around, over 1 s
   let fine = best;
   let fineV = -Infinity;

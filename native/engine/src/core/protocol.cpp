@@ -84,6 +84,7 @@ const CommandSpec kSpecs[] = {
     {"deck.play", Cmd::DeckPlay, A, true, false},
     {"deck.pause", Cmd::DeckPause, A, true, false},
     {"deck.seek", Cmd::DeckSeek, A, true, false},
+    {"deck.jump", Cmd::DeckJump, A, true, false},
     {"deck.cuePoint", Cmd::DeckCuePoint, A, true, false},
     {"deck.tempo", Cmd::DeckTempo, A, true, false},
     {"deck.key", Cmd::DeckKey, A, true, false},
@@ -386,17 +387,29 @@ bool fillPayload(ParsedCommand& pc, std::string* err) {
     case Cmd::DeckPause:
     case Cmd::DeckLoopExit:
     case Cmd::SyncDo:
-    case Cmd::SyncReanchor:
+      return true;
+    case Cmd::SyncReanchor: {
+      bool exact = false;
+      if (!c.flagOpt("exact", exact, false)) return false;
+      rt.u.flag.on = exact ? 1 : 0;
+      return true;
+    }
+    case Cmd::DeckJump:
+      if (!c.num("by", x)) return false;
+      rt.u.jump.by = clampv(x, -1e7, 1e7);
       return true;
     case Cmd::DeckSeek:
     case Cmd::DeckCuePoint:
       if (!c.num("t", x)) return false;
       rt.u.seek.t = clampv(x, -kPreRollSec, 1e7);
       return true;
-    case Cmd::DeckTempo:
-      if (!c.num("r", x)) return false;
+    case Cmd::DeckTempo: {
+      bool nudge = false;
+      if (!c.num("r", x) || !c.flagOpt("nudge", nudge, false)) return false;
       rt.u.tempo.r = clampv(x, kTempoMin, kTempoMax);
+      rt.u.tempo.nudge = nudge ? 1 : 0;
       return true;
+    }
     case Cmd::DeckKey:
       if (!c.num("semi", x)) return false;
       rt.u.key.semi = static_cast<int32_t>(clampv(jsRound(x), double(kKeyMin), double(kKeyMax)));

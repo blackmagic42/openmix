@@ -95,7 +95,11 @@ class SyncEngine {
   void setSynced(int d, bool on) noexcept;  // deck.synced = on
   void writeSyncBase(int d, const SyncBaseWrite& w) noexcept;
   bool sync(int d, const BlockClock& clk) noexcept;     // engine.js sync(i)
-  void reanchor(int d) noexcept;                        // engine.js reanchorSync(i)
+  // engine.js reanchorSync(i). exact: without the magnet (the reference was
+  // moved, not this deck: it must not go after it).
+  void reanchor(int d, bool exact = false) noexcept;
+  // Deck d jumped between these two positions: nobody corrects its tempo for it.
+  void jumped(int d, double from, double to) noexcept;
   bool snapToRef(int d, double maxErr) noexcept;        // engine.js snapToRef(i, maxErr) (NaN = 0.06)
   void setPadRoll(int d, double beats, double mix) noexcept;  // deck._padRoll (beats <= 0 = null)
   void setGlobalGridOffset(double sec) noexcept;

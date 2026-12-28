@@ -39,6 +39,7 @@ bool deviceApiAvailable(std::string* err) {
 void* promoteAudioThread(const char*, std::string*) { return nullptr; }
 void demoteAudioThread(void*) {}
 void raiseServiceThreadPriority() noexcept {}
+void setWorkerThreadBackground(bool) noexcept {}
 bool disableProcessPowerThrottling(std::string*) { return true; }
 
 bool queryAudioThreadPolicy(void*, ThreadPolicyInfo& out) {

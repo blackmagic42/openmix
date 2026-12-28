@@ -4,89 +4,101 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#0b0d12">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>OpenMix — Phone remote</title>
 <style>
 /* ==== Turbo Mix design system: same visual language as the main interface ==
    dark panels, thin outlines, subtle neons, tight typography ==== */
-*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;touch-action:manipulation}
+/* --h = 1 % of the height the browser leaves to the page: every size follows it,
+   so that the whole console fits any phone. Nothing may leave the screen nor
+   cover its neighbour: a finger on MASTER would move the volume of a deck */
+:root{--h:calc((100vh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))/100);
+  --gap:clamp(3px,1.3*var(--h),8px);--round:clamp(32px,min(14.4*var(--h),6.6vw),84px);--small:clamp(16px,6*var(--h),32px)}
+@supports (height:1dvh){:root{--h:calc((100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))/100)}}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 html,body{background:#0b0d12;color:#d7dce8;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;overscroll-behavior:none;height:100%;overflow:hidden}
-#app{display:grid;grid-template-columns:1fr 206px 1fr;grid-template-rows:22px 37px 37px 1fr;gap:4px;height:100dvh;padding:4px}
+#app{display:grid;grid-template-columns:minmax(0,1fr) clamp(172px,24.4vw,260px) minmax(0,1fr);
+  grid-template-rows:clamp(20px,5.7*var(--h),34px) repeat(2,clamp(18px,9.5*var(--h),64px)) minmax(0,1fr);gap:4px;height:100vh;height:100dvh;
+  padding:calc(4px + env(safe-area-inset-top,0px)) max(4px,env(safe-area-inset-right,0px)) calc(4px + env(safe-area-inset-bottom,0px)) max(4px,env(safe-area-inset-left,0px))}
+#app,#app *{touch-action:none} /* two fingers on the console play, they never zoom */
 /* full-width STACKED waveforms: the two tracks one above the other,
    playheads aligned — THE view for beatmatching two tracks */
 .wavefull{grid-column:1/-1;border-left:3px solid var(--c)}
 button{font-family:inherit}
 /* --- deck headers --- */
-.dhead{display:flex;align-items:center;gap:6px;font-size:10px;overflow:hidden;border-bottom:1px solid #171a21;padding:0 2px 2px}
-.dhead .num{font-weight:900;color:#0b0d12;background:var(--c);border-radius:2px;padding:0 6px;font-size:10px;line-height:16px}
+.dhead{display:flex;align-items:center;gap:6px;font-size:clamp(10px,2.6*var(--h),14px);overflow:hidden;border-bottom:1px solid #171a21;padding:0 2px 2px}
+.dhead .num{font-weight:900;color:#0b0d12;background:var(--c);border-radius:2px;padding:0 6px;line-height:1.6}
 .dhead .title{flex:1;color:#aab2c6;font-weight:600;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dhead .time{color:#8a94ae;font-size:9.5px;font-variant-numeric:tabular-nums}
-.dhead .mbadge{display:none;font-size:8px;font-weight:900;letter-spacing:.5px;color:#0b0d12;background:#ffd24a;border-radius:2px;padding:0 4px;line-height:13px}
-.deckcol.ismaster ~ .dhead .mbadge{display:inline}
+.dhead .time{color:#8a94ae;font-size:.95em;font-variant-numeric:tabular-nums}
+.dhead .mbadge{display:none;font-size:.8em;font-weight:900;letter-spacing:.5px;color:#0b0d12;background:#ffd24a;border-radius:2px;padding:0 4px;line-height:1.6}
 .dhead.ismaster .mbadge{display:inline}
 #topmid{display:flex;align-items:center;justify-content:center;gap:4px}
-#btn-lib{flex:1;height:100%;font-size:10px;font-weight:800;letter-spacing:1px;background:#12151c;color:#ffd24a;border:1px solid #2b3040;border-radius:3px}
+#btn-lib{flex:1;height:100%;font-size:clamp(10px,2.6*var(--h),14px);font-weight:800;letter-spacing:1px;background:#12151c;color:#ffd24a;border:1px solid #2b3040;border-radius:3px}
 #btn-lib:active{background:#2a2f3c}
 #btn-fs{width:30px;height:100%;font-size:12px;background:#12151c;color:#8a94ae;border:1px solid #2b3040;border-radius:3px}
 /* --- waveforms --- */
-.wave{width:100%;height:100%;display:block;background:#0e1117;border:1px solid #1c2230;border-radius:4px}
-#midbpm{display:flex;align-items:center;gap:4px;height:24px;flex-shrink:0;border-bottom:1px solid #171a21;padding-bottom:2px}
+.wave{width:100%;height:100%;min-width:0;min-height:0;display:block;background:#0e1117;border:1px solid #1c2230;border-radius:4px}
+#midbpm{display:flex;align-items:center;gap:4px;height:clamp(18px,6.2*var(--h),40px);flex-shrink:0;border-bottom:1px solid #171a21;padding-bottom:2px}
 #midbpm button{flex:1;height:100%;font-size:12px;font-weight:900;background:#21252f;border:1px solid #2b3040;color:#d7dce8;border-radius:3px}
 #midbpm button:active{background:#2a2f3c;border-color:#3a4258}
-#mbpm{flex:1.1;text-align:center;font-size:14px;font-weight:900;color:#4aa3ff;font-variant-numeric:tabular-nums}
+#mbpm{flex:1.1;text-align:center;font-size:clamp(12px,3.6*var(--h),20px);font-weight:900;color:#4aa3ff;font-variant-numeric:tabular-nums}
 /* --- deck column --- */
-.deckcol{display:flex;flex-direction:column;gap:5px;min-height:0}
+.deckcol{display:flex;flex-direction:column;gap:var(--gap);min-height:0}
 .drow{flex:1;display:flex;gap:6px;align-items:center;min-height:0}
-.sidebtns{display:flex;flex-direction:column;gap:5px;width:56px}
-.rbtn{width:56px;height:56px;border-radius:50%;font-size:10px;font-weight:900;letter-spacing:.5px;background:#181c25;color:#8a94ae;border:2px solid #2b3040}
+.sidebtns{display:flex;flex-direction:column;gap:var(--gap);width:max(40px,var(--round));align-items:center}
+.rbtn{width:var(--round);height:var(--round);border-radius:50%;font-size:clamp(9px,2.6*var(--h),15px);font-weight:900;letter-spacing:.5px;background:#181c25;color:#8a94ae;border:2px solid #2b3040}
 .rbtn:active{background:#232936}
-.rbtn.play{border-color:#2fdf6e77;color:#2fdf6e;font-size:17px}
+.rbtn.play{border-color:#2fdf6e77;color:#2fdf6e;font-size:clamp(12px,4.4*var(--h),26px)}
 .rbtn.play.on{background:#2fdf6e;color:#0b0d12;border-color:#2fdf6e;box-shadow:0 0 10px #2fdf6e88}
 .rbtn.cue{border-color:#ff9f4377;color:#ff9f43}
 .rbtn.cue:active{background:#ff9f43;color:#0b0d12}
-.sbtn{padding:7px 0;font-size:9px;font-weight:800;letter-spacing:1px;background:#21252f;border:1px solid #2b3040;color:#aab2c6;border-radius:3px}
+.sbtn{width:100%;height:clamp(18px,9.2*var(--h),52px);font-size:clamp(8px,2.4*var(--h),13px);font-weight:800;letter-spacing:1px;background:#21252f;border:1px solid #2b3040;color:#aab2c6;border-radius:3px}
 .sbtn:active{background:#2a2f3c;border-color:#3a4258}
 .sbtn.on{background:var(--c);color:#0b0d12;border-color:var(--c);box-shadow:0 0 7px color-mix(in srgb,var(--c) 60%,transparent)}
-.wheelwrap{flex:1;display:flex;align-items:center;justify-content:center;min-width:0}
-.wheel{width:min(100%,138px);aspect-ratio:1;touch-action:none}
+.wheelwrap{flex:1;height:100%;display:flex;align-items:center;justify-content:center;min-width:0}
+.wheel{width:min(100%,35*var(--h));max-height:100%;aspect-ratio:1;object-fit:contain}
 /* --- tempo + faders (rectangular caps, mixing-desk style) --- */
-.tempo{display:flex;flex-direction:column;align-items:center;gap:3px;width:40px}
-.tempo span{font-size:7px;font-weight:900;letter-spacing:1px;color:#8a94ae}
-.vwrap{position:relative;width:36px;flex:1;min-height:70px}
-.vwrap input{position:absolute;left:50%;top:50%;height:34px;appearance:none;background:transparent}
+.tempo,.fader{display:flex;flex-direction:column;align-items:center;align-self:stretch;gap:3px;width:40px}
+.fader{width:34px;gap:1px}
+.tempo span,.fader span{font-size:7px;font-weight:900;letter-spacing:1px;color:#8a94ae}
+.vwrap{position:relative;width:36px;flex:1;min-height:0}
+.vwrap input{position:absolute;left:50%;top:50%;height:34px;appearance:none;background:transparent;--cap:26px}
 input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:#232a3a;border:1px solid #1c2230}
-input[type=range]::-webkit-slider-thumb{appearance:none;width:15px;height:26px;border-radius:3px;background:linear-gradient(180deg,#3a4258,#232a3a);border:1px solid #4a5570;margin-top:-12px;box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 0 6px color-mix(in srgb,var(--c,#39c2ff) 45%,transparent)}
-.tempo .tr{width:34px;padding:3px 0;font-size:8.5px;font-weight:900;background:#21252f;border:1px solid #2b3040;color:#8a94ae;border-radius:3px}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:15px;height:var(--cap,26px);border-radius:3px;background:linear-gradient(180deg,#3a4258,#232a3a);border:1px solid #4a5570;margin-top:calc(1px - var(--cap,26px)/2);box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 0 6px color-mix(in srgb,var(--c,#39c2ff) 45%,transparent)}
+.tempo .tr{width:34px;height:var(--small);font-size:8.5px;font-weight:900;background:#21252f;border:1px solid #2b3040;color:#8a94ae;border-radius:3px}
 /* --- pads --- */
 .padtabs{display:flex;gap:4px}
-.padtabs button{flex:1;padding:5px 0;font-size:9px;font-weight:800;letter-spacing:1.5px;background:#12151c;border:1px solid #232a3a;color:#8a94ae;border-radius:2px}
+.padtabs button{flex:1;height:var(--small);font-size:clamp(8px,2.4*var(--h),13px);font-weight:800;letter-spacing:1.5px;background:#12151c;border:1px solid #232a3a;color:#8a94ae;border-radius:2px}
 .padtabs button.on{background:var(--c);color:#0b0d12;border-color:var(--c);box-shadow:0 0 7px color-mix(in srgb,var(--c) 55%,transparent)}
-.pads{display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:1fr 1fr;gap:4px;height:78px}
-.pads button{font-size:11px;font-weight:900;letter-spacing:.5px;border-radius:2px;border:1px solid #262d3d;background:#161a22;color:#cfd6e4;box-shadow:inset 0 1px 0 rgba(255,255,255,.03)}
+.pads{display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:1fr 1fr;gap:4px;height:clamp(40px,20*var(--h),150px)}
+.pads button{font-size:clamp(10px,2.9*var(--h),18px);font-weight:900;letter-spacing:.5px;border-radius:2px;border:1px solid #262d3d;background:#161a22;color:#cfd6e4;box-shadow:inset 0 1px 0 rgba(255,255,255,.03)}
 .pads button:active{background:#232936}
 .pads button:disabled{opacity:.12}
 .pads button.set{border-color:var(--c);color:var(--c);box-shadow:inset 0 0 8px color-mix(in srgb,var(--c) 22%,transparent)}
 .pads button.act{background:var(--c);color:#0b0d12;border-color:var(--c);box-shadow:0 0 9px color-mix(in srgb,var(--c) 65%,transparent)}
-/* --- central mixer --- */
-#mixer{display:flex;flex-direction:column;gap:3px;min-height:0;background:#12151c;border:1px solid #232a3a;border-radius:5px;padding:5px 6px}
-.eqrow{display:flex;justify-content:space-between;align-items:center}
-.eqrow span{font-size:7px;font-weight:900;letter-spacing:1.5px;color:#8a94ae;width:28px;text-align:center}
-.knob{display:flex;flex-direction:column;align-items:center}
-.knob canvas{width:30px;height:30px;touch-action:none}
-#fadrow{flex:1;display:flex;justify-content:center;gap:30px;min-height:42px}
-#fadrow .vwrap{width:44px}
-#xfrow{display:flex;align-items:center;gap:6px;padding-top:2px;border-top:1px solid #171a21}
+/* --- central mixer: the volumes on both sides of the knobs, their whole height --- */
+#mixer{display:flex;flex-direction:column;gap:clamp(2px,.8*var(--h),6px);min-height:0;background:#12151c;border:1px solid #232a3a;border-radius:5px;padding:clamp(2px,1.1*var(--h),8px) 6px}
+#strips{flex:1;display:flex;gap:4px;min-height:0}
+#eq{flex:1;display:grid;grid-template-rows:repeat(5,minmax(0,1fr));gap:2px;min-width:0}
+.eqrow{display:flex;align-items:center;min-height:0}
+.eqrow span{font-size:7px;font-weight:900;letter-spacing:1px;color:#8a94ae;width:28px;text-align:center}
+.knob{flex:1;height:100%;min-width:0;display:flex;align-items:center;justify-content:center}
+.knob canvas{width:100%;height:100%;max-height:64px;object-fit:contain}
+#xfrow,#mvolrow{display:flex;align-items:center;gap:6px;flex-shrink:0;--cap:clamp(15px,6.2*var(--h),30px)}
+#xfrow{padding-top:2px;border-top:1px solid #171a21}
 #xfrow span{font-size:8px;font-weight:900;color:#8a94ae}
-#xfrow input{flex:1;height:24px;appearance:none;background:transparent;--c:#e8e8ec}
-#mvolrow{display:flex;align-items:center;gap:6px}
 #mvolrow span{font-size:7px;font-weight:900;letter-spacing:1px;color:#8a94ae}
-#mvolrow input{flex:1;height:22px;appearance:none;background:transparent;--c:#ffd24a}
+#xfrow input,#mvolrow input{flex:1;min-width:0;height:clamp(17px,6.4*var(--h),36px);appearance:none;background:transparent;--c:#e8e8ec}
+#mvolrow input{--c:#ffd24a}
 /* --- overlays --- */
-#offline{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(11,13,18,.93);font-size:14px;font-weight:800;color:#ff9f43;z-index:19}
+#offline{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(11,13,18,.93);font-size:14px;font-weight:800;color:#ff9f43;z-index:26}
 body.off #offline{display:flex}
 #rotate{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:#0b0d12;z-index:30;font-size:15px;font-weight:800}
 #rotate b{font-size:42px}
 @media (orientation:portrait){#rotate{display:flex}}
-#lib{position:fixed;inset:0;background:#0b0d12;z-index:22;display:none;flex-direction:column}
+#lib{position:fixed;inset:0;background:#0b0d12;z-index:22;display:none;flex-direction:column;padding:0 env(safe-area-inset-right,0px) 0 env(safe-area-inset-left,0px)}
 body.libopen #lib{display:flex}
 #lib header{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #232a3a}
 #lib h2{flex:1;font-size:12px;font-weight:800;letter-spacing:.5px;color:#ffd24a}
@@ -98,7 +110,7 @@ body.libopen #lib{display:flex}
 .lrow .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#d7dce8}
 .lrow .b{color:#39c2ff;font-weight:800;font-size:11px;font-variant-numeric:tabular-nums}
 .lrow.pl .t{color:#8a94ae}
-#sheet{position:fixed;left:0;right:0;bottom:-100%;background:#14171e;border-top:1px solid #39c2ff;padding:12px;transition:bottom .15s;z-index:24;box-shadow:0 -8px 30px rgba(0,0,0,.5)}
+#sheet{position:fixed;left:0;right:0;bottom:-100%;background:#14171e;border-top:1px solid #39c2ff;padding:12px 12px calc(12px + env(safe-area-inset-bottom,0px));transition:bottom .15s;z-index:24;box-shadow:0 -8px 30px rgba(0,0,0,.5)}
 #sheet.open{bottom:0}
 #sheet .st{font-size:11px;color:#aab2c6;margin-bottom:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #sheet .row{display:flex;gap:6px}
@@ -167,21 +179,79 @@ document.getElementById('sheet-cancel').textContent = T('cancel');
 
 const COLORS = ['#39c2ff', '#ff9f43'];
 const DECKS = [0, 1]; // v1: 2-track mode (4 tracks will come later)
-const held = new Map();
-const lastSend = new Map();
 let state = null;
 let lastPollAt = 0;
 
-function cmd(o) {
-  fetch('/cmd', { method: 'POST', body: JSON.stringify(o) }).catch(() => {});
+// Over a WiFi that drops, an answer may never come: every request gives up
+async function ask(url, ms, options) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    return await (await fetch(url, { ...options, signal: stop.signal })).text();
+  } finally {
+    clearTimeout(timer);
+  }
 }
-function throttled(key, o) {
-  const t = Date.now();
-  if ((lastSend.get(key) || 0) > t - 80) return;
-  lastSend.set(key, t);
-  cmd(o);
+const get = async (url, ms) => JSON.parse(await ask(url, ms));
+const cmd = (o) => ask('/cmd', 3000, { method: 'POST', body: JSON.stringify(o) }).catch(() => {});
+// A button: its light follows at once, without waiting for the next look
+const act = (o) => cmd(o).then(() => poll());
+
+// A control that moves: one message at a time, then the newest value. They
+// arrive in order however uneven the WiFi is, and a fast move ends exactly
+// where the finger ended
+const flows = new Map();
+async function follow(key, o) {
+  if (flows.has(key)) {
+    flows.get(key).next = o;
+    return;
+  }
+  const flow = { next: o };
+  flows.set(key, flow);
+  while (flow.next) {
+    const now = flow.next;
+    flow.next = null;
+    await Promise.all([cmd(now), new Promise((ok) => { setTimeout(ok, 30); })]);
+  }
+  flows.delete(key);
+  freed.set(key, performance.now());
 }
-const isHeld = (key) => (held.get(key) || 0) > Date.now() - 500;
+
+// What each finger holds: the answers of the computer leave it alone until
+// it lets go, and so do those asked too early to know its last value
+const grips = new Map(); // pointer -> control
+const freed = new Map(); // control -> when it was let go
+let askedAt = 0; // when the state being read was asked
+const hold = (el, key) => el.addEventListener('pointerdown', (e) => grips.set(e.pointerId, key));
+['pointerup', 'pointercancel'].forEach((ev) => window.addEventListener(ev, (e) => {
+  if (!grips.has(e.pointerId)) return;
+  freed.set(grips.get(e.pointerId), performance.now());
+  grips.delete(e.pointerId);
+}));
+const isHeld = (key) => flows.has(key) || [...grips.values()].includes(key) || (freed.has(key) && freed.get(key) > askedAt - 500);
+
+// A slider whose value goes to the computer. Not on 'change': letting go would
+// send it once more, over what the computer may have moved in the meantime
+function wire(inp, key, make) {
+  inp.addEventListener('input', () => follow(key, make(Number(inp.value))));
+  hold(inp, key);
+}
+// Buttons act as the finger lands, like those of a console, even while another
+// one holds a fader: a "click" waits for the release, and for a lone finger
+function onPress(el, run) {
+  let done = false;
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button) return;
+    done = true;
+    run();
+  });
+  el.addEventListener('click', () => { // keyboard, screen reader: no finger before it
+    if (!done) run();
+    done = false;
+  });
+}
+document.addEventListener('touchstart', () => {}, { passive: true }); // iPhone: lights the pressed button
+document.addEventListener('gesturestart', (e) => e.preventDefault()); // and never zooms
 function fmtTime(s) {
   if (s == null || !isFinite(s)) return '0:00';
   const neg = s < 0;
@@ -193,9 +263,10 @@ function fmtTime(s) {
 // white needle — vertical drag, double-tap = 0 ---
 function makeKnob(color, sendFn) {
   const cv = document.createElement('canvas');
-  cv.width = 74;
-  cv.height = 74;
+  cv.width = 148;
+  cv.height = 148;
   const g = cv.getContext('2d');
+  g.scale(2, 2);
   let val = 0;
   const draw = () => {
     g.clearRect(0, 0, 74, 74);
@@ -239,27 +310,44 @@ function makeKnob(color, sendFn) {
   };
   let startY = null;
   let startVal = 0;
+  let moved = false;
+  let tapAt = -1000; // last touch that moved nothing
   cv.addEventListener('pointerdown', (e) => {
     startY = e.clientY;
     startVal = val;
+    moved = false;
     cv.setPointerCapture(e.pointerId);
   });
   cv.addEventListener('pointermove', (e) => {
     if (startY == null) return;
+    if (!moved) { // a finger that taps never rests quite still
+      if (Math.abs(startY - e.clientY) < 5) return;
+      moved = true;
+      startY = e.clientY;
+    }
     val = Math.max(-1, Math.min(1, startVal + (startY - e.clientY) / 80));
     draw();
-    sendFn(val, true);
+    sendFn(val);
   });
-  const up = () => {
+  cv.addEventListener('pointerup', (e) => {
     if (startY == null) return;
     startY = null;
-    sendFn(val, false);
-  };
-  cv.addEventListener('pointerup', up);
-  cv.addEventListener('pointercancel', up);
-  cv.addEventListener('dblclick', () => { val = 0; draw(); sendFn(0, false); });
+    if (moved) return;
+    if (e.timeStamp - tapAt < 400) {
+      val = 0;
+      draw();
+      sendFn(0);
+    }
+    tapAt = e.timeStamp;
+  });
+  cv.addEventListener('pointercancel', () => { startY = null; });
   draw();
-  return { el: cv, set: (v) => { val = v; draw(); } };
+  const set = (v) => {
+    if (v === val) return;
+    val = v;
+    draw();
+  };
+  return { el: cv, set };
 }
 
 // --- Jog wheel: sober platter, thin ring, BPM in the center ---
@@ -272,6 +360,7 @@ function makeWheel(color) {
   const draw = (t, playing, bpm) => {
     g.clearRect(0, 0, 300, 300);
     const c = 150;
+    const big = Math.max(1, Math.min(1.75, 115 / (cv.clientWidth || 115)));
     // thin outer ring
     g.beginPath();
     g.arc(c, c, 144, 0, Math.PI * 2);
@@ -298,14 +387,14 @@ function makeWheel(color) {
     // rotation marker (33 rpm)
     const ang = (t || 0) * 3.49;
     g.beginPath();
-    g.moveTo(c + Math.cos(ang) * 58, c + Math.sin(ang) * 58);
+    g.moveTo(c + Math.cos(ang) * (52 * big + 6), c + Math.sin(ang) * (52 * big + 6));
     g.lineTo(c + Math.cos(ang) * 130, c + Math.sin(ang) * 130);
     g.lineWidth = 3.5;
     g.strokeStyle = playing ? color : '#3a4258';
     g.stroke();
     // hub: BPM
     g.beginPath();
-    g.arc(c, c, 52, 0, Math.PI * 2);
+    g.arc(c, c, 52 * big, 0, Math.PI * 2);
     g.fillStyle = '#0b0d12';
     g.fill();
     g.lineWidth = 1.5;
@@ -313,12 +402,12 @@ function makeWheel(color) {
     g.stroke();
     g.textAlign = 'center';
     g.fillStyle = '#e8e8ec';
-    g.font = '800 27px system-ui';
-    g.fillText(bpm || '--', c, c + 5);
+    g.font = `800 ${27 * big}px system-ui`;
+    g.fillText(bpm || '--', c, c + 5 * big);
     g.fillStyle = color;
-    g.font = '900 10px system-ui';
+    g.font = `900 ${10 * big}px system-ui`;
     try { g.letterSpacing = '2px'; } catch (e) { /* old engines */ }
-    g.fillText('BPM', c, c + 25);
+    g.fillText('BPM', c, c + 25 * big);
     try { g.letterSpacing = '0px'; } catch (e) { /* nothing */ }
   };
   draw(0, false, '--');
@@ -327,20 +416,46 @@ function makeWheel(color) {
 
 // --- Scrolling waveform (colored bands, red beats, playhead) ---
 const waves = [null, null];
-function drawWave(cv, w, st) {
+// Drawn in the pixels of the phone, two per point at most
+const waveSizes = new ResizeObserver((list) => list.forEach(({ target, contentRect: r }) => {
+  const k = Math.min(2, window.devicePixelRatio || 1);
+  target.width = Math.max(1, Math.round(r.width * k));
+  target.height = Math.max(1, Math.round(r.height * k));
+}));
+// Where the needle is between two answers. They come unevenly over the WiFi and
+// the waveform must not: it runs on its own clock, small gaps close little by little
+const heads = [null, null];
+function headOf(side, st) {
+  const now = performance.now();
+  let due = st.t;
+  if (st.playing) {
+    due += (now - lastPollAt) / 1000 * st.tempo;
+    const loop = st.loopOn ? st.loopEnd - st.loopStart : 0;
+    if (loop > 0 && due >= st.loopEnd) due = st.loopStart + (due - st.loopStart) % loop;
+  }
+  const h = heads[side];
+  const gap = h ? due - h.t - (now - h.at) / 1000 * st.tempo : 1;
+  if (!st.playing || Math.abs(gap) > 0.12) {
+    heads[side] = { t: due, at: now };
+    return due;
+  }
+  const dt = now - h.at;
+  h.t += dt / 1000 * st.tempo + gap * Math.min(1, dt / 300);
+  h.at = now;
+  return h.t;
+}
+function drawWave(cv, w, st, t) {
   const g = cv.getContext('2d');
   const W = cv.width;
   const H = cv.height;
   g.clearRect(0, 0, W, H);
-  if (!w || !st || !st.dur) {
+  if (!w || !w.rate || !st.dur) {
     g.fillStyle = '#3a4258';
     g.font = '600 17px system-ui';
     g.textAlign = 'center';
-    g.fillText(T('empty'), W / 2, H / 2 + 6);
+    g.fillText(st.dur ? '…' : T('empty'), W / 2, H / 2 + 6);
     return;
   }
-  const dt = (performance.now() - lastPollAt) / 1000;
-  const t = st.t + (st.playing ? dt * st.tempo : 0);
   const windowSec = 8 * (st.tempo || 1);
   const pps = W / windowSec;
   const n = w.low.length;
@@ -356,6 +471,11 @@ function drawWave(cv, w, st) {
     const h = Math.max(2, amp * (H - 6));
     g.fillStyle = `rgb(${40 + hi * 215 | 0},${40 + mi * 180 | 0},${90 + lo * 165 | 0})`;
     g.fillRect(x, (H - h) / 2, 2, h);
+  }
+  if (st.loopOn && st.loopEnd > st.loopStart) {
+    const from = W / 2 + (st.loopStart - t) * pps;
+    g.fillStyle = 'rgba(47,223,110,0.16)';
+    g.fillRect(from, 0, (st.loopEnd - st.loopStart) * pps, H);
   }
   if (st.bpmRaw > 0) {
     const spb = 60 / st.bpmRaw;
@@ -384,7 +504,7 @@ const PAD_SETS = {
     { label: '16', mode: 'loop', idx: 9, beats: 16 },
     { label: 'IN', act: 'loopin' },
     { label: 'OUT', act: 'loopout' },
-    { label: '✕', mode: 'loop', idx: 0 }
+    { label: '✕', mode: 'loop', idx: 2 }
   ],
   jump: [
     { label: '−2', j: -2 }, { label: '−1', j: -1 }, { label: '−½', j: -0.5 }, { label: '−¼', j: -0.25 },
@@ -406,11 +526,11 @@ function buildDeck(side, d) {
   ui.play = document.createElement('button');
   ui.play.className = 'rbtn play';
   ui.play.textContent = '▶';
-  ui.play.addEventListener('click', () => cmd({ action: 'play', deck: d }));
+  onPress(ui.play, () => act({ action: 'play', deck: d }));
   const cue = document.createElement('button');
   cue.className = 'rbtn cue';
   cue.textContent = 'CUE';
-  cue.addEventListener('click', () => cmd({ action: 'cue', deck: d }));
+  onPress(cue, () => act({ action: 'cue', deck: d }));
   left.appendChild(side === 0 ? ui.play : cue);
   left.appendChild(side === 0 ? cue : ui.play);
   const wheelwrap = document.createElement('div');
@@ -422,11 +542,11 @@ function buildDeck(side, d) {
   ui.sync = document.createElement('button');
   ui.sync.className = 'sbtn';
   ui.sync.textContent = 'SYNC';
-  ui.sync.addEventListener('click', () => cmd({ action: 'sync', deck: d }));
+  onPress(ui.sync, () => act({ action: 'sync', deck: d }));
   ui.bass = document.createElement('button');
   ui.bass.className = 'sbtn';
   ui.bass.textContent = '🔊';
-  ui.bass.addEventListener('click', () => cmd({ action: 'bass', deck: d }));
+  onPress(ui.bass, () => act({ action: 'bass', deck: d }));
   ui.load = document.createElement('button');
   ui.load.className = 'sbtn';
   ui.load.textContent = '📂';
@@ -448,15 +568,12 @@ function buildDeck(side, d) {
   const tr = document.createElement('button');
   tr.className = 'tr';
   tr.textContent = '×1';
-  tr.addEventListener('click', () => {
+  onPress(tr, () => {
     ui.tempo.value = '1';
-    cmd({ action: 'tempo', deck: d, value: 1 });
+    follow(`tp${d}`, { action: 'tempo', deck: d, value: 1 });
   });
   tempo.append(tw, tr);
-  ui.tempo.addEventListener('input', () => throttled(`tp${d}`, { action: 'tempo', deck: d, value: Number(ui.tempo.value) }));
-  ui.tempo.addEventListener('change', () => cmd({ action: 'tempo', deck: d, value: Number(ui.tempo.value) }));
-  ['input', 'touchstart', 'touchend'].forEach((ev) =>
-    ui.tempo.addEventListener(ev, () => held.set(`tp${d}`, Date.now())));
+  wire(ui.tempo, `tp${d}`, (value) => ({ action: 'tempo', deck: d, value }));
   if (side === 0) row.append(left, wheelwrap, right, tempo);
   else row.append(tempo, left, wheelwrap, right);
   col.appendChild(row);
@@ -466,7 +583,7 @@ function buildDeck(side, d) {
     const b = document.createElement('button');
     b.textContent = lbl;
     b.classList.toggle('on', key === ui.mode);
-    b.addEventListener('click', () => {
+    onPress(b, () => {
       ui.mode = key;
       [...tabs.children].forEach((x, i2) => x.classList.toggle('on', MODES[i2][0] === key));
       renderPads();
@@ -486,10 +603,10 @@ function buildDeck(side, d) {
         b.disabled = true;
       } else {
         b.textContent = p.label;
-        b.addEventListener('click', () => {
-          if (p.act) cmd({ action: p.act, deck: d });
-          else if (ui.mode === 'jump') cmd({ action: 'jump', deck: d, value: p.j });
-          else cmd({ action: 'pad', deck: d, mode: p.mode, value: p.idx });
+        onPress(b, () => {
+          if (p.act) act({ action: p.act, deck: d });
+          else if (ui.mode === 'jump') act({ action: 'jump', deck: d, value: p.j });
+          else act({ action: 'pad', deck: d, mode: p.mode, value: p.idx });
         });
       }
       pads.appendChild(b);
@@ -509,20 +626,18 @@ const midbpm = document.createElement('div');
 midbpm.id = 'midbpm';
 midbpm.innerHTML = '<button id="bpm-minus">♩−</button><span id="mbpm">—</span><button id="bpm-plus">♩+</button>';
 mixer.appendChild(midbpm);
+const strips = document.createElement('div');
+strips.id = 'strips';
+const eq = document.createElement('div');
+eq.id = 'eq';
 const EQ_ROWS = [['trim', 'GAIN'], ['high', 'HI'], ['mid', 'MID'], ['low', 'LOW'], ['filter', 'FILT']];
 EQ_ROWS.forEach(([key, lbl]) => {
   const row = document.createElement('div');
   row.className = 'eqrow';
   DECKS.forEach((d, side) => {
-    const send = (v, moving) => {
-      const o = key === 'trim' ? { action: 'trim', deck: d, value: v }
-        : key === 'filter' ? { action: 'filter', deck: d, value: v }
-          : { action: 'eq', deck: d, band: key, value: v };
-      held.set(`${key}${d}`, Date.now());
-      if (moving) throttled(`${key}${d}`, o);
-      else cmd(o);
-    };
-    const kn = makeKnob(COLORS[side], send);
+    const kn = makeKnob(COLORS[side], (value) => follow(`${key}${d}`,
+      key === 'trim' || key === 'filter' ? { action: key, deck: d, value } : { action: 'eq', deck: d, band: key, value }));
+    hold(kn.el, `${key}${d}`);
     deckUI[side].knobs[key] = kn;
     const wrap = document.createElement('div');
     wrap.className = 'knob';
@@ -536,11 +651,12 @@ EQ_ROWS.forEach(([key, lbl]) => {
       row.appendChild(wrap);
     }
   });
-  mixer.appendChild(row);
+  eq.appendChild(row);
 });
-const fadrow = document.createElement('div');
-fadrow.id = 'fadrow';
 DECKS.forEach((d, side) => {
+  const fader = document.createElement('div');
+  fader.className = 'fader';
+  fader.innerHTML = '<span>VOL</span>';
   const w = document.createElement('div');
   w.className = 'vwrap';
   const inp = document.createElement('input');
@@ -552,13 +668,11 @@ DECKS.forEach((d, side) => {
   inp.style.setProperty('--c', COLORS[side]);
   w.appendChild(inp);
   deckUI[side].vol = inp;
-  inp.addEventListener('input', () => throttled(`v${d}`, { action: 'vol', deck: d, value: Number(inp.value) }));
-  inp.addEventListener('change', () => cmd({ action: 'vol', deck: d, value: Number(inp.value) }));
-  ['input', 'touchstart', 'touchend'].forEach((ev) =>
-    inp.addEventListener(ev, () => held.set(`v${d}`, Date.now())));
-  fadrow.appendChild(w);
+  wire(inp, `v${d}`, (value) => ({ action: 'vol', deck: d, value }));
+  fader.appendChild(w);
+  strips.append(...(side === 0 ? [fader, eq] : [fader]));
 });
-mixer.appendChild(fadrow);
+mixer.appendChild(strips);
 const mvolrow = document.createElement('div');
 mvolrow.id = 'mvolrow';
 mvolrow.innerHTML = '<span>MASTER</span>';
@@ -570,8 +684,7 @@ mvol.step = '0.01';
 mvol.value = '1';
 mvolrow.appendChild(mvol);
 mixer.appendChild(mvolrow);
-mvol.addEventListener('input', () => throttled('mv', { action: 'mvol', value: Number(mvol.value) }));
-['input', 'touchstart', 'touchend'].forEach((ev) => mvol.addEventListener(ev, () => held.set('mv', Date.now())));
+wire(mvol, 'mv', (value) => ({ action: 'mvol', value }));
 const xfrow = document.createElement('div');
 xfrow.id = 'xfrow';
 xfrow.innerHTML = '<span>A</span>';
@@ -586,28 +699,26 @@ const bl = document.createElement('span');
 bl.textContent = 'B';
 xfrow.appendChild(bl);
 mixer.appendChild(xfrow);
-xf.addEventListener('input', () => throttled('xf', { action: 'xf', value: Number(xf.value) }));
-['input', 'touchstart', 'touchend'].forEach((ev) => xf.addEventListener(ev, () => held.set('xf', Date.now())));
+wire(xf, 'xf', (value) => ({ action: 'xf', value }));
 
 // sizing of the vertical faders (input rotated -90°)
-function sizeVerticals() {
-  document.querySelectorAll('.vwrap').forEach((w) => {
-    const h = w.clientHeight;
-    const inp = w.querySelector('input');
-    inp.style.width = `${h}px`;
-    inp.style.transform = 'translate(-50%,-50%) rotate(-90deg)';
-  });
-}
-window.addEventListener('resize', () => setTimeout(sizeVerticals, 60));
+const verticals = new ResizeObserver((list) => list.forEach(({ target, contentRect: r }) => {
+  const inp = target.querySelector('input');
+  inp.style.width = `${r.height}px`;
+  inp.style.transform = 'translate(-50%,-50%) rotate(-90deg)';
+}));
+document.querySelectorAll('.vwrap').forEach((w) => verticals.observe(w));
 
 // --- Master BPM + full screen ---
-document.getElementById('bpm-minus').addEventListener('click', () => cmd({ action: 'mbpm', value: -1 }));
-document.getElementById('bpm-plus').addEventListener('click', () => cmd({ action: 'mbpm', value: 1 }));
-document.getElementById('btn-fs').addEventListener('click', () => {
+onPress(document.getElementById('bpm-minus'), () => act({ action: 'mbpm', value: -1 }));
+onPress(document.getElementById('bpm-plus'), () => act({ action: 'mbpm', value: 1 }));
+const btnFs = document.getElementById('btn-fs');
+btnFs.addEventListener('click', () => {
   if (document.fullscreenElement) document.exitFullscreen();
   else document.documentElement.requestFullscreen().catch(() => {});
-  setTimeout(sizeVerticals, 400);
 });
+// iPhone: no full screen for a page, unless it is opened from the home screen
+if (!document.documentElement.requestFullscreen) btnFs.style.display = 'none';
 
 // --- Headers ---
 function buildHead(el, num) {
@@ -647,7 +758,7 @@ document.getElementById('lib-close').addEventListener('click', () => {
 });
 async function fetchLib(force) {
   try {
-    const l = await (await fetch('/lib')).json();
+    const l = await get('/lib', 15000);
     if (!force && l.stamp === libStamp) return;
     libStamp = l.stamp;
     document.getElementById('lib-title').textContent = `📚 ${l.title || T('library')} (${(l.items || []).length})${libTarget != null ? ` → Deck ${libTarget + 1}` : ''}`;
@@ -685,13 +796,24 @@ async function fetchLib(force) {
 }
 
 // --- State synchronization ---
-let misses = 0;
+let heardAt = performance.now(); // last answer
+let pollTimer = null;
+let polling = false;
+let again = false;
 async function poll() {
+  clearTimeout(pollTimer);
+  if (polling) {
+    again = true; // the answer under way may be older than what was just done
+    return;
+  }
+  polling = true;
+  again = false;
+  askedAt = performance.now();
   try {
-    const s = await (await fetch('/state')).json();
+    const s = await get('/state', 2500);
     state = s;
-    lastPollAt = performance.now();
-    misses = 0;
+    heardAt = performance.now();
+    lastPollAt = (askedAt + heardAt) / 2;
     document.body.classList.remove('off');
     document.getElementById('mbpm').textContent = s.mbpm || '—';
     if (!isHeld('mv') && s.mvol != null) mvol.value = s.mvol;
@@ -710,7 +832,14 @@ async function poll() {
       ui.bass.classList.toggle('on', !!st.bassKilled);
       ui.bass.textContent = st.bassKilled ? '🔇' : '🔊';
       if (!isHeld(`v${d}`) && st.vol != null) ui.vol.value = st.vol;
-      if (!isHeld(`tp${d}`) && st.tempo != null) ui.tempo.value = st.tempo;
+      if (!isHeld(`tp${d}`) && st.tempo != null) {
+        // A tempo out of reach widens the fader: it shows where it is, and
+        // touching it changes little
+        const range = [0.08, 0.16].find((r) => Math.abs(st.tempo - 1) < r + 0.0005) || 0.5;
+        ui.tempo.min = String(1 - range);
+        ui.tempo.max = String(1 + range);
+        ui.tempo.value = st.tempo;
+      }
       const kv = { trim: st.trim, high: st.eqh, mid: st.eqm, low: st.eql, filter: st.filter };
       Object.entries(kv).forEach(([k, v]) => {
         if (v != null && !isHeld(`${k}${d}`) && ui.knobs[k]) ui.knobs[k].set(v);
@@ -723,33 +852,45 @@ async function poll() {
       if (st.wstamp && (!waves[side] || waves[side].stamp !== st.wstamp)) fetchWave(side, d);
     });
     if (s.libStamp !== libStamp && document.body.classList.contains('libopen')) fetchLib();
-  } catch {
-    if (++misses > 3) document.body.classList.add('off');
-  }
-  setTimeout(poll, 400);
+  } catch { /* the clock below tells when it lasts */ }
+  polling = false;
+  pollTimer = setTimeout(poll, again ? 20 : 400);
 }
+setInterval(() => document.body.classList.toggle('off', performance.now() - heardAt > 2500), 500);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  heardAt = performance.now(); // the phone slept: nothing is lost yet
+  poll();
+});
 const fetching = new Set();
 async function fetchWave(side, d) {
   if (fetching.has(side)) return;
   fetching.add(side);
   try {
-    const w = await (await fetch(`/wave?d=${d}`)).json();
-    if (w && w.rate) waves[side] = w;
+    const w = await get(`/wave?d=${d}`, 15000);
+    if (w && w.stamp != null) waves[side] = w;
   } catch { /* will retry */ }
   fetching.delete(side);
 }
 
 // --- Render loop ---
 const waveCvs = [document.getElementById('waveL'), document.getElementById('waveR')];
+waveCvs.forEach((cv) => waveSizes.observe(cv));
+const drawn = ['', ''];
 function render() {
   if (state && state.decks) {
     DECKS.forEach((d, side) => {
       const st = state.decks[d];
       if (!st) return;
-      drawWave(waveCvs[side], waves[side], st);
-      const dt = (performance.now() - lastPollAt) / 1000;
-      const t = st.t + (st.playing ? dt * st.tempo : 0);
-      deckUI[side].wheel.draw(t, st.playing, st.bpm);
+      const t = headOf(side, st);
+      const cv = waveCvs[side];
+      const wheel = deckUI[side].wheel;
+      const look = [t, st.playing, st.bpm, st.tempo, st.dur, st.bpmRaw, st.beatOffset, st.loopOn, st.loopStart, st.loopEnd,
+        waves[side] && waves[side].stamp, cv.width, cv.height, wheel.el.clientWidth].join();
+      if (look === drawn[side]) return;
+      drawn[side] = look;
+      drawWave(cv, waves[side], st, t);
+      wheel.draw(t, st.playing, st.bpm);
       const head = document.getElementById(side === 0 ? 'headL' : 'headR');
       const timeEl = head.querySelector('.time');
       const txt = st.dur ? `${fmtTime(t)} · −${fmtTime(Math.max(0, st.dur - t))}` : '0:00';
@@ -758,8 +899,6 @@ function render() {
   }
   requestAnimationFrame(render);
 }
-sizeVerticals();
-setTimeout(sizeVerticals, 200);
 poll();
 render();
 </script>
