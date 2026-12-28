@@ -22,7 +22,7 @@ struct Entry {
   uint64_t size = 0;
   double modified = 0;  // seconds since 1970
 };
-// Content of a folder, without the hidden and system files, in no order; false when it cannot be read.
+// Content of a folder, without what is hidden nor the system files, in no order; false when it cannot be read.
 bool list(const std::string& dir, std::vector<Entry>& out);
 bool info(const std::string& path, Entry& out);
 bool exists(const std::string& path);

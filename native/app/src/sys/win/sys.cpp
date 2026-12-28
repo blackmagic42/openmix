@@ -86,7 +86,9 @@ bool list(const std::string& dir, std::vector<Entry>& out) {
   const HANDLE h = FindFirstFileExW(longPath(join(dir, "*")).c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
   if (h == INVALID_HANDLE_VALUE) return false;
   do {
-    if (f.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+    if (f.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
+    // A folder with its own icon is marked system, and VST3 bundles have one: only files are left out.
+    if ((f.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) && !(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
     if (f.cFileName[0] == L'.' && (f.cFileName[1] == 0 || (f.cFileName[1] == L'.' && f.cFileName[2] == 0))) continue;
     Entry e;
     e.name = utf8(f.cFileName);

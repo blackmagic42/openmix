@@ -92,6 +92,22 @@ OM_TEST(erasing_keeps_the_mixes_and_the_music) {
   OM_CHECK(!wipeIfAsked(p.data));  // once
 }
 
+OM_TEST(folders_with_their_own_icon_are_listed) {
+  const Place p("openmix-start-icon");
+  const auto mark = [&](const std::string& name, DWORD attributes) {
+    OM_CHECK(SetFileAttributesW(omapp::win::wide(sys::join(p.data, name)).c_str(), attributes) != 0);
+  };
+  Place::write(sys::join(p.data, "Echo.vst3"), "desktop.ini");
+  Place::write(sys::join(p.data, "private"), "x");
+  Place::write(p.data, "desktop.ini");
+  mark("Echo.vst3", FILE_ATTRIBUTE_SYSTEM);
+  mark("private", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+  mark("desktop.ini", FILE_ATTRIBUTE_SYSTEM);
+  std::vector<sys::Entry> found;
+  OM_CHECK(sys::list(p.data, found) && found.size() == 1 && found[0].dir && found[0].name == "Echo.vst3");
+  for (const char* name : {"Echo.vst3", "private", "desktop.ini"}) mark(name, FILE_ATTRIBUTE_NORMAL);
+}
+
 OM_TEST(uninstalling_erases_the_same) {
   const Place p("openmix-start-7");
   Place::write(p.data, "library.jsonl");
