@@ -137,7 +137,7 @@ std::string untilSize(Client& client, size_t size) {
 }  // namespace
 
 OM_TEST(qr_reference_matrices) {
-  const std::filesystem::path path = std::filesystem::path(__FILE__).parent_path().parent_path() / "build" / "kimi" / "qr-reference.txt";
+  const std::filesystem::path path = std::filesystem::path(__FILE__).parent_path() / "data" / "qr-reference.txt";
   std::ifstream input(path, std::ios::binary);
   OM_CHECK(input.good());
   std::string line, text;

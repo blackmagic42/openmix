@@ -131,7 +131,24 @@ npm ci
 npm start
 ```
 
-### Building the installer yourself
+### Native Windows application (C++)
+
+The next Windows version of OpenMix is a single C++20 program, without
+Electron: its source is in `native/app`, on top of the audio engine in
+`native/engine`. It is version 0.3.0 and isn't in the Releases yet: the
+installer there is still the Electron version. To build it (Visual Studio 2022
+with the C++ workload, CMake 3.25 or newer and Node.js; no `npm ci` needed):
+
+```bash
+node tools/build-app.js          # → native/app/build/Release/OpenMix.exe
+node tools/build-app.js --tests  # the same, plus its tests
+node tools/build-installer.js    # → dist/OpenMix-Setup-0.3.0.exe (needs NSIS 3)
+```
+
+VST®3 plugins are included only if Steinberg's SDK is in `native/vst3sdk`
+(`npm run build:vst` downloads it).
+
+### Building the Electron installer yourself
 
 ```bash
 cd openmix
@@ -394,6 +411,8 @@ openmix/
 │       ├── midi.js    MIDI learn mapping
 │       ├── vst*.js    VST3 inserts (worker + audio worklet)
 │       └── i18n.js    English / French texts
+├── native/app/        Native Windows application (C++20, no Electron)
+├── native/engine/     Audio engine in C++ (libopenmix)
 ├── native/vsthost/    Native VST3 host (C++, Steinberg VST 3 SDK)
 ├── tools/             Build helpers (VST3 host, icon, promo, notices)
 ├── docs/SIGNING.md    Code signing plan (Windows installer, Android app)
