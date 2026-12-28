@@ -768,14 +768,12 @@ function buildDeckPanel(i) {
       v = 0;
       ui.tempo.value = 0;
     }
-    deck.setTempo(1 + v / 100);
-    deck.synced = false;
-    updateTempoLabel(i);
+    if (i !== tempoMasterIndex()) deck.synced = false;
+    setControlledTempo(i, 1 + v / 100);
   });
   ui.tempo.addEventListener('dblclick', () => {
-    deck.setTempo(1);
-    deck.synced = false;
-    updateTempoLabel(i);
+    ui.tempo.value = '0';
+    ui.tempo.dispatchEvent(new Event('input', { bubbles: true }));
   });
   // − / + : ±0.1 BPM per click (Shift = ±1 BPM), hold = it keeps going
   const holdNudge = (btn, dir) => {
@@ -1347,48 +1345,56 @@ function applyTempoRange(i) {
 // Deck that LEADS i's synced group: the master if it's playing, otherwise i itself
 function syncGroupLead(i) {
   const deck = engine.decks[i];
+  if (i === tempoMasterIndex()) return i;
   if (deck.synced) {
     const m = engine.getMasterDeck(i);
     if (m && m.playing && m.bpm) return engine.decks.indexOf(m);
   }
   return i;
 }
-// Scales the tempo of i's synced GROUP by a factor (physical fader of a
-// synced deck): the leader moves, the followers follow in the same frame
+
+// Explicit tempo controls share one path. Jog bends and automatic phase
+// corrections remain local to the audio engine.
+function setControlledTempo(i, rate) {
+  const d = engine.decks[i];
+  if (!d || !Number.isFinite(rate) || rate <= 0) return null;
+  if (i === tempoMasterIndex() && hasMixBpm(d)) {
+    return setMixBpm(i, d.bpm * rate)?.bpm ?? null;
+  }
+  const nt = Math.max(0.5, Math.min(1.6, rate));
+  if (d.synced && d._syncBase) {
+    d._syncBase = nt;
+    d._syncRef = nt;
+    d._ratioMeas = null;
+  }
+  if (gpBend[i]) gpBend[i].tempo = nt;
+  if (!d.synced || !d.playing) d._pllCorr = 0;
+  d.setTempo(nt * (1 + (d._pllCorr || 0)));
+  updateTempoLabel(i);
+  updateMasterBpmVal();
+  return d.bpm ? d.bpm * nt : null;
+}
+
 function syncGroupTempoScale(i, factor) {
   const ti = syncGroupLead(i);
   const td = engine.decks[ti];
-  if (!td.bpm || !isFinite(factor) || factor <= 0) return;
-  const base = (td.tempo || 1) / (1 + (td._pllCorr || 0));
-  const nt = Math.max(0.5, Math.min(1.6, base * factor));
-  if (td.synced && td._syncBase) td._syncBase = nt;
-  td.setTempo(nt * (1 + (td._pllCorr || 0)));
-  updateTempoLabel(ti);
+  if (!hasMixBpm(td) || !Number.isFinite(factor) || factor <= 0) return;
+  setControlledTempo(ti, mixBaseTempo(td, ti) * factor);
   if (ti !== i) updateTempoLabel(i);
-  if (typeof updateMasterBpmVal === 'function') updateMasterBpmVal();
 }
 
-// Deck − / +: raises or lowers the BPM. SYNCED deck = we act on the
-// MASTER, the whole group follows as one (the engine scales the followers
-// in the same frame — see _followMaster).
 function deckBpmNudge(i, delta) {
   engine.resume();
-  const deck = engine.decks[i];
-  if (!deck.bpm) return;
+  if (!hasMixBpm(engine.decks[i]) || !Number.isFinite(delta) || !delta) return;
   const ti = syncGroupLead(i);
   const td = engine.decks[ti];
-  const base = (td.tempo || 1) / (1 + (td._pllCorr || 0));
-  const cur = td.bpm * base;
-  // aligned to the step: 124.03 + 0.1 → 124.1
+  if (!hasMixBpm(td)) return;
+  const cur = td.bpm * mixBaseTempo(td, ti);
   const step = Math.abs(delta);
   const newBpm = Math.round((cur + delta) / step) * step;
-  const nt = Math.max(0.5, Math.min(1.6, newBpm / td.bpm));
-  if (td.synced && td._syncBase) td._syncBase = nt;
-  td.setTempo(nt);
-  updateTempoLabel(ti);
+  const actual = setControlledTempo(ti, newBpm / td.bpm);
   if (ti !== i) updateTempoLabel(i);
-  if (typeof updateMasterBpmVal === 'function') updateMasterBpmVal();
-  flashStatus(t('tempo_nudge_status', { n: ti + 1, bpm: (td.bpm * nt).toFixed(2) }));
+  if (actual != null) flashStatus(t('tempo_nudge_status', { n: ti + 1, bpm: actual.toFixed(2) }));
 }
 
 // Jump by N bars (negative = backward). Active loop = the loop is what moves.
@@ -3679,41 +3685,91 @@ function gpBaseTempo(deck) {
   return deck.synced && deck._syncBase ? deck._syncBase : deck.tempo;
 }
 
-// ♩ MASTER BPM: pushes the master deck's tempo by ±0.5 BPM — and ALL the
-// synced decks follow instantly (their _syncBase ratio is scaled,
-// the phase lock keeps the red lines stuck together)
+// MASTER BPM controls every loaded deck, including paused and unsynced tracks.
+// Beat alignment remains an independent choice on each deck.
+function hasMixBpm(d) {
+  return !!d?.buffer && Number.isFinite(d.bpm) && d.bpm > 0;
+}
+
+function tempoMasterIndex() {
+  const selected = engine.masterIdx ?? engine.autoMasterIdx;
+  if (hasMixBpm(engine.decks[selected])) return selected;
+  const playing = engine.decks.findIndex(d => d.playing && hasMixBpm(d));
+  if (playing >= 0) return playing;
+  // The mix can also be prepared while every deck is paused.
+  if (hasMixBpm(engine.decks[activeDeck])) return activeDeck;
+  return engine.decks.findIndex(hasMixBpm);
+}
+
+function mixBaseTempo(d, i) {
+  return gpBend[i]?.tempo ?? (d.tempo / (1 + (d._pllCorr || 0)));
+}
+
+function setMixBpm(mi, requestedBpm) {
+  const master = engine.decks[mi];
+  if (!hasMixBpm(master) || !Number.isFinite(requestedBpm) || requestedBpm <= 0) return null;
+  const masterRate = Math.max(0.5, Math.min(1.6, requestedBpm / master.bpm));
+  const bpm = master.bpm * masterRate;
+  const followers = [];
+
+  // Establish the new references BEFORE moving the master. Its synchronous
+  // _followMaster callback will then see the correct target exactly once.
+  engine.decks.forEach((d, i) => {
+    if (i === mi || !hasMixBpm(d)) return;
+    let rate = bpm / d.bpm;
+    // Same half-time / double-time convention as the engine's beat lock.
+    while (rate > 1.6) rate /= 2;
+    while (rate < 0.5) rate *= 2;
+    const locked = d.synced || gpBend[i]?.synced;
+    if (locked) {
+      d._syncBase = rate;
+      d._syncRef = rate;
+      d._syncWant = rate;
+      d._lastWant = rate;
+      d._ratioMeas = null;
+    }
+    if (!d.synced || !d.playing) d._pllCorr = 0;
+    if (gpBend[i]) gpBend[i].tempo = rate;
+    d.setTempo(rate * (1 + (d._pllCorr || 0)));
+    updateTempoLabel(i);
+    followers.push(i + 1);
+  });
+
+  master._pllCorr = 0;
+  master._ratioMeas = null;
+  if (master.synced || gpBend[mi]?.synced) {
+    master._syncBase = masterRate;
+    master._syncRef = masterRate;
+  }
+  if (gpBend[mi]) gpBend[mi].tempo = masterRate;
+  master.setTempo(masterRate);
+  updateTempoLabel(mi);
+  updateMasterBpmVal();
+  return { bpm, followers };
+}
+
 function masterBpmNudge(dir) {
   engine.resume();
-  const mi = engine.masterIdx !== null ? engine.masterIdx : engine.autoMasterIdx;
-  const m = mi != null ? engine.decks[mi] : null;
-  if (!m || !m.bpm) {
+  const mi = tempoMasterIndex();
+  const m = engine.decks[mi];
+  if (!hasMixBpm(m)) {
     flashStatus(t('bpm_master_needs_track'));
     return;
   }
-  const cur = m.bpm * m.tempo;
-  const target = Math.max(40, Math.min(220, cur + dir * 0.5));
-  const factor = target / cur;
-  const nt = m.tempo * factor;
-  m.setTempo(nt);
-  if (m._syncBase) m._syncBase = nt;
-  const followers = [];
-  // (synced decks follow on their own: the engine lock detects that
-  // the master's tempo moved and scales them on the next frame —
-  // scaling them HERE as well doubled the change)
-  engine.decks.forEach((d, i) => {
-    if (i === mi || !d.synced || !d.playing || !d._syncBase) return;
-    followers.push(i + 1);
-  });
-  flashStatus(t('bpm_master_set', { bpm: target.toFixed(1), sync: followers.length ? t('bpm_master_sync_suffix', { decks: followers.join(' + ') }) : '' }));
-  updateMasterBpmVal();
+  if (!Number.isFinite(dir) || !dir) return;
+  const cur = m.bpm * mixBaseTempo(m, mi);
+  const result = setMixBpm(mi, Math.max(40, Math.min(220, cur + dir * 0.5)));
+  if (!result) return;
+  const { bpm, followers } = result;
+  flashStatus(t('bpm_master_set', { bpm: bpm.toFixed(1), sync: followers.length ? t('bpm_master_sync_suffix', { decks: followers.join(' + ') }) : '' }));
 }
 
 function updateMasterBpmVal() {
   const el = uiRefs.master.bpmVal;
   if (!el) return;
-  const mi = engine.masterIdx !== null ? engine.masterIdx : engine.autoMasterIdx;
-  const m = mi != null ? engine.decks[mi] : null;
-  const txt = m && m.bpm ? (m.bpm * m.tempo).toFixed(1) : '—';
+  const mi = tempoMasterIndex();
+  const m = engine.decks[mi];
+  const txt = hasMixBpm(m) ? (m.bpm * mixBaseTempo(m, mi)).toFixed(1) : '—';
   if (el.textContent !== txt) el.textContent = txt;
 }
 
@@ -5934,9 +5990,7 @@ const midi = new MidiManager({
           tempoPickupHint(i, target, cur);
           break;
         }
-        d.setTempo(target);
-        d.synced = false;
-        updateTempoLabel(i);
+        setControlledTempo(i, target);
         break;
       }
       case 'crossfader':
@@ -7276,11 +7330,12 @@ window.api.onRemoteCmd((c) => {
       break;
     case 'loopin': loopIn(di); break;
     case 'loopout': loopOut(di); break;
-    case 'tempo':
-      d.setTempo(Math.max(0.5, Math.min(1.6, val)));
-      d.synced = false;
-      updateTempoLabel(di);
+    case 'tempo': {
+      if (!Number.isFinite(val) || val <= 0) break;
+      if (di !== tempoMasterIndex()) d.synced = false;
+      setControlledTempo(di, val);
       break;
+    }
     case 'trim':
       d.setTrim(Math.max(-1, Math.min(1, val)));
       stripUI[di].kTrim.update();

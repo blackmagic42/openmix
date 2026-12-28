@@ -58,7 +58,13 @@ Bugs and ideas are welcome in the [Issues](https://github.com/blackmagic42/openm
 - **Library**: waveform previews without loading, sort by BPM / key /
   duration, tracks already played during the night shown in green,
   drag-and-drop organizing into "My OpenMix music"
-- **VST®3 plugins** as channel inserts (Windows; optional, off by default)
+- **Studio**: a small music workstation inside the DJ software — piano roll,
+  step rack, 8-track arrangement, synth, drum kit and sample editor, locked to
+  the tempo and the bar of the mix. See [Studio](#studio-windows)
+- **The Studio as a 5th track**: its notes scroll under the four decks, on the
+  same playhead, with its own play button and 4/8/16/32-beat loops
+- **VST®3 effects** on each deck and on the master (Windows; optional, off by
+  default)
 - **Download by link** (yt-dlp) — optional and off by default, for what you
   are allowed to download: see [Downloads by link](#downloads-by-link-optional)
 - Mix recording, 2- or 4-deck mode
@@ -91,7 +97,7 @@ just plug it in and play:
 2. Download **`OpenMix-Setup-x.y.z.exe`**
 3. Double-click it: OpenMix installs and starts on its own (a shortcut is created)
 
-> **Everything you need to mix is included** (~96 MB): no Node.js, no npm and
+> **Everything you need to mix is included** (a 2 MB installer): no Node.js, no npm and
 > no Python to install. Two optional extras are installed only if you want
 > them:
 > - **Downloads by link**: off by default. Turning them on in ⚙ Settings
@@ -133,10 +139,9 @@ npm start
 
 ### Native Windows application (C++)
 
-The next Windows version of OpenMix is a single C++20 program, without
+Since version 0.3.0, OpenMix for Windows is a single C++20 program, without
 Electron: its source is in `native/app`, on top of the audio engine in
-`native/engine`. It is version 0.3.0 and isn't in the Releases yet: the
-installer there is still the Electron version. To build it (Visual Studio 2022
+`native/engine`. This is the version in the Releases. To build it (Visual Studio 2022
 with the C++ workload, CMake 3.25 or newer and Node.js; no `npm ci` needed):
 
 ```bash
@@ -148,7 +153,7 @@ node tools/build-installer.js    # → dist/OpenMix-Setup-0.3.0.exe (needs NSIS 
 VST®3 plugins are included only if Steinberg's SDK is in `native/vst3sdk`
 (`npm run build:vst` downloads it).
 
-### Building the Electron installer yourself
+### Building the former Electron installer
 
 ```bash
 cd openmix
@@ -179,23 +184,25 @@ stops if a bundled package's licence isn't on the allowlist in
      src/img/ (unaltered, at least 76 px wide): see the VST usage guidelines
      shipped with the SDK (VST3_Usage_Guidelines.pdf, sections 1-4 and 14). -->
 
-**Off by default**: turn them on in ⚙ Settings → VST3 plugins → "Enable VST3
-plugins", then restart OpenMix. Plugins run inside OpenMix with the same
-access to your PC, and this mode turns off Chromium's sandbox for the OpenMix
-window: only use plugins you trust.
+**Off by default**: turn them on from the menu of any **VST3** button, or in
+⚙ Settings → VST3 plugins. Plugins run inside OpenMix with the same access to
+your PC: only use plugins you trust. OpenMix hosts effects, not VST
+instruments.
 
-Once they are on, the **VST** button under each mixer channel's fader inserts
-an installed VST3 effect on that deck, after the EQ and the filter (the
-headphone cue hears it too). Click the button again to open the plugin's own
-editor, bypass it, swap it or remove it. The plugin and its settings are kept
-per deck and come back at the next launch.
+There are five **VST3** buttons: one under each mixer channel's fader, one on
+the master. Each inserts an installed VST3 effect; on a deck it comes after
+the EQ and the filter (the headphone cue hears it too). Click the button again
+to open the plugin's own editor, bypass it, save its settings, swap it or
+remove it. The plugin and its settings are kept and come back at the next
+launch.
 
-- OpenMix lists the plugins when you ask: "Scan for VST3 plugins" (in the
-  VST button's menu or in ⚙ Settings) looks in
+![The VST3 menu of a deck](docs/screenshot-vst.png)
+
+- OpenMix lists the plugins when you ask: "Scan for VST3" looks in
   `C:\Program Files\Common Files\VST3` and in the folders you add, and the
-  list is kept for the next launches.
-- The insert adds a fixed latency (about 17 ms), compensated like the keylock:
-  the beat grid, SYNC and cues stay exactly on time.
+  list is kept for the next launches. Each plugin is examined in a separate
+  process, so a broken one can't take OpenMix down during the scan.
+- The button's menu shows the latency the plugin declares, in samples.
 - Tempo-synced effects (delays, LFOs…) receive the deck's BPM.
 - A plugin that crashes is usually just switched off, without taking OpenMix
   down with it; one that crashed OpenMix while loading, saving its settings
@@ -209,6 +216,24 @@ installer without VST3 inserts. `OPENMIX_VST_PATH` adds plugin folders
 (separated by `;`) for testing.
 
 VST is a registered trademark of Steinberg Media Technologies GmbH.
+
+## Studio (Windows)
+
+The **STUDIO** button opens a workstation that plays along with the decks,
+locked to the master's tempo and bar.
+
+![The Studio: arrangement, piano roll and synth](docs/screenshot-studio.png)
+
+- **Patterns** (up to 64, 16 bars each): a step rack for drums, a piano roll
+  for melodies, swing, undo and redo
+- **Arrangement**: 8 tracks, up to 512 bars
+- **Sounds**: a built-in synth with 10 presets, an 8-sound drum kit, and your
+  own audio files (MP3, WAV, FLAC, OGG, M4A)
+- **Sample editor**: trim, fades, reverse, normalize, pitch, fit to a number
+  of beats
+- **On stage**: the notes scroll as a 5th track under the decks, with
+  play/stop, loops of 4, 8, 16 or 32 beats and a shift by one beat. The **ST**
+  button keeps it on screen
 
 ## SoundCloud
 
@@ -267,9 +292,6 @@ Network & internet → Wi-Fi or Ethernet → that network → Network profile ty
 included, as public, and the firewall then keeps phones away from OpenMix.
 
 - **Browser**: open `http://PC_IP:8722` on the phone (same Wi-Fi)
-- **Android app**: a fullscreen landscape WebView; it asks for the PC's IP on
-  first launch, then remembers it. Its source is in `android-app/`; it isn't
-  attached to the Releases yet — the browser gives you the same console
 - **Guests / requests**: have your guests scan `http://PC_IP:8722/guest` (QR
   code under the REQUESTS button in the top bar) — votes and messages arrive
   there. Messages are shown only to you; votes are visible to all guests.
@@ -280,7 +302,7 @@ included, as public, and the firewall then keeps phones away from OpenMix.
   SoundCloud
 
 The phone interface is served from `src/remote.html` and re-read on every
-load: phones and the Android app get a change on their next reload, with
+load: phones get a change on their next reload, with
 nothing to reinstall on the phone (edit it when running OpenMix from source).
 
 ## Gamepad
@@ -415,25 +437,8 @@ openmix/
 ├── native/engine/     Audio engine in C++ (libopenmix)
 ├── native/vsthost/    Native VST3 host (C++, Steinberg VST 3 SDK)
 ├── tools/             Build helpers (VST3 host, icon, promo, notices)
-├── docs/SIGNING.md    Code signing plan (Windows installer, Android app)
-└── android-app/       Android app source (fullscreen WebView, built without Gradle)
+└── docs/SIGNING.md    Code signing plan (Windows installer)
 ```
-
-## Rebuilding the Android app
-
-Requires the Android SDK (build-tools 34+, platform android-34) and a JDK.
-There is no build script in the repository yet: the app is two files
-(`AndroidManifest.xml`, `MainActivity.java`) built by hand with the SDK's
-command-line tools:
-
-```
-javac → jar → d8 → aapt package → zipalign → apksigner
-```
-
-Sign it with your own release key, kept outside the repository — never with
-the Android debug key, and never commit a keystore: see
-[docs/SIGNING.md](docs/SIGNING.md#android-app). The app only changes if its
-native code changes; the interface itself lives on the PC.
 
 ## Privacy & your data
 

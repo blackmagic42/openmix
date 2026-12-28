@@ -1,7 +1,6 @@
 # Code signing
 
-How OpenMix's Windows installer and Android app can be signed, and why it
-matters. Nothing here is set up yet: the releases up to 0.2.0 are unsigned,
+How OpenMix's Windows installer can be signed, and why it matters. Nothing here is set up yet: the releases up to 0.2.0 are unsigned,
 built on a personal PC.
 
 ## Why it matters
@@ -245,48 +244,6 @@ jobs:
   (`OPENMIX_NO_VST=1` builds one on purpose).
 - Anyone can then check where an installer comes from:
   `gh attestation verify OpenMix-Setup-x.y.z.exe -R blackmagic42/openmix`.
-
-## Android app
-
-The current `OpenMix.apk` (built locally, not in Git) is signed with the
-Android **debug** key ("CN=Android Debug"), whose password is public and
-which is meant for testing only. Before an APK is attached to a release:
-
-1. **Create a release key outside the repository**, in PowerShell or cmd
-   (Java's password prompts misbehave in Git Bash):
-
-   ```powershell
-   mkdir $env:USERPROFILE\keys
-   keytool -genkeypair -v -keystore $env:USERPROFILE\keys\openmix-release.jks -alias openmix -keyalg RSA -keysize 4096 -validity 10000
-   ```
-
-   Keep two offline backups. If the key is lost, no update can ever be
-   installed over the existing app: everyone has to uninstall and reinstall.
-2. **Never commit a key**: add `*.jks`, `*.keystore` and `*.p12` to
-   `.gitignore`.
-3. **Bump the version** in `android-app/AndroidManifest.xml`: `versionCode`
-   from 1 to 2 (then +1 at every APK change), `versionName` in step with
-   OpenMix.
-4. **Sign and verify** after `zipalign`:
-
-   ```powershell
-   apksigner sign --ks $env:USERPROFILE\keys\openmix-release.jks --ks-key-alias openmix --out OpenMix.apk aligned.apk
-   apksigner verify --print-certs OpenMix.apk
-   ```
-
-5. **Publish** the APK with each release, with its SHA-256 and the signing
-   certificate's SHA-256 fingerprint (from `apksigner verify --print-certs`)
-   in the release notes and the README.
-
-Phones with the debug-signed app uninstall it once before installing the
-release-signed one; they only lose the saved PC address. Key rotation isn't
-worth it, since the app was never published. If the package name
-`com.turbomix.remote` should ever become an OpenMix name, this is the cheap
-moment to do it, as everyone reinstalls anyway.
-
-A build script committed to the repository (javac → d8 → aapt → zipalign →
-apksigner), reading the keystore path and password from environment
-variables, would make the app reproducible.
 
 ---
 

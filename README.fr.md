@@ -60,7 +60,12 @@ L'interface est en anglais par défaut : passe-la en français dans
 - **Bibliothèque** : aperçus de vague sans charger, tri par BPM / tonalité /
   durée, sons déjà joués pendant la soirée écrits en vert, rangement par
   glisser-déposer dans « Ma musique OpenMix »
-- **Plugins VST®3** en insert sur les voies du mixer (Windows ; optionnel,
+- **Studio** : un petit studio de création dans le logiciel DJ — piano roll,
+  rack de pas, arrangement 8 pistes, synthé, batterie et éditeur de samples,
+  calés sur le tempo et la mesure du mix. Voir [Studio](#studio-windows)
+- **Le Studio en 5e piste** : ses notes défilent sous les quatre decks, sur la
+  même tête de lecture, avec son bouton play et ses boucles de 4/8/16/32 temps
+- **Effets VST®3** sur chaque deck et sur le master (Windows ; optionnel,
   désactivé par défaut)
 - **Téléchargement par lien** (yt-dlp) — optionnel et désactivé par défaut,
   pour ce que tu as le droit de télécharger : voir
@@ -96,7 +101,7 @@ driver à installer, branche et c'est parti :
 2. Télécharge **`OpenMix-Setup-x.y.z.exe`**
 3. Double-clique : OpenMix s'installe et se lance tout seul (raccourci créé)
 
-> **Tout ce qu'il faut pour mixer est inclus** (~96 Mo) : ni Node.js, ni npm,
+> **Tout ce qu'il faut pour mixer est inclus** (installeur de 2 Mo) : ni Node.js, ni npm,
 > ni Python à installer. Deux extras optionnels ne s'installent que si tu les
 > veux :
 > - **Téléchargement par lien** : désactivé par défaut. Quand tu l'actives
@@ -143,10 +148,9 @@ npm start
 
 ### Application Windows native (C++)
 
-La prochaine version Windows d'OpenMix est un seul programme en C++20, sans
-Electron : son code est dans `native/app`, au-dessus du moteur audio de
-`native/engine`. C'est la version 0.3.0, pas encore dans les Releases :
-l'installeur qui s'y trouve est toujours celui de la version Electron. Pour la
+Depuis la version 0.3.0, OpenMix pour Windows est un seul programme en C++20,
+sans Electron : son code est dans `native/app`, au-dessus du moteur audio de
+`native/engine`. C'est la version des Releases. Pour la
 compiler (Visual Studio 2022 avec le C++, CMake 3.25 ou plus récent et
 Node.js ; `npm ci` n'est pas nécessaire) :
 
@@ -159,7 +163,7 @@ node tools/build-installer.js    # → dist/OpenMix-Setup-0.3.0.exe (demande NSI
 Les plugins VST®3 ne sont inclus que si le SDK de Steinberg est dans
 `native/vst3sdk` (`npm run build:vst` le télécharge).
 
-### Construire soi-même l'installeur Electron
+### Construire l'ancien installeur Electron
 
 ```bash
 cd openmix
@@ -191,23 +195,27 @@ de `tools/gen-notices.js`, ou si `node_modules` ne correspond pas à
      voir les règles d'usage livrées avec le SDK (VST3_Usage_Guidelines.pdf,
      sections 1 à 4 et 14). -->
 
-**Désactivés par défaut** : active-les dans ⚙ Paramètres → Plugins VST3 →
-« Activer les plugins VST3 », puis redémarre OpenMix. Les plugins tournent
-dans OpenMix avec le même accès à ton PC, et ce mode coupe la sandbox de
-Chromium pour la fenêtre d'OpenMix : n'utilise que des plugins de confiance.
+**Désactivés par défaut** : active-les depuis le menu d'un bouton **VST3**, ou
+dans ⚙ Paramètres → Plugins VST3. Les plugins tournent dans OpenMix avec le
+même accès à ton PC : n'utilise que des plugins de confiance. OpenMix héberge
+des effets, pas des instruments VST.
 
-Une fois activés, le bouton **VST** sous le fader de chaque voie du mixer
-insère un effet VST3 installé sur ce deck, après l'EQ et le filtre (le casque
-l'entend aussi). Re-clique sur le bouton pour ouvrir l'interface du plugin, le
-bypasser, le changer ou le retirer. Le plugin et ses réglages sont gardés par
-deck et reviennent au prochain lancement.
+Il y a cinq boutons **VST3** : un sous le fader de chaque voie, un sur le
+master. Chacun insère un effet VST3 installé ; sur un deck, il passe après
+l'EQ et le filtre (le casque l'entend aussi). Re-clique sur le bouton pour
+ouvrir l'interface du plugin, le bypasser, enregistrer ses réglages, le
+changer ou le retirer. Le plugin et ses réglages sont gardés et reviennent au
+prochain lancement.
 
-- OpenMix liste les plugins quand tu le demandes : « Rechercher les plugins
-  VST3 » (dans le menu du bouton VST ou dans ⚙ Paramètres) regarde dans
+![Le menu VST3 d'un deck](docs/screenshot-vst.png)
+
+- OpenMix liste les plugins quand tu le demandes : la recherche regarde dans
   `C:\Program Files\Common Files\VST3` et dans les dossiers que tu ajoutes,
-  et la liste est gardée pour les lancements suivants.
-- L'insert ajoute un retard fixe (environ 17 ms), compensé comme le keylock :
-  la grille, le SYNC et les cues restent pile à l'heure.
+  et la liste est gardée pour les lancements suivants. Chaque plugin est
+  examiné dans un processus à part : un plugin cassé ne fait pas tomber
+  OpenMix pendant la recherche.
+- Le menu du bouton affiche la latence annoncée par le plugin, en
+  échantillons.
 - Les effets calés sur le tempo (delays, LFO…) reçoivent le BPM du deck.
 - Un plugin qui plante est en général juste coupé, sans faire tomber
   OpenMix ; un plugin qui a fait planter OpenMix pendant son chargement,
@@ -223,6 +231,24 @@ dossiers de plugins (séparés par `;`) pour les tests.
 
 VST est une marque déposée de Steinberg Media Technologies GmbH. *(VST is a
 registered trademark of Steinberg Media Technologies GmbH.)*
+
+## Studio (Windows)
+
+Le bouton **STUDIO** ouvre un studio qui joue avec les decks, calé sur le
+tempo et la mesure du master.
+
+![Le Studio : arrangement, piano roll et synthé](docs/screenshot-studio.png)
+
+- **Patterns** (jusqu'à 64, de 16 mesures) : un rack de pas pour la batterie,
+  un piano roll pour les mélodies, swing, annuler et rétablir
+- **Arrangement** : 8 pistes, jusqu'à 512 mesures
+- **Sons** : un synthé intégré avec 10 presets, une batterie de 8 sons, et tes
+  propres fichiers audio (MP3, WAV, FLAC, OGG, M4A)
+- **Éditeur de samples** : découpe, fondus, inversion, normalisation, hauteur,
+  calage sur un nombre de temps
+- **Sur scène** : les notes défilent en 5e piste sous les decks, avec
+  play/stop, boucles de 4, 8, 16 ou 32 temps et décalage d'un temps. Le bouton
+  **ST** la garde à l'écran
 
 ## SoundCloud
 
@@ -290,10 +316,6 @@ téléphone compris, en public, et le pare-feu empêche alors les téléphones
 d'arriver jusqu'à OpenMix.
 
 - **Navigateur** : ouvre `http://IP_DU_PC:8722` sur le téléphone (même Wi-Fi)
-- **Appli Android** : une WebView plein écran en paysage ; elle demande l'IP
-  du PC au premier lancement, puis la mémorise. Sa source est dans
-  `android-app/` ; elle n'est pas encore dans les Releases — le navigateur te
-  donne la même console
 - **Invités / demandes** : fais scanner `http://IP_DU_PC:8722/guest` (QR code
   sous le bouton DEMANDES de la barre du haut) — votes et messages arrivent
   là. Les messages ne sont montrés qu'à toi ; les votes sont visibles par tous
@@ -304,7 +326,7 @@ d'arriver jusqu'à OpenMix.
   anonyme (jamais avec ton compte), et les pochettes viennent de SoundCloud
 
 L'interface téléphone est servie depuis `src/remote.html` et relue à chaque
-chargement : les téléphones et l'appli Android voient un changement au
+chargement : les téléphones voient un changement au
 rechargement suivant, sans rien réinstaller sur le téléphone (à modifier en
 lançant OpenMix depuis les sources).
 
@@ -441,25 +463,8 @@ openmix/
 ├── native/engine/     Moteur audio en C++ (libopenmix)
 ├── native/vsthost/    Hôte VST3 natif (C++, SDK VST 3 de Steinberg)
 ├── tools/             Outils de build (hôte VST3, icône, promo, notices)
-├── docs/SIGNING.md    Plan de signature du code (installeur Windows, appli Android)
-└── android-app/       Source de l'appli Android (WebView plein écran, build sans Gradle)
+└── docs/SIGNING.md    Plan de signature du code (installeur Windows)
 ```
-
-## Rebuild de l'appli Android
-
-Nécessite le SDK Android (build-tools 34+, platform android-34) et un JDK.
-Il n'y a pas encore de script de build dans le dépôt : l'appli tient en deux
-fichiers (`AndroidManifest.xml`, `MainActivity.java`) compilés à la main avec
-les outils en ligne de commande du SDK :
-
-```
-javac → jar → d8 → aapt package → zipalign → apksigner
-```
-
-Signe-la avec ta propre clé de release, gardée hors du dépôt — jamais avec la
-clé de debug Android, et ne commite jamais de keystore : voir
-[docs/SIGNING.md](docs/SIGNING.md#android-app). L'appli ne change que si son
-code natif change ; l'interface, elle, vit sur le PC.
 
 ## Vie privée et données
 

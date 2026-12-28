@@ -14,7 +14,6 @@ build/icon-*.png
 build/_*.html
 
 # Produits de compilation Android (l'APK se telecharge dans les Releases)
-android-app/build/
 *.apk
 *.idsig
 
@@ -35,3 +34,17 @@ native/engine/patches/
 native/engine/.build.lock
 # Native application: build output and captures
 native/app/build/
+
+# The phone applications are a separate, private project: never in this repository
+/android-app/
+/ios-app/
+/mobile-src/
+/packages/web-engine/
+/openmix-1.3-site.html
+/tools/build-android.js
+/tools/build-ios.js
+/tools/android-icons.py
+/tools/visuals-3d.py
+*.jks
+*.keystore
+*.p12
