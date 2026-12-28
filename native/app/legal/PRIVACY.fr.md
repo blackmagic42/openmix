@@ -146,8 +146,7 @@ peuvent donc ouvrir, sauf si un pare-feu les bloque :**
 Utilise donc la console téléphone sur un réseau de confiance. OpenMix refuse les
 requêtes venues de pages d'autres sites, limite la taille des requêtes et le
 rythme des votes, et ne montre jamais les messages des invités aux autres
-téléphones. L'appli Android n'enregistre que l'adresse IP de ton PC, sur le
-téléphone.
+téléphones.
 
 ## Les invités
 

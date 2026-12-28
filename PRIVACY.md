@@ -125,8 +125,6 @@ sent by web pages from other sites (a website you visit can't drive your mix),
 limits the size of requests and the pace of guests' votes and searches, and
 never shows guests' messages to other phones.
 
-The Android app stores only your PC's IP address, on the phone.
-
 ## Guests (audience requests)
 
 - **What a guest sends**: a vote for a track (its name and BPM; for a

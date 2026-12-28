@@ -136,8 +136,7 @@ blocks it:**
 
 So use the phone console on a network you trust. OpenMix refuses requests sent by
 pages of other sites, limits the size of requests and the pace of votes, and never
-shows guests' messages to other phones. The Android app stores only your PC's IP
-address, on the phone.
+shows guests' messages to other phones.
 
 ## Guests
 

@@ -134,8 +134,6 @@ visites ne peut pas piloter ton mix), limite la taille des requêtes et le
 rythme des votes et des recherches des invités, et ne montre jamais les
 messages des invités aux autres téléphones.
 
-L'appli Android n'enregistre que l'adresse IP de ton PC, sur le téléphone.
-
 ## Les invités (demandes du public)
 
 - **Ce qu'un invité envoie** : un vote pour un morceau (son nom et son BPM ;
