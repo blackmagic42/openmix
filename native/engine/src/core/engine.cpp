@@ -1148,6 +1148,19 @@ struct Engine::Impl {
     applyRouting();
   }
 
+  // The configured output could not be opened again where it was: silent NULL
+  // pacer, and the same endpoint is tried again until it answers.
+  void lostAfterFailure(double rate, int ch) {
+    lostId = sysStatus.id;
+    presentAtLoss.clear();  // (it never left: whatever an older loss saw does not count)
+    stopSys();
+    nullAfterFailure(rate, ch);
+    lost = true;
+    devLost.store(true);
+    nextLossRetryAt = now() + opt.lossRetryMs / 1000.0;
+    emitDevice("lost");
+  }
+
   void tryRestore() {
     if (!lost || !haveConfigured) return;
     std::string e;
@@ -1189,11 +1202,7 @@ struct Engine::Impl {
       emitDevice("formatChanged");
       return;
     }
-    nullAfterFailure(rate, ch);
-    lost = true;
-    devLost.store(true);
-    nextLossRetryAt = now() + opt.lossRetryMs / 1000.0;
-    emitDevice("lost");
+    lostAfterFailure(rate, ch);
   }
 
   void phonesLostNow() {
@@ -1256,13 +1265,8 @@ struct Engine::Impl {
             devLost.store(false);
             emitDevice("defaultChanged");
           } else {
-            if (!sysDev) nullAfterFailure(rate, ch);
-            if (!lost) {
-              lost = true;
-              devLost.store(true);
-              nextLossRetryAt = now() + opt.lossRetryMs / 1000.0;
-              emitDevice("lost");
-            }
+            if (!lost) lostAfterFailure(rate, ch);
+            else if (!sysDev) nullAfterFailure(rate, ch);
           }
         }
         return;
@@ -1297,10 +1301,11 @@ struct Engine::Impl {
   void restartOutput() {
     stStallRestarts++;
     if (sysDev && haveConfigured) {
+      const double rate = sampleRate.load();
+      const int ch = channels.load();
       std::string e;
-      // Failure: no output at all, and the watchdog keeps counting so that
-      // "stalled" follows (the proxy falls back to the Web engine).
-      if (!openConfigured(&e, sysStatus.id)) audioExpected.store(true);
+      // Failure (a driver still busy with the frozen stream): lost, tried again until it opens.
+      if (!openConfigured(&e, sysStatus.id)) lostAfterFailure(rate, ch);
     } else if (nullDev) {
       std::string e;
       const NullDeviceConfig nc = nullDev->config();
@@ -2632,7 +2637,9 @@ void Engine::stop() {
   if (m.opsThread.joinable()) m.opsThread.join();
   // No ops thread any more: this thread owns the recorder.
   if (m.recorder->active()) m.recorder->stop();  // a running recording is finalized, never lost
+  m.vst->cancelWaits(true);  // (a slow plugin or its licence dialog does not hold the closing)
   if (m.vstThread.joinable()) m.vstThread.join();
+  m.vst->cancelWaits(false);
   // No ops thread any more: this thread owns the devices.
   m.watcher.reset();  // no notification after this
   m.stopSys();

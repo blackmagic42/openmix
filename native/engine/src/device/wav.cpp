@@ -138,6 +138,12 @@ bool wavRepairPlan(const WavInfo& info, uint64_t fileSize, std::vector<WavPatch>
   patches.clear();
   uint64_t actual = fileSize > info.dataOffset ? fileSize - info.dataOffset : 0;
   if (info.blockAlign > 0) actual -= actual % static_cast<uint64_t>(info.blockAlign);
+  // Another program added chunks after the audio (tags, cue points): the sizes
+  // agree with the file, "data" just does not reach its end. Nothing to repair.
+  if (info.dataBytes > 0 && info.dataBytes < actual && info.riffSize + 8 <= fileSize && fileSize <= info.riffSize + 9) {
+    if (dataBytes) *dataBytes = info.dataBytes;
+    return true;
+  }
   if (dataBytes) *dataBytes = actual;
   const uint64_t frames = info.blockAlign > 0 ? actual / static_cast<uint64_t>(info.blockAlign) : 0;
   const uint64_t riff64 = info.dataOffset - 8 + actual;

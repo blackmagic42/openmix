@@ -256,12 +256,17 @@ void settingsPage(App& app, Ui& u, SettingsPage& page) {
     app.flash(tr("grid_offset_changed", {{"ms", fixed(now, 0)}}));
   }
 
-  c = row(tr("settings_behavior"), 24 * 4);
+  c = row(tr("settings_behavior"), 24 * 5);
   if (option(u, makeId("set snap"), c.cutTop(24), tr("snaprelease_label"), app.snapRelease)) app.settings.setFlag("snapRelease", app.snapRelease);
   if (option(u, makeId("set bar"), c.cutTop(24), tr("keepbaronjump_label"), app.keepBar, tr("keepbaronjump_title"))) app.settings.setFlag("keepBarOnJump", app.keepBar);
   bool stems = app.settings.flag("autoStems", true), decks = app.settings.flag("restoreSession", false);
   if (option(u, makeId("set stems"), c.cutTop(24), tr("autostems_label"), stems)) app.settings.setFlag("autoStems", stems);
   if (option(u, makeId("set session"), c.cutTop(24), tr("restore_session_label"), decks)) app.settings.setFlag("restoreSession", decks);
+  bool detailed = app.diagnostic;
+  if (option(u, makeId("set diagnostic"), c.cutTop(24), tr("app_diagnostic"), detailed, tr("app_diagnostic_hint"))) {
+    app.settings.setFlag("diagnostic", detailed);
+    app.setDiagnostic(detailed);
+  }
 
   static constexpr const char* kPalettes[] = {"rgb", "club", "blueorange", "neon", "mono"};
   c = row(tr("waveform_colors"), kBox);

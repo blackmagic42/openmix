@@ -16,6 +16,7 @@ class NoBackend final : public Backend {
   bool start(SlotControl*, double, int, std::string*) override { return true; }
   void stop() override {}
   void setTimeouts(const VstTimeouts&) override {}
+  void setQuit(std::shared_ptr<const std::atomic<bool>>) override {}
   void setOptions(const VstHostOptions&) override {}
   void setOwnerWindow(uintptr_t) override {}
   LoadOut load(int, const std::string&, const std::string&, double, int) override {
@@ -29,13 +30,13 @@ class NoBackend final : public Backend {
     err = kNoSdk;
     return false;
   }
-  bool setState(int, void*, const std::string&, std::string& err, int*) override {
+  bool setState(int, void*, const std::string&, std::string& err, int*, bool*) override {
     err = kNoSdk;
     return false;
   }
   std::string openEditor(int, void*, uintptr_t) override { return kNoSdk; }
   void closeEditor(int, void*) override {}
-  bool reconfigure(int, void*, double, int, int*, std::string& err) override {
+  bool reconfigure(int, void*, double, int, int*, std::string& err, bool*) override {
     err = kNoSdk;
     return false;
   }

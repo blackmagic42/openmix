@@ -1,10 +1,12 @@
 // OpenMix for Windows: the command line, one copy at a time, then the window
 // (owner: app).
 //
-//   OpenMix.exe [--data DIR] [--folder DIR] [--no-sound]
+//   OpenMix.exe [--data DIR] [--folder DIR] [--no-sound] [--trace [NAMES]]
 //     --data      settings, library and log somewhere else than in %APPDATA%\OpenMix
 //     --folder    shown at the start instead of the last one
 //     --no-sound  a silent sound card, for the tests
+//     --trace     detailed traces in openmix-trace.log, all or some of them:
+//                 audio,deck,engine,load,midi,phone,cloud,vst,picture
 //   OpenMix.exe --analyse
 //     the analysis of the tracks, which the application runs beside itself
 //   OpenMix.exe --erase-data [--data DIR]
@@ -17,6 +19,7 @@
 
 #include <string_view>
 
+#include "sys/trace.h"
 #include "sys/win/crash.h"
 #include "view/privacy.h"
 
@@ -40,6 +43,11 @@ AppOptions optionsOf(int count, wchar_t** args) {
     if (a == L"--data" && i + 1 < count) o.dataDir = fullPath(args[++i]);
     else if (a == L"--folder" && i + 1 < count) o.libraryFolder = fullPath(args[++i]);
     else if (a == L"--no-sound") o.engine.nullDevice = true;
+    else if (a == L"--trace") {
+      const bool named = i + 1 < count && std::wstring_view(args[i + 1]).substr(0, 2) != L"--";
+      o.traces = traceBits(named ? win::utf8(args[++i]) : std::string());
+      if (!o.traces) o.traces = kAllTraces;  // too much is better than nothing for a name badly written
+    }
   }
   o.tempDir = sys::join(o.dataDir, "temp");
   o.helper = sys::exePath();

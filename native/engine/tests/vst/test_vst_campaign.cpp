@@ -568,6 +568,64 @@ OM_TEST(vst_v14_setup_order_host_name_and_lists) {
 // ===========================================================================
 // V13: restartComponent
 // ===========================================================================
+// A setState() that outlives its time-out: the audio worker stays out of the
+// plugin still working on the host thread, at runtime and in a load.
+OM_TEST(vst_state_time_out_keeps_the_worker_out) {
+  if (!needSdk()) OM_SKIP("built without the VST3 SDK");
+  const std::string path = spyPath();
+  if (!exists(path)) OM_SKIP("om-spy.vst3 not built (tests/vst/spy, OM_TEST_VST_SPY)");
+  VstHost host;
+  std::string err;
+  host.start(48000, kMaxBlockFrames, &err);
+  const auto answers = [&] {
+    for (int i = 0; i < 200 && host.status(0).busy; i++) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    return !host.status(0).busy;
+  };
+  VstTimeouts t;
+  t.state = 200;
+  OM_CHECK(host.load(0, path, "").ok);
+  host.setTimeouts(t);
+  Bench b(host, 256, 48000);
+  b.run(20);
+  OM_CHECK(host.status(0).active);
+  OM_CHECK(!host.setState(0, spyCommand("HOLD:1500")));
+  OM_CHECK(host.status(0).hung && !host.status(0).active);
+  b.run(20);
+  OM_CHECK(answers() && host.status(0).hung);
+  host.unload(0);
+  // the same in a load with a saved state: refused, and the deck is free
+  const VstLoadResult r = host.load(0, path, "", spyCommand("HOLD:1500"));
+  OM_CHECK(!r.ok && r.code == "timeout" && !host.status(0).loaded);
+  OM_CHECK(answers());
+  host.setTimeouts(VstTimeouts());
+  OM_CHECK(host.load(0, path, "").ok);
+  b.run(20);
+  OM_CHECK(host.status(0).active);
+  host.unload(0);
+}
+
+// Closing while a plugin keeps the host waiting: given up within a second or so.
+OM_TEST(vst_cancel_waits_frees_the_closing) {
+  if (!needSdk()) OM_SKIP("built without the VST3 SDK");
+  const std::string path = spyPath();
+  if (!exists(path)) OM_SKIP("om-spy.vst3 not built (tests/vst/spy, OM_TEST_VST_SPY)");
+  VstHost host;
+  OM_CHECK(host.load(0, path, "").ok);
+  const auto t0 = std::chrono::steady_clock::now();
+  std::thread closing([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    host.cancelWaits(true);
+  });
+  OM_CHECK(!host.setState(0, spyCommand("HOLD:5000")));
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  closing.join();
+  OM_CHECK(ms < 3000);
+  host.cancelWaits(false);
+  host.stop();
+  for (int i = 0; i < 400 && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(5500); i++)
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+}
+
 OM_TEST(vst_v13_restart_component_io_audio_thread_params_and_no_op_flags) {
   if (!needSdk()) OM_SKIP("built without the VST3 SDK");
   const std::string path = spyPath();

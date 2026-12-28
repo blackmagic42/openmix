@@ -180,6 +180,14 @@ OM_TEST(recorder_wav_header_and_rf64) {
   OM_CHECK(parseStr(wavHeader(RecFormat::F32, 44100, 2, 0), fc));
   OM_CHECK(dev::wavRepairPlan(fc, 94 + 8000, patches, &data));
   OM_CHECK(applied(wavHeader(RecFormat::F32, 44100, 2, 0), patches) == wavHeader(RecFormat::F32, 44100, 2, 8000));
+  // Tags added after the audio by another program: a valid file, left alone.
+  std::string tagged = wavHeader(RecFormat::S24, 48000, 2, 6000);
+  const uint32_t riff = 72 + 6000 + 40;
+  for (int i = 0; i < 4; i++) tagged[static_cast<size_t>(4 + i)] = static_cast<char>((riff >> (8 * i)) & 0xFF);
+  dev::WavInfo tags;
+  OM_CHECK(parseStr(tagged, tags) && tags.riffSize == riff);
+  OM_CHECK(dev::wavRepairPlan(tags, 80 + 6000 + 40, patches, &data) && patches.empty() && data == 6000);
+  OM_CHECK(dev::wavRepairPlan(tags, 80 + 9000, patches, &data) && data == 9000 && !patches.empty());  // (a real crash)
   // A big file without a placeholder cannot become RF64: left as it is.
   std::string plain = wavHeader(RecFormat::S24, 48000, 2, 0);
   plain.replace(12, 4, "LIST");
@@ -323,6 +331,28 @@ OM_TEST(recorder_write_error_finalizes_and_reports_once) {
   size_t size = 0;
   OM_CHECK(parseFile(path, wi, &size));
   OM_CHECK(wi.dataBytes > 0 && wi.dataBytes <= 144000 && wi.dataBytes % 6 == 0 && size == 80 + wi.dataBytes);
+}
+
+// The disk was full, the user made room and records again: no stop() needed.
+OM_TEST(recorder_starts_again_after_a_write_error) {
+  HookGuard g;
+  TempDir td("again");
+  dev::testhooks::recFailAfterBytes = 48000 * 6 / 2;
+  Recorder rec;
+  std::string first, second, err;
+  OM_CHECK(rec.start(td.str(), "Again", RecFormat::S24, 48000, &first, &err));
+  int64_t pos = 0;
+  pushSignal(rec, pos, 48000, 480, 48000);
+  OM_CHECK(waitFor([&] { return !rec.status().active; }, 3000));
+  dev::testhooks::recFailAfterBytes = -1;
+  OM_CHECK(rec.start(td.str(), "Again", RecFormat::S24, 48000, &second, &err));
+  OM_CHECK(second != first && rec.status().active && rec.status().error.empty() && !rec.takeError());
+  pos = 0;
+  pushSignal(rec, pos, 4800, 480, 48000);
+  OM_CHECK(rec.stop().error.empty());
+  dev::WavInfo wi;
+  size_t size = 0;
+  OM_CHECK(parseFile(second, wi, &size) && wi.dataBytes == 4800 * 6 && size == 80 + 4800 * 6);
 }
 
 // A device rate change during a recording (review round of 7 Nov 2026,

@@ -275,13 +275,17 @@ struct Recorder::Impl {
     return writeFrames(rsOut.data(), rsOut.size() / kChannels, err);
   }
 
-  // Patches the header with what was written, flushes, closes.
-  void finalizeFile() {
-    if (!file) return;
-    std::string ignored;
-    writeHeader(&ignored);
-    file->flush();
+  // Patches the header with what was written, flushes, closes. False when the
+  // disk refused the end of the file (*err says why).
+  bool finalizeFile(std::string* err) {
+    if (!file) return true;
+    bool ok = writeHeader(err);
+    if (!file->flush() && ok) {
+      if (err) *err = "write error: " + file->lastError();
+      ok = false;
+    }
     file.reset();
+    return ok;
   }
 
   // Whoever sees status().active turn false after a write error also sees
@@ -291,7 +295,7 @@ struct Recorder::Impl {
   void fail(const std::string& why) {
     failing.store(true, std::memory_order_release);
     active.store(false, std::memory_order_release);  // the audio thread stops pushing
-    finalizeFile();  // keep what was written playable
+    finalizeFile(nullptr);  // keep what was written playable
     {
       std::lock_guard<std::mutex> lk(sm);
       error = why;
@@ -370,6 +374,9 @@ bool Recorder::start(const std::string& dirUtf8, const std::string& name, RecFor
                      std::string* pathOut, std::string* err) {
   Impl& m = *impl_;
   if (pathOut) pathOut->clear();
+  // A write error ended the last recording by itself: its writer is over (or
+  // finishing), the user may start again without a stop() in between.
+  if (!m.active.load() && m.writer.joinable()) m.stopWriter();
   if (m.active.load() || m.writer.joinable() || m.file) {
     if (err) *err = "already recording";
     return false;
@@ -471,7 +478,11 @@ RecStatus Recorder::stop() {
     if (!m.flushResampler(&why)) m.fail(why);
   }
   m.rs.reset();
-  m.finalizeFile(); // no-op when the writer (or the flush) already finalized after an error
+  std::string why;
+  if (!m.finalizeFile(&why)) {  // (nothing left to do when the writer or the flush already finalized after an error)
+    std::lock_guard<std::mutex> lk(m.sm);
+    m.error = why;
+  }
   return status();
 }
 

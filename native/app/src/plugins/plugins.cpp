@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "plugins/discovery.h"
+#include "sys/trace.h"
 #include "view/app.h"
 
 namespace omapp {
@@ -213,6 +214,7 @@ struct Plugins::State {
         client.send(Cmd("vst.unload").num("deck", i));
         slot.fault = r["error"].asString();
         if (slot.fault.empty()) slot.fault = code.empty() ? say("Échec du chargement", "Load failed") : code;
+        logLine("[vst] " + slot.plugin.name + " not loaded: " + slot.fault);
         app.flash(slot.plugin.name + " — " + slot.fault);
         return;
       }
@@ -385,10 +387,12 @@ void Plugins::event(const std::string& name, const Json& e) {
   const int i = static_cast<int>(deck);
   auto& s = s_->slots[i];
   if (!s.loaded && !s.loading) return;
+  trace(Trace::Vst, [&] { return s.plugin.name + ": " + om::json::stringify(e); });
   if (name == "vst.crashed" || name == "vst.hung") {
     if (!s.fault.empty()) return;
     s.fault = name == "vst.hung" ? say("Bloqué", "Hung") : say("Défaillant", "Crashed");
     s_->mark(i, s.plugin.path, true);
+    logLine("[vst] " + s.plugin.name + ", " + where(i) + ": " + name.substr(4));
     s_->app.flash(where(i) + " — " + s.plugin.name + " — " + s.fault);
   } else if (name == "vst.late") {
     s.lateUntil = s_->app.now() + 2;

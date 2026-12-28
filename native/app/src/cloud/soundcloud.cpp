@@ -260,6 +260,7 @@ struct SoundCloud::Impl : std::enable_shared_from_this<SoundCloud::Impl> {
     save();
     folders.erase(id);
     checked.clear();
+    app.workers.run([disk = cache, id] { disk->welcome(id); });
     rebuildTree();
     app.flash(tr("sc_account_added", {{"name", name}}));
     browse(Page::Mine, id, {});

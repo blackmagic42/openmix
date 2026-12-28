@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 
+#include "sys/trace.h"
 #include "view/app.h"
 
 namespace omapp {
@@ -73,6 +74,7 @@ void Controllers::update() {
     for (const sys::MidiEndpoint& endpoint : midiEndpoints_) {
       if (endpoint.input && endpoint.open && device.empty()) device = endpoint.name;
       if (!endpoint.input && endpoint.open) outputs = true;
+      trace(Trace::Midi, [&] { return std::string(endpoint.input ? "in: " : "out: ") + endpoint.name + (endpoint.open ? ", open" : ", closed"); });
     }
     midi_->setDevice(device);
     // A different USB endpoint must relearn every cached lamp, even when another output stayed open.
@@ -82,6 +84,7 @@ void Controllers::update() {
 
   for (sys::MidiMessage message; midiPorts_.next(message);) {
     const uint8_t bytes[] = {message.status, message.data1, message.data2};
+    trace(Trace::Midi, [&] { return format("%02X %02X %02X, waited %.1f ms", message.status, message.data1, message.data2, (now - message.at) * 1000); });
     midi_->message(bytes, sizeof bytes, message.at, now);
   }
 

@@ -162,6 +162,9 @@ class VstHost final : public IInsert {
   // host by itself (48 kHz) when it was not started.
   bool start(double sampleRate, int maxBlockFrames, std::string* err);
   void stop();
+  // Any thread: true = the engine is closing, whatever waits for a plugin (a
+  // load, a licence dialog) gives up within a second. false = back to normal.
+  void cancelWaits(bool on) noexcept;
   bool running() const noexcept;
   double sampleRate() const noexcept;
   void setTimeouts(const VstTimeouts& t);

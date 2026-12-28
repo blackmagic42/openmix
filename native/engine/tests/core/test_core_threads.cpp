@@ -150,6 +150,27 @@ OM_TEST(core_threaded_hb_while_audio_frozen_then_one_restart_recovers) {
   OM_CHECK(st.health.stalls == 1);
 }
 
+// The driver froze and refuses the first reopen: the sound comes back by
+// itself at a later retry, on the same card.
+OM_TEST(core_threaded_failed_restart_is_tried_again) {
+  TestEngine t(false, [](EngineOptions& o) {
+    o.stallMs = 300;
+    o.lossRetryMs = 300;
+  });
+  FakeWorld& w = t.fb.world;
+  w.threaded = true;
+  w.devices = {FakeWorld::info("{A}", "Speakers", 0, 2, 48000, true), FakeWorld::info("{B}", "Other", 0, 2, 48000)};
+  t.cmd(R"({"cmd":"device.open","id":1,"name":"Speakers","mode":"shared"})");
+  OM_CHECK(waitFor(3000, [&] { return t.reply(1)["ok"].asBool(); }));
+  OM_CHECK(waitFor(2000, [&] { return t.countEvents("state") >= 3; }));
+  w.failOpens = 1;
+  w.current()->setFreeze(true);
+  OM_CHECK(waitFor(4000, [&] { return t.log.has("\"reason\":\"lost\""); }));
+  OM_CHECK(waitFor(4000, [&] { return t.log.has("\"reason\":\"restored\""); }));
+  OM_CHECK(waitFor(2000, [&] { const om_state s = t.state(); return !s.device.lost && s.device.mode != 0; }));
+  OM_CHECK(w.opened.size() == 2 && w.opened.back().id == "{A}");
+}
+
 OM_TEST(core_threaded_stalled_when_the_restart_does_not_help) {
   TestEngine t(false, [](EngineOptions& o) {
     o.stallMs = 300;

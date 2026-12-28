@@ -1,4 +1,6 @@
 // What the application finds when it starts: data to erase, the library and the mixes of the Electron version.
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -10,6 +12,7 @@
 #include "om_test.h"
 #include "stage.h"
 #include "sys/tasks.h"
+#include "sys/trace.h"
 #include "sys/win/win.h"
 #include "view/app.h"
 #include "view/privacy.h"
@@ -241,6 +244,84 @@ OM_TEST(no_two_widgets_have_the_same_name) {
 
   s.app.openStudio(true);
   OM_CHECK(alone("studio"));
+}
+
+OM_TEST(trace_writes_only_what_is_asked) {
+  OM_CHECK(traceBits("") == kAllTraces && traceBits("all") == kAllTraces);
+  OM_CHECK(traceBits("audio,midi") == ((1u << static_cast<int>(Trace::Audio)) | (1u << static_cast<int>(Trace::Midi))));
+  OM_CHECK(traceBits("audio,nothing") == 0);
+
+  const Place p("openmix-start-trace");
+  const std::string path = sys::join(p.data, "openmix-trace.log");
+  int made = 0;
+  const auto line = [&made](const char* text) { return [&made, text] { made++; return std::string(text); }; };
+  trace(Trace::Midi, line("before"));
+  setTraces(traceBits("midi"), path);
+  trace(Trace::Midi, line("90 3C 7F"));
+  trace(Trace::Deck, line("not wanted"));
+  trace(Trace::Midi, [] { return std::string(599, 'x') + "é" + std::string(5000, 'y'); });
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; t++) {
+    threads.emplace_back([t] {
+      for (int i = 0; i < 1000; i++) trace(Trace::Midi, [&] { return format("thread %d line %d", t, i); });
+    });
+  }
+  for (std::thread& t : threads) t.join();
+  setTraces(0, {});  // everything queued is written
+  trace(Trace::Midi, line("after"));
+  OM_CHECK(made == 1);
+
+  std::string text;
+  OM_CHECK(sys::readFile(path, text));
+  OM_CHECK(text.find("[midi] 90 3C 7F\r\n") != std::string::npos);
+  OM_CHECK(text.find("not wanted") == std::string::npos && text.find("before") == std::string::npos && text.find("after") == std::string::npos);
+  OM_CHECK(text.find("x... (5601 bytes)") != std::string::npos);  // cut before the accent, not inside
+  OM_CHECK(std::count(text.begin(), text.end(), '\n') == 4002);
+  for (int t = 0; t < 4; t++) OM_CHECK(text.find(format("thread %d line 999\r\n", t)) != std::string::npos);
+
+  setTraces(kAllTraces, path);  // again, at the end of the same file
+  trace(Trace::Audio, [] { return std::string("second time"); });
+  setTraces(0, {});
+  std::string more;
+  OM_CHECK(sys::readFile(path, more) && more.size() > text.size() && more.find("[audio] second time") != std::string::npos);
+}
+
+OM_TEST(what_changes_while_the_last_file_is_written_is_kept) {
+  const Place p("openmix-start-7");
+  const std::string slow = sys::join(p.data, "slow.txt"), late = sys::join(p.data, "late.txt");
+  MainQueue main;
+  Saver saver(main);
+  std::atomic<bool> writing = false, go = false;
+  saver.write(slow, [&] {
+    writing = true;
+    while (!go) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return std::string("slow");
+  });
+  while (!writing) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  saver.append(late, "late");
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // finish() waits by then
+    go = true;
+  });
+  OM_CHECK(saver.finish());
+  release.join();
+  std::string text;
+  OM_CHECK(sys::readFile(late, text) && text == "late");
+}
+
+OM_TEST(a_helper_ends_with_what_it_started) {
+  std::atomic<bool> started = false;
+  sys::ProcessOptions o;
+  o.exe = "cmd.exe";
+  o.args = {"/c", "ping", "-n", "30", "127.0.0.1"};
+  o.line = [&](const std::string&) { started = true; };
+  std::unique_ptr<sys::Process> process = sys::start(o, nullptr);
+  OM_CHECK(process != nullptr);
+  for (int i = 0; i < 1000 && !started; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  OM_CHECK(started);
+  const auto before = std::chrono::steady_clock::now();
+  process.reset();  // waits for the end of the pipes, which ping holds too
+  OM_CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(5));
 }
 
 OM_TEST(log_does_not_grow_for_ever) {

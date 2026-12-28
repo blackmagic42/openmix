@@ -173,6 +173,22 @@ void Separator::pump() {
 void Separator::run(const std::shared_ptr<Job>& job) {
   cache_->setActive(job->folder, true);
   const std::shared_ptr<bool> alive = alive_;
+  // Another deck may have made this set since it was looked up.
+  app_.workers.run(
+      [cache = cache_, source = job->source] {
+        Lookup out;
+        out.found = cache->find(source, out.set);
+        return out;
+      },
+      [this, job, alive](Lookup result) {
+        if (!*alive || running_ != job) return;
+        if (result.found) finished(job, result.set);
+        else separate(job);
+      });
+}
+
+void Separator::separate(const std::shared_ptr<Job>& job) {
+  const std::shared_ptr<bool> alive = alive_;
   demucs_.find([this, job, alive](const DemucsInfo& python) {
     app_.main.post([this, job, alive, python] {
       if (!*alive || running_ != job) return;

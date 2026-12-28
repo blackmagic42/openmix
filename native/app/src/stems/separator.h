@@ -60,6 +60,7 @@ class Separator {
   void enqueue(int deck, uint32_t request, const std::string& source);
   void pump();
   void run(const std::shared_ptr<Job>& job);
+  void separate(const std::shared_ptr<Job>& job);
   void deliver(int deck, uint32_t request, const std::string& source, const StemSet& set);
   void failed(int deck, uint32_t request, const std::string& source, const std::string& error);
   void finished(const std::shared_ptr<Job>& job, const StemSet& set);

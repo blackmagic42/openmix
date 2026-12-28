@@ -188,6 +188,8 @@ class Spy : public IComponent, public IAudioProcessor, public IEditController {
       const char* k = std::strchr(cmd.c_str() + 6, ':');
       sleepMs.store(arg(6));
       sleepCalls.store(k ? std::atoi(k + 1) : 1);
+    } else if (cmd.rfind("HOLD:", 0) == 0) {
+      spinMs(arg(5));  // this very setState() does not return for a while
     } else if (cmd == "CRASH") {
       crashNext.store(true);
     } else if (cmd.rfind("LOG:", 0) == 0) {

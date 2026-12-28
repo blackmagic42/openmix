@@ -12,6 +12,7 @@
 #include "stems/separator.h"
 #include "studio/editor_main.h"
 #include "sys/secret.h"
+#include "sys/trace.h"
 #include "ui/theme.h"
 #include "view/privacy.h"
 #include "view/session.h"
@@ -63,12 +64,14 @@ bool App::start(std::string* err) {
   }
   removeOldCrashes(options.dataDir);
   setLogFile(sys::join(options.dataDir, "openmix.log"));
+  logLine("[start] OpenMix " OM_APP_VERSION ", " + sys::machine());
   saver.onState = [this](bool failing) { flash(std::string(tr(failing ? "library_save_failed" : "library_save_ok_again")), 8); };
   settings.open(sys::join(options.dataDir, "settings.json"));
   if (wiped) {  // what was erased does not come back from there
     settings.setFlag("electronTaken", true);
     settings.setFlag("electronAccounts", true);
   }
+  setDiagnostic(settings.flag("diagnostic", false));
   takeAccounts();
   setLanguage(settings.text("lang", sys::language()));
   // A library of a hundred thousand tracks takes a moment: meanwhile the engine starts.
@@ -204,7 +207,8 @@ void App::stop() {
     if (!v.temporary.empty()) sys::removeFile(v.temporary);
     if (!v.comingFile.empty()) sys::removeFile(v.comingFile);
   }
-  saver.finish();
+  logLine(saver.finish() ? "[stop]" : "[stop] some changes could not be written on the disk");
+  setTraces(0, {});
 }
 
 void App::setRenderer(Renderer* r) {
@@ -289,6 +293,7 @@ void App::update() {
   if (soundCloud) soundCloud->update();
   if (downloads) downloads->update();
   mix.update();
+  watchHealth();
   if (plugins) plugins->update();
   if (studioEditor) studioEditor->update(shown);
   if (analyser) analyser->update(now_, anyPlaying(mix) || mix.state().seq.playing != 0);

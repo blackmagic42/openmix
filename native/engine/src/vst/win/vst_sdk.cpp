@@ -618,10 +618,11 @@ HostThread& host() {
   return *h;
 }
 
-const HostThread::Wait& patientWait() {
-  static const HostThread::Wait w{true, nullptr};
-  return w;
-}
+// Who gives up on a task that already runs learns that the plugin is still
+// inside it: both sides take the claim, the second one knows the other came.
+using Claim = std::shared_ptr<std::atomic<bool>>;
+Claim newClaim() { return std::make_shared<std::atomic<bool>>(false); }
+bool taken(const Claim& c) { return c->exchange(true); }
 
 // ---------------------------------------------------------------------------
 // Parameter edits from the plugin's editor -> the deck worker; restart
@@ -1463,7 +1464,12 @@ void reloadOnHost(BSlot& s, Inst* in) {
   }
   int lat = fresh->latency;
   setStateOnHost(s, fresh, blob, err, &lat);
-  if (s.ctl) s.ctl->replaceInstance(s.deck, in, fresh, fresh, fresh->latency);
+  if (!s.ctl || !s.ctl->replaceInstance(s.deck, in, fresh, fresh, fresh->latency)) {
+    // the deck does not hold `in` (being installed or unloaded): it keeps the pointer it has
+    if (fresh->crashed) abandonInst(s, fresh);
+    else destroyInst(s, fresh);
+    return;
+  }
   s.inst = fresh;
   destroyInst(s, in);
 }
@@ -2247,6 +2253,10 @@ class SdkBackend final : public Backend {
     gTimeouts.dialog = std::max<DWORD>(50, t.dialog);
   }
 
+  void setQuit(std::shared_ptr<const std::atomic<bool>> quit) override {
+    wait_ = HostThread::Wait{true, [quit](bool, bool) { return !quit->load(); }};
+  }
+
   void setOptions(const VstHostOptions& o) override {
     gEditorsOffscreen = o.editorsOffscreen;
     gEditorScale = (o.editorScale >= 0.5f && o.editorScale <= 4.0f) ? o.editorScale : 0.f;
@@ -2318,7 +2328,7 @@ class SdkBackend final : public Backend {
           o.proc = in;
           o.inst = in;
         },
-        gTimeouts.load.load(), &patientWait());
+        gTimeouts.load.load(), &wait_);
     if (r == HostThread::kDone) return *res;
     const CallFailure f = callFailure(r);
     out.result.error = r == HostThread::kFault ? "the plugin crashed while loading" : f.error;
@@ -2338,7 +2348,7 @@ class SdkBackend final : public Backend {
           if (abandon || in->crashed) abandonInst(*s, in);
           else destroyInst(*s, in);
         },
-        gTimeouts.shortOp.load() * 2, &patientWait());
+        gTimeouts.shortOp.load() * 2, &wait_);
     if (r != HostThread::kDone && !started->load()) {
       // never ran (stalled host thread: the task was skipped or not queued): later, from the top of its loop
       gPendingAbandon[s->index].store(abandon);
@@ -2350,11 +2360,11 @@ class SdkBackend final : public Backend {
   bool getState(int deck, void* inst, std::string& blob, std::string& err) override {
     if (base_ < 0 || !inst) return false;
     BSlot* s = &gSlots[base_ + deck];
-    Inst* in = static_cast<Inst*>(inst);
     auto out = std::make_shared<std::pair<bool, std::string>>(false, std::string());
     auto e = std::make_shared<std::string>();
-    auto r = host().call([s, in, out, e](HostThread::Job&) { out->first = getStateOnHost(*s, in, out->second, *e); },
-                         gTimeouts.state.load(), &patientWait());
+    // (s->inst: the plugin may have re-created itself since the shell read `inst`)
+    auto r = host().call([s, out, e](HostThread::Job&) { out->first = getStateOnHost(*s, s->inst, out->second, *e); },
+                         gTimeouts.state.load(), &wait_);
     if (r != HostThread::kDone) {
       err = callFailure(r).error;
       return false;
@@ -2364,11 +2374,11 @@ class SdkBackend final : public Backend {
     return out->first;
   }
 
-  bool setState(int deck, void* inst, const std::string& blob, std::string& err, int* latency) override {
+  bool setState(int deck, void* inst, const std::string& blob, std::string& err, int* latency, bool* stuck) override {
     if (latency) *latency = -1;
+    if (stuck) *stuck = false;
     if (base_ < 0 || !inst) return false;
     BSlot* s = &gSlots[base_ + deck];
-    Inst* in = static_cast<Inst*>(inst);
     auto b = std::make_shared<std::string>(blob);
     struct Out {
       bool ok = false;
@@ -2376,9 +2386,14 @@ class SdkBackend final : public Backend {
       int latency = -1;
     };
     auto out = std::make_shared<Out>();
-    auto r = host().call([s, in, b, out](HostThread::Job&) { out->ok = setStateOnHost(*s, in, *b, out->err, &out->latency); },
-                         gTimeouts.state.load(), &patientWait());
+    const Claim claim = newClaim();
+    auto r = host().call(
+        [s, b, out, claim](HostThread::Job&) {
+          if (!taken(claim)) out->ok = setStateOnHost(*s, s->inst, *b, out->err, &out->latency);
+        },
+        gTimeouts.state.load(), &wait_);
     if (r != HostThread::kDone) {
+      if (stuck) *stuck = r == HostThread::kTimeout && taken(claim);
       err = callFailure(r).error;
       return false;
     }
@@ -2390,13 +2405,13 @@ class SdkBackend final : public Backend {
   std::string openEditor(int deck, void* inst, uintptr_t owner) override {
     if (base_ < 0 || !inst) return "VST host not started";
     BSlot* s = &gSlots[base_ + deck];
-    Inst* in = static_cast<Inst*>(inst);
     HWND o = reinterpret_cast<HWND>(owner);
     if (o && !IsWindow(o)) o = nullptr;
     if (o) gOwner = o;
     auto res = std::make_shared<std::string>();
-    auto r = host().call([s, in, o, res](HostThread::Job&) { *res = openEditorOnHost(*s, in, o); }, gTimeouts.editor.load(),
-                         &patientWait());
+    auto r = host().call(
+        [s, o, res](HostThread::Job&) { *res = s->inst ? openEditorOnHost(*s, s->inst, o) : "no plugin loaded"; },
+        gTimeouts.editor.load(), &wait_);
     if (r != HostThread::kDone) return callFailure(r).error;
     return *res;
   }
@@ -2404,26 +2419,29 @@ class SdkBackend final : public Backend {
   void closeEditor(int deck, void* inst) override {
     if (base_ < 0 || !inst) return;
     BSlot* s = &gSlots[base_ + deck];
-    Inst* in = static_cast<Inst*>(inst);
-    host().call(
-        [s, in](HostThread::Job&) {
-          if (s->inst == in && !closeEditorOf(*s, in, in->crashed.load())) markCrashed(*s, in);
-        },
-        gTimeouts.shortOp.load(), &patientWait());
+    host().call([s](HostThread::Job&) { closeEditorOnHost(*s); }, gTimeouts.shortOp.load(), &wait_);
   }
 
-  bool reconfigure(int deck, void* inst, double sampleRate, int maxBlockFrames, int* latency, std::string& err) override {
+  bool reconfigure(int deck, void* inst, double sampleRate, int maxBlockFrames, int* latency, std::string& err,
+                   bool* stuck) override {
+    if (stuck) *stuck = false;
     if (base_ < 0 || !inst) return false;
     BSlot* s = &gSlots[base_ + deck];
-    Inst* in = static_cast<Inst*>(inst);
     struct Out {
       bool ok = false;
       int latency = 0;
       std::string err;
     };
     auto out = std::make_shared<Out>();
+    const Claim claim = newClaim();
     auto r = host().call(
-        [s, in, sampleRate, maxBlockFrames, out](HostThread::Job&) {
+        [s, sampleRate, maxBlockFrames, out, claim](HostThread::Job&) {
+          if (taken(claim)) return;
+          Inst* in = s->inst;
+          if (!in) {
+            out->err = "no plugin loaded";
+            return;
+          }
           if (in->crashed) {
             out->err = "the plugin crashed";
             return;
@@ -2446,8 +2464,9 @@ class SdkBackend final : public Backend {
           out->ok = true;
           out->latency = in->latency;
         },
-        gTimeouts.state.load(), &patientWait());
+        gTimeouts.state.load(), &wait_);
     if (r != HostThread::kDone) {
+      if (stuck) *stuck = r == HostThread::kTimeout && taken(claim);
       err = callFailure(r).error;
       return false;
     }
@@ -2468,6 +2487,7 @@ class SdkBackend final : public Backend {
     base_ = -1;
   }
   int base_ = -1;
+  HostThread::Wait wait_{true, nullptr};  // patient: a plugin window waiting for the user is not hung
 };
 
 }  // namespace

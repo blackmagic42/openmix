@@ -106,6 +106,7 @@ void Saver::loop() {
     if (files_.empty()) return;
     // A moment for the changes that follow, or for the disk that refused.
     if (!stop_) cv_.wait_for(lock, std::chrono::milliseconds(failing_ ? 30000 : 500), [this] { return stop_; });
+    const bool last = stop_;  // nothing is added after that: this turn has everything
     std::vector<File> work;
     work.swap(files_);
     lock.unlock();
@@ -133,7 +134,7 @@ void Saver::loop() {
         if (onState) onState(failing);
       });
     }
-    if (stop_) return;
+    if (last) return;
   }
 }
 

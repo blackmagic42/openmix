@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,8 +46,10 @@ class SlotControl {
   virtual void markCrashed(int deck, void* inst) = 0;
   virtual void markDisabled(int deck, void* inst) = 0;
   // kReloadComponent: the plugin was re-created; the deck now runs `proc`
-  // (the new instance `inst`). Called between beginOp / endOp.
-  virtual void replaceInstance(int deck, void* oldInst, void* newInst, IVstProcessor* proc, int latency) = 0;
+  // (the new instance `inst`). Called between beginOp / endOp. False when the
+  // deck does not hold `oldInst` (not installed yet, or unloaded meanwhile):
+  // nothing changed, the old instance must stay.
+  virtual bool replaceInstance(int deck, void* oldInst, void* newInst, IVstProcessor* proc, int latency) = 0;
 };
 
 struct LoadOut {
@@ -64,6 +67,8 @@ class Backend {
   virtual bool start(SlotControl* ctl, double sampleRate, int maxBlockFrames, std::string* err) = 0;
   virtual void stop() = 0;  // unloads what is left (abandons crashed / hung plugins)
   virtual void setTimeouts(const VstTimeouts& t) = 0;
+  // The engine is closing when *quit is true: the waits give up within a second.
+  virtual void setQuit(std::shared_ptr<const std::atomic<bool>> quit) = 0;
   virtual void setOptions(const VstHostOptions& o) = 0;
   virtual void setOwnerWindow(uintptr_t hwnd) = 0;
   virtual LoadOut load(int deck, const std::string& path, const std::string& uid, double sampleRate,
@@ -73,12 +78,14 @@ class Backend {
   virtual bool getState(int deck, void* inst, std::string& blob, std::string& err) = 0;
   // The caller kept the worker out (beginOp). *latency = the latency after
   // the restore (the plugin is deactivated / reactivated when it changed).
-  virtual bool setState(int deck, void* inst, const std::string& blob, std::string& err, int* latency) = 0;
+  // *stuck = the wait ended while the plugin was still working: the worker
+  // must not enter it again (same for reconfigure).
+  virtual bool setState(int deck, void* inst, const std::string& blob, std::string& err, int* latency, bool* stuck) = 0;
   virtual std::string openEditor(int deck, void* inst, uintptr_t owner) = 0;
   virtual void closeEditor(int deck, void* inst) = 0;
   // The caller kept the worker out. Re-setup at a new rate / block size.
   virtual bool reconfigure(int deck, void* inst, double sampleRate, int maxBlockFrames, int* latency,
-                           std::string& err) = 0;
+                           std::string& err, bool* stuck) = 0;
   // Non-blocking.
   virtual bool editorOpen(int deck) const noexcept = 0;
   virtual bool busy() const noexcept = 0;

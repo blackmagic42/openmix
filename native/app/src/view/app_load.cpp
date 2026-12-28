@@ -10,6 +10,7 @@
 #include "gfx/picture.h"
 #include "model/cover.h"
 #include "stems/separator.h"
+#include "sys/trace.h"
 #include "ui/theme.h"
 #include "view/app.h"
 
@@ -98,6 +99,8 @@ void App::letComingGo(int d) {
 
 void App::openFile(int d, const TrackPtr& t, const std::string& path, bool temporary, bool autoplay, uint32_t request) {
   const KnownPtr known = library.known(t->key);
+  trace(Trace::Load, [&] { return "deck " + nth(d) + " opens " + path + (temporary ? " (converted)" : "") + (known && known->fresh() ? "" : ", to analyse"); });
+  at(d).askedAt = mix.now();
   LoadRequest r;
   r.path = path;
   if (known) r.grid = gridOf(*known);
@@ -149,6 +152,7 @@ void App::openFile(int d, const TrackPtr& t, const std::string& path, bool tempo
 void App::opened(int d, const TrackPtr& t, bool autoplay) {
   DeckView& v = at(d);
   Deck& k = deck(d);
+  logLine(format("[load] deck %d: %s, %.0f s, ready in %.0f ms", d + 1, t->name.c_str(), k.duration, (mix.now() - v.askedAt) * 1000));
   discard(v.temporary);
   v.temporary.swap(v.comingFile);
   v.track = t;
@@ -180,6 +184,7 @@ void App::analysed(int d, const TrackPtr& t, bool tempo, bool key, const Json& d
   a.tempo = tempo;
   a.key = key;
   const bool here = at(d).track == t;
+  trace(Trace::Load, [&] { return "deck " + nth(d) + " analysed " + t->name + (tempo ? ", tempo" : "") + (key ? ", key" : ""); });
   if (here) a.duration = deck(d).duration;
   if (tempo || key) library.store(t->key, a, t->snippet);
   // The grid of another program, now set on the sound of this decoder.
@@ -205,6 +210,7 @@ void App::analysed(int d, const TrackPtr& t, bool tempo, bool key, const Json& d
 }
 
 void App::loadFailed(int d, const TrackPtr& t, const std::string& error) {
+  trace(Trace::Load, [&] { return "deck " + nth(d) + " refused " + t->name + ": " + error; });
   DeckView& v = at(d);
   if (v.track == t && !v.coming) {  // what is decoded stays
     flash(tr("track_incomplete", {{"n", nth(d)}, {"name", t->name}}), 8);

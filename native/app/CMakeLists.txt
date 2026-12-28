@@ -9,7 +9,7 @@
 # engine. Portable code and Windows code never share a file: src/<part>/*.cpp
 # builds everywhere, src/<part>/win/*.cpp is Windows only.
 cmake_minimum_required(VERSION 3.25)
-project(openmix_app VERSION 0.3.0 LANGUAGES C CXX RC)
+project(openmix_app VERSION 0.3.1 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,6 +62,7 @@ target_link_libraries(om_app PUBLIC om_core
   d3d11 dxgi dwrite user32 gdi32 ole32 shell32 comdlg32 windowscodecs dwmapi imm32
   winmm hid setupapi ws2_32 iphlpapi winhttp crypt32 bcrypt shlwapi)
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${_app_src})
+target_compile_definitions(om_app PRIVATE OM_APP_VERSION="${PROJECT_VERSION}")
 if(MSVC)
   target_compile_options(om_app PRIVATE /bigobj /MP)
 endif()

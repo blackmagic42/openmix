@@ -3,6 +3,7 @@
 #include "sys/win/win.h"
 
 #include <knownfolders.h>
+#include <psapi.h>
 #include <share.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -209,7 +210,8 @@ bool recycle(const std::string& path) {
   op.hwnd = win::mainWindow();
   op.wFunc = FO_DELETE;
   op.pFrom = from.c_str();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT |
+              FOF_WANTNUKEWARNING;  // Windows asks before erasing for good, on a drive without a bin
   return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
 }
 
@@ -490,6 +492,24 @@ uint64_t physicalMemory() {
   return GlobalMemoryStatusEx(&m) ? m.ullTotalPhys : 0;
 }
 
+uint64_t usedMemory() {
+  PROCESS_MEMORY_COUNTERS_EX m{};
+  return GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m) ? m.PrivateUsage : 0;
+}
+
+std::string machine() {
+  const auto text = [](const wchar_t* key, const wchar_t* value) -> std::string {
+    wchar_t s[128];
+    DWORD bytes = sizeof s;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_SZ, nullptr, s, &bytes) == ERROR_SUCCESS ? win::utf8(s) : "?";
+  };
+  std::string cpu = text(L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString");
+  while (!cpu.empty() && cpu.back() == ' ') cpu.pop_back();
+  return "Windows 10.0." + text(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentBuildNumber") + ", " + cpu + ", " +
+         std::to_string(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)) + " threads, " +
+         std::to_string((physicalMemory() + (uint64_t{1} << 29)) >> 30) + " GB";
+}
+
 void lowerThreadPriority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
 
 std::string lower(std::string_view s) {
@@ -522,15 +542,17 @@ std::string sortKey(std::string_view s) {
 // ---------------------------------------------------------------------------
 namespace {
 
+HANDLE newJob() {
+  const HANDLE h = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  SetInformationJobObject(h, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+  return h;
+}
+
 // Every helper dies with the application, even if it crashes.
 HANDLE helperJob() {
-  static const HANDLE job = [] {
-    const HANDLE h = CreateJobObjectW(nullptr, nullptr);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(h, JobObjectExtendedLimitInformation, &limits, sizeof limits);
-    return h;
-  }();
+  static const HANDLE job = newJob();
   return job;
 }
 
@@ -623,6 +645,8 @@ class WinProcess final : public Process {
     }
     process_.h = pi.hProcess;
     AssignProcessToJobObject(helperJob(), pi.hProcess);
+    job_.h = newJob();
+    if (job_ && !AssignProcessToJobObject(job_.h, pi.hProcess)) job_.close();
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     inRead.close();
@@ -658,7 +682,9 @@ class WinProcess final : public Process {
   }
 
   void kill() override {
-    if (running()) TerminateProcess(process_.h, 1);
+    // With what it started itself: a child left behind would keep the pipes open.
+    if (job_) TerminateJobObject(job_.h, 1);
+    else if (running()) TerminateProcess(process_.h, 1);
   }
 
  private:
@@ -679,7 +705,7 @@ class WinProcess final : public Process {
   }
 
   ProcessOptions options_;
-  Handle in_, out_, err_, process_;
+  Handle in_, out_, err_, process_, job_;
   std::mutex m_;
   std::vector<std::thread> threads_;
 };

@@ -51,6 +51,7 @@ class VstAdapter final : public IVstHost {
   bool start(double sampleRate, int maxBlockFrames, std::string* err) override { return host_.start(sampleRate, maxBlockFrames, err); }
   void stop() override { host_.stop(); }
   bool running() const noexcept override { return host_.running(); }
+  void cancelWaits(bool on) noexcept override { host_.cancelWaits(on); }
   void reconfigure(double sampleRate, int maxBlockFrames) override { host_.reconfigure(sampleRate, maxBlockFrames); }
   void setOwnerWindow(uintptr_t hwnd) override { host_.setOwnerWindow(hwnd); }
   VstLoadResult load(int deck, const std::string& path, const std::string& uid, const std::string& stateBase64) override {

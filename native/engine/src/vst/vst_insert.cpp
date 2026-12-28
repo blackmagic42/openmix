@@ -307,6 +307,7 @@ struct VstHost::Impl final : public vstbk::SlotControl {
   std::atomic<double> rate{48000.0};
   int maxBlock = kMaxBlockFrames;
   VstTimeouts timeouts;                    // vst-ops thread
+  std::shared_ptr<std::atomic<bool>> quit = std::make_shared<std::atomic<bool>>(false);  // cancelWaits()
   std::atomic<uint32_t> quiesceMs{2000};   // read by beginOp() on the vst-ops and VST host threads
   VstHostOptions options;
   uintptr_t owner = 0;
@@ -397,15 +398,16 @@ struct VstHost::Impl final : public vstbk::SlotControl {
     refreshEnabledLocked(s);
   }
 
-  void replaceInstance(int d, void* oldInst, void* newInst, IVstProcessor* proc, int latency) override {
+  bool replaceInstance(int d, void* oldInst, void* newInst, IVstProcessor* proc, int latency) override {
     Slot& s = slots[d];
     std::lock_guard<std::mutex> lk(s.ctl);
-    if (!s.loaded || s.inst != oldInst) return;
+    if (!s.loaded || s.inst != oldInst) return false;
     s.inst = newInst;
     s.procCtl = proc;
     s.proc.store(proc, std::memory_order_release);
     s.gen.fetch_add(1, std::memory_order_seq_cst);
     applyLatencyLocked(s, latency);
+    return true;
   }
 
   // ---- control helpers (caller holds s.ctl) ----
@@ -461,8 +463,26 @@ struct VstHost::Impl final : public vstbk::SlotControl {
   }
 
   bool ensureStarted(std::string* err) {
-    if (runningFlag.load()) return true;
-    return startImpl(rate.load(), maxBlock, err);
+    if (!runningFlag.load()) return startImpl(rate.load(), maxBlock, err);
+    std::lock_guard<std::mutex> lk(life);
+    return backend || startBackendLocked(err);  // (it could not start the first time: tried again)
+  }
+
+  bool startBackendLocked(std::string* err) {
+    std::unique_ptr<vstbk::Backend> b = vstbk::createBackend();
+    b->setTimeouts(timeouts);
+    b->setQuit(quit);
+    b->setOptions(options);
+    if (owner) b->setOwnerWindow(owner);
+    std::string e;
+    if (!b->start(this, rate.load(), maxBlock, &e)) {
+      oldBackends.push_back(std::move(b));
+      if (err) *err = e.empty() ? "cannot start the VST host" : e;
+      return false;
+    }
+    backend = std::move(b);
+    backendRaw.store(backend.get(), std::memory_order_release);
+    return true;
   }
 
   bool startImpl(double r, int mb, std::string* err) {
@@ -483,19 +503,7 @@ struct VstHost::Impl final : public vstbk::SlotControl {
       std::lock_guard<std::mutex> sl(s.ctl);
       if (!s.worker->thread.joinable()) startWorker(s.worker);
     }
-    std::unique_ptr<vstbk::Backend> b = vstbk::createBackend();
-    b->setTimeouts(timeouts);
-    b->setOptions(options);
-    if (owner) b->setOwnerWindow(owner);
-    std::string e;
-    const bool ok = b->start(this, r, maxBlock, &e);
-    if (ok) {
-      backend = std::move(b);
-      backendRaw.store(backend.get(), std::memory_order_release);
-    } else {
-      oldBackends.push_back(std::move(b));
-      if (err) *err = e.empty() ? "cannot start the VST host" : e;
-    }
+    const bool ok = startBackendLocked(err);
     runningFlag.store(true);  // the workers run (attached processors work) even without a plugin backend
     return ok;
   }
@@ -541,9 +549,17 @@ struct VstHost::Impl final : public vstbk::SlotControl {
       }
       int lat = 0;
       std::string err;
-      if (backend->reconfigure(d, inst, r, maxBlock, &lat, err)) setLatency(d, inst, lat);
+      bool stuck = false;
+      if (backend->reconfigure(d, inst, r, maxBlock, &lat, err, &stuck)) setLatency(d, held(s), lat);
+      if (stuck) markHungCtl(s);  // (before endOp: the worker stays out)
       endOp(d);
     }
+  }
+
+  // What the deck holds now (the plugin may have re-created itself meanwhile).
+  void* held(Slot& s) {
+    std::lock_guard<std::mutex> lk(s.ctl);
+    return s.inst;
   }
 
   void markHungCtl(Slot& s) {
@@ -702,6 +718,8 @@ void VstHost::stop() {
   m.runningFlag.store(false);
 }
 
+void VstHost::cancelWaits(bool on) noexcept { impl_->quit->store(on); }
+
 bool VstHost::running() const noexcept { return impl_->runningFlag.load(); }
 double VstHost::sampleRate() const noexcept { return impl_->rate.load(); }
 
@@ -753,9 +771,18 @@ VstLoadResult VstHost::load(int deck, const std::string& path, const std::string
   if (!stateBase64.empty()) {
     std::string blob, e;
     int lat = -1;
-    if (base64Decode(stateBase64, blob) && m.backend->setState(deck, lo.inst, blob, e, &lat)) {
+    bool stuck = false;
+    if (base64Decode(stateBase64, blob) && m.backend->setState(deck, lo.inst, blob, e, &lat, &stuck)) {
       lo.result.stateRestored = true;
       if (lat >= 0) latency = lat;
+    }
+    if (stuck) {  // still inside its setState(): never installed, never called again
+      m.backend->unload(deck, lo.inst, true);
+      VstLoadResult f;
+      f.error = e.empty() ? "the plugin is not responding" : e;
+      f.code = "timeout";
+      f.name = lo.result.name;
+      return f;
     }
   }
   if (latency > m.cap()) {
@@ -800,8 +827,10 @@ bool VstHost::setState(int deck, const std::string& stateBase64) {
   }
   int lat = -1;
   std::string err;
-  const bool ok = m.backend->setState(deck, inst, blob, err, &lat);
-  if (ok && lat >= 0) m.setLatency(deck, inst, lat);
+  bool stuck = false;
+  const bool ok = m.backend->setState(deck, inst, blob, err, &lat, &stuck);
+  if (ok && lat >= 0) m.setLatency(deck, m.held(s), lat);
+  if (stuck) m.markHungCtl(s);  // (before endOp: the worker stays out)
   m.endOp(deck);
   return ok;
 }

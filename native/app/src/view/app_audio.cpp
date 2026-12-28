@@ -2,6 +2,7 @@
 #include <algorithm>
 
 #include "om/recorder.h"
+#include "sys/trace.h"
 #include "view/app.h"
 
 namespace omapp {
@@ -126,6 +127,7 @@ void App::openPhones(bool announce) {
 }
 
 void App::deviceEvent(const Json& e) {
+  logLine("[audio] " + (e["target"].isString() ? e["target"].asString() + ": " : std::string()) + e["reason"].asString() + ", " + om::json::stringify(e["status"]).substr(0, 500));
   if (e["target"].asString() == "phones") return;  // the engine takes care of them
   const std::string reason = e["reason"].asString();
   if (const Json& name = e["status"]["name"]; name.isString()) outputName_ = name.asString();
@@ -145,6 +147,50 @@ std::string App::audioLine() const {
                               {"latency", fixed(1000.0 * s.output_latency, 0)}});
 }
 
+// The state is read at every picture: what goes wrong is written once in a while,
+// a summary every quarter of an hour, and everything every second in a trace.
+void App::watchHealth() {
+  const om_state& s = mix.state();
+  Health& h = health_;
+  if (h.nextSummary == 0) {
+    h.nextSummary = now_ + 900;
+    h.xruns = s.device.xruns;
+    h.stalls = s.health.stalls;
+    h.lost = s.health.events_lost;
+  }
+  h.load = std::max(h.load, s.device.max_load);
+  const auto figures = [&] {
+    return format("load %.0f %% (most %.0f %%), jitter %.2f ms, period %d, latency %.0f ms, %llu dropouts, memory %llu MB, tracks %llu MB", s.device.load * 100.0,
+                  h.load * 100.0, static_cast<double>(s.device.present_jitter_ms), s.device.period_frames, s.device.output_latency * 1000,
+                  static_cast<unsigned long long>(s.device.xruns), static_cast<unsigned long long>(sys::usedMemory() >> 20),
+                  static_cast<unsigned long long>(s.pcm_bytes >> 20));
+  };
+  if (now_ >= h.nextTrace) {
+    h.nextTrace = now_ + 1;
+    trace(Trace::Audio, figures);
+  }
+  if (s.device.xruns < h.xruns) h.xruns = s.device.xruns;  // another card was opened
+  if ((s.device.xruns > h.xruns || s.health.stalls != h.stalls || s.health.events_lost != h.lost) && now_ >= h.nextWarning) {
+    logLine(format("[health] %llu new dropouts, %u stalls, %u events lost; ", static_cast<unsigned long long>(s.device.xruns - h.xruns), s.health.stalls,
+                   s.health.events_lost) + figures());
+    h.xruns = s.device.xruns;
+    h.stalls = s.health.stalls;
+    h.lost = s.health.events_lost;
+    h.nextWarning = now_ + 5;
+  }
+  if (now_ >= h.nextSummary) {
+    logLine("[health] " + figures());
+    h.nextSummary = now_ + 900;
+    h.load = 0;
+  }
+}
+
+// By `--trace` for this time, or by the settings.
+void App::setDiagnostic(bool on) {
+  diagnostic = on;
+  setTraces(options.traces ? options.traces : on ? kAllTraces : 0, sys::join(options.dataDir, "openmix-trace.log"));
+}
+
 // ---- recording -----------------------------------------------------------------------------
 
 void App::toggleRecording() {
@@ -153,6 +199,7 @@ void App::toggleRecording() {
   if (recording) {
     mix.client.request(Cmd("rec.stop"), [this](const Json& r) {
       recordBusy_ = recording = false;
+      logLine(r["ok"].asBool() ? format("[record] stopped after %.0f s", recordSeconds) : "[record] not kept: " + r["error"].asString());
       if (const std::string path = r["path"].asString(); r["ok"].asBool() && !path.empty()) keepRecording(path);
       else flash(tr("recording_error", {{"error", r["error"].asString()}}), 8);
     }, 30);
@@ -165,6 +212,7 @@ void App::toggleRecording() {
     recordBusy_ = false;
     recording = r["ok"].asBool();
     recordSeconds = 0;
+    logLine(recording ? std::string("[record] started") : "[record] refused: " + r["error"].asString());
     if (recording) flash(std::string(tr("rec_mix_recording_status")));
     else flash(tr("recording_error", {{"error", r["error"].asString()}}), 8);
   });
@@ -192,6 +240,7 @@ void App::recordingEvent(const Json& e) {
   const std::string error = e["error"].asString(), path = e["path"].asString();
   if (error.empty()) return;
   recording = false;
+  logLine("[record] interrupted: " + error);
   if (path.empty()) flash(tr("recording_error", {{"error", error}}), 10);
   else offerRecording("recording_kept", path);
 }

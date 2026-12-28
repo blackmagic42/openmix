@@ -1187,7 +1187,9 @@ const StemSet* Deck::attachStems(const StemSet* s) noexcept {
     // continue at the same position on the new source
     const double pos = d.contentNext();
     const bool wasPlaying = d.playing && !d.armed;
+    const bool roll = d.rollSounding;
     d.renderTailNow();
+    d.rollSounding = roll;  // a held ROLL reads the track, which stays: without it the deck was silent until the release
     for (auto& vc : d.v) vc.active = false;
     d.stems = s;
     if (!s) d.stemsOn = false;

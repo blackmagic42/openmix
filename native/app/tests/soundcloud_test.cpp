@@ -203,6 +203,38 @@ OM_TEST(sc_rights_between_two_accounts) {
   OM_CHECK(!sys::exists(priv.path) && sys::exists(clip.path) && sys::exists(shared.path));
 }
 
+OM_TEST(sc_account_connected_again) {
+  Folder folder;
+  ScCache cache(folder.name);
+  cache.forget("1", "First");
+  OM_CHECK(!cache.store("12", "id:1", "id:1", sample({true, false, true}), {}).found());
+  cache.welcome("1");
+  OM_CHECK(cache.store("12", "id:1", "id:1", sample({true, false, true}), {}).found());
+  OM_CHECK(cache.find("12", "id:1", "id:1").found());
+}
+
+OM_TEST(sc_stems_stay_where_they_are_read) {
+  Folder folder;
+  ScCache cache(folder.name);
+  const auto kept = cache.store("13", "anonyme", {}, sample({true, false, false}), {});
+  const auto older = cache.store("14", "anonyme", {}, sample({true, false, false}), {});
+  const auto stems = sys::join(folder.name, "stems"), former = sys::join(sys::join(folder.name, "sc-cache"), "stems");
+  const auto made = [](const std::string& root, const std::string& name) {
+    sys::makeDirs(sys::join(root, name));
+    OM_CHECK(sys::writeFile(sys::join(sys::join(root, name), "vocals.wav"), "x"));
+  };
+  const auto a = ScCache::stemsHash(kept.path), b = ScCache::stemsHash(older.path);
+  made(stems, a);
+  made(stems, "0123456789ab");  // of a track of the disk
+  made(former, b);
+  ScCache next(folder.name);
+  next.startup();
+  OM_CHECK(sys::exists(sys::join(stems, a)) && sys::exists(sys::join(stems, b)) && !sys::exists(sys::join(former, b)));
+  next.sweep(true);
+  OM_CHECK(!sys::exists(sys::join(stems, a)) && !sys::exists(sys::join(stems, b)));
+  OM_CHECK(sys::exists(sys::join(stems, "0123456789ab")));
+}
+
 OM_TEST(sc_subscription_ends_with_session) {
   Folder folder;
   ScCache cache(folder.name);

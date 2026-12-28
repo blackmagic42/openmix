@@ -83,6 +83,8 @@ struct Date {
 Date localDate(double unixSeconds);
 std::string language();        // "fr-FR"
 uint64_t physicalMemory();     // bytes
+uint64_t usedMemory();         // bytes only this process has
+std::string machine();         // "Windows 10.0.26100, <processor>, 32 threads, 32 GB"
 void lowerThreadPriority();
 std::string lower(std::string_view utf8);  // lower case of any language
 // Bytes in the order of the names in a list: accents and capitals do not count.

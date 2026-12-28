@@ -48,6 +48,7 @@ class ScCache {
 
   // ---- maintenance ----
   void forget(const std::string& accountId, const std::string& name);
+  void welcome(const std::string& accountId);  // connected again after forget()
   void startup(const std::map<std::string, std::string>& idsByName = {});
   ScUsage sweep(bool all = false, uint64_t cap = maxBytes);
   ScUsage usage();
@@ -71,7 +72,7 @@ class ScCache {
   ScCopy lookup(const std::string& id, const std::string& key, const std::string& own, bool noteUse);
   ScUsage maintain(bool starting, bool all, uint64_t cap);
 
-  std::string dir_, stems_, oldStems_;
+  std::string dir_, stems_, oldStems_;  // stems_: the one StemsCache reads; oldStems_: of a former version
   std::mutex mutex_;
   std::map<std::string, size_t> loading_;
   std::map<std::string, double> used_;

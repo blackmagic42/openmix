@@ -9,6 +9,7 @@
 #include <cmath>
 
 #include "gfx/win/d3d11.h"
+#include "sys/trace.h"
 
 namespace omapp {
 
@@ -236,7 +237,11 @@ void Window::step() {
     alone_ = now + 0.5;
     return;
   }
-  if (moving && moving_) missed_ += static_cast<uint64_t>(std::max(0.0, std::round((now - drawnAt_) / pace_.period()) - 1));
+  if (moving && moving_) {
+    const double late = std::max(0.0, std::round((now - drawnAt_) / pace_.period()) - 1);
+    missed_ += static_cast<uint64_t>(late);
+    if (late > 0) trace(Trace::Picture, [&] { return format("%.0f refreshes missed, %.1f ms since the last picture", late, (now - drawnAt_) * 1000); });
+  }
   moving_ = moving;
   picture();
 }
@@ -279,6 +284,7 @@ void Window::picture() {
     }
     pace_.given(given);
     pictures_++;
+    if (const double took = seconds() - drawnAt_; took > pace_.period()) trace(Trace::Picture, [&] { return format("a picture took %.1f ms", took * 1000); });
   });
   if (!lost) return;
   // The driver was updated or has crashed: the sound does not depend on it.

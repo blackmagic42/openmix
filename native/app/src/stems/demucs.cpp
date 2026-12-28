@@ -60,6 +60,17 @@ std::string trim(std::string s) {
   return s.substr(first, last - first + 1);
 }
 
+// A process can finish on its own reader thread: never join that thread there.
+void letGo(std::unique_ptr<sys::Process> child) {
+  if (!child) return;
+  std::thread([process = std::move(child)]() mutable {
+    process->kill();
+    process.reset();
+  }).detach();
+}
+
+// The callbacks of a process hold the Probe or the Run that owns it: whoever
+// finishes takes the process out, or neither is ever freed.
 struct Probe {
   std::mutex m;
   std::condition_variable cv;
@@ -69,12 +80,7 @@ struct Probe {
 
   ~Probe() {
     cv.notify_all();
-    if (!child) return;
-    // A process can finish on its own reader thread: never join that thread there.
-    std::thread([process = std::move(child)]() mutable {
-      process->kill();
-      process.reset();
-    }).detach();
+    letGo(std::move(child));
   }
 };
 
@@ -87,13 +93,7 @@ struct Run {
   double fraction = -1;
   bool finished = false;
 
-  ~Run() {
-    if (!child) return;
-    std::thread([process = std::move(child)]() mutable {
-      process->kill();
-      process.reset();
-    }).detach();
-  }
+  ~Run() { letGo(std::move(child)); }
 };
 
 }  // namespace
@@ -138,10 +138,10 @@ void finishCandidate(const std::shared_ptr<DemucsState>& state, const std::share
   DemucsInfo answer;
   {
     std::lock_guard lock(probe->m);
+    letGo(std::move(probe->child));
     if (probe->finished) return;
     probe->finished = true;
     probe->cv.notify_all();
-    if (probe->child) probe->child->kill();
     if (code == 0 && !probe->lines.empty()) {
       answer.python = trim(probe->lines.back());
       if (probe->lines.size() > 1) answer.cuda = trim(probe->lines[probe->lines.size() - 2]) == "1";
@@ -196,10 +196,18 @@ void startCandidate(const std::shared_ptr<DemucsState>& state, const std::shared
   options.errorLine = [](const std::string&) {};
   options.exit = [state, probe, index, next](int code) { finishCandidate(state, probe, index, next, code); };
   std::string error;
-  probe->child = sys::start(options, &error);
-  if (!probe->child) {
+  std::unique_ptr<sys::Process> child = sys::start(options, &error);
+  if (!child) {
     finishCandidate(state, probe, index, next, -1);
     return;
+  }
+  {
+    std::lock_guard lock(probe->m);
+    if (probe->finished) {  // already
+      letGo(std::move(child));
+      return;
+    }
+    probe->child = std::move(child);
   }
 
   // Importing torch can take several seconds on a cold start. The timeout has
@@ -216,6 +224,7 @@ void runFinished(const std::shared_ptr<DemucsState>& state, const std::shared_pt
   DemucsResult result;
   {
     std::lock_guard lock(run->m);
+    letGo(std::move(run->child));
     if (run->finished) return;
     run->finished = true;
     result.code = code;
@@ -312,7 +321,10 @@ void Demucs::find(std::function<void(const DemucsInfo&)> done) {
     if (!state_->remembered.empty() && sys::exists(state_->remembered)) candidates->push_back({state_->remembered, {}});
   }
   auto next = std::make_shared<std::function<void(size_t)>>();
-  *next = [state = state_, candidates, next](size_t index) { startCandidate(state, candidates, index, next); };
+  // Weak, or it would hold itself for ever; its callers hold it.
+  *next = [state = state_, candidates, self = std::weak_ptr(next)](size_t index) {
+    if (const NextCandidate again = self.lock()) startCandidate(state, candidates, index, again);
+  };
   // Listing the standard install folders is disk work too: keep it off the caller.
   std::thread([state = state_, candidates, next] {
     std::vector<PythonCandidate> standard = pythonCandidates();
@@ -359,8 +371,12 @@ void Demucs::separate(const std::string& file, const std::string& output, std::f
   };
   options.exit = [state = state_, run](int code) { runFinished(state, run, code); };
   std::string error;
-  run->child = sys::start(options, &error);
-  if (!run->child) {
+  std::unique_ptr<sys::Process> child = sys::start(options, &error);
+  if (child) {
+    std::lock_guard lock(run->m);
+    if (run->finished) letGo(std::move(child));  // already
+    else run->child = std::move(child);
+  } else {
     {
       std::lock_guard lock(run->m);
       run->lastError = error.empty() ? "python not found" : error.substr(0, 140);

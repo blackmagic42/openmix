@@ -1012,6 +1012,24 @@ OM_TEST(todo_deck_spin_roll_stems) {
     s = snap(d, rig);
     OM_CHECK(!s.stems_on && !s.stems_ready);
     rig.render(d, 2400, 256);
+    // the same under a held ROLL: the slice keeps sounding
+    BeatGrid g;
+    g.bpm = 120;
+    g.beatOffset = 0;
+    d.attachGrid(&g);
+    d.attachStems(&set);
+    d.setStemsOn(true);
+    rig.render(d, 1024, 256);
+    OM_CHECK(d.startRoll(0.5, 1.0));
+    rig.render(d, 4800, 256);
+    OM_CHECK(d.attachStems(nullptr) == &set);
+    OM_CHECK(d.rolling(nullptr));
+    const size_t e = rig.outL.size();
+    rig.render(d, 4800, 256);
+    float loudest = 0;
+    for (size_t i = e + 1000; i < rig.outL.size(); i++) loudest = std::max(loudest, std::fabs(rig.outL[i]));
+    OM_CHECK(loudest > 0.05f);
+    d.attachGrid(nullptr);
   }
   // ---- chunk not ready: silence while the transport moves (jump while playing)
   {

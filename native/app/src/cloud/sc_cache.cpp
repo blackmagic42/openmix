@@ -192,7 +192,7 @@ std::string ScCache::stemsHash(std::string_view path) {
 // ---- Marks and rights ----
 
 ScCache::ScCache(const std::string& dataDir)
-    : dir_(sys::join(dataDir, "sc-cache")), stems_(sys::join(dir_, "stems")), oldStems_(sys::join(dataDir, "stems")) {}
+    : dir_(sys::join(dataDir, "sc-cache")), stems_(sys::join(dataDir, "stems")), oldStems_(sys::join(dir_, "stems")) {}
 
 std::string ScCache::pathOf(const std::string& id, const std::string& key) const {
   return sys::join(dir_, id + (key.empty() ? std::string{} : "." + tag(key)) + ".mp3");
@@ -255,6 +255,7 @@ void ScCache::drop(const std::string& path) {
   sys::removeFile(metadata(path));
   sys::removeFile(path);
   dropSet(stems_, stemsHash(path));
+  dropSet(oldStems_, stemsHash(path));
   used_.erase(path);
   session_.erase(path);
 }
@@ -370,6 +371,11 @@ void ScCache::forget(const std::string& accountId, const std::string& name) {
   }
 }
 
+void ScCache::welcome(const std::string& accountId) {
+  std::lock_guard lock(mutex_);
+  removed_.erase("id:" + accountId);
+}
+
 void ScCache::startup(const std::map<std::string, std::string>& idsByName) {
   std::lock_guard lock(mutex_);
   std::vector<sys::Entry> entries;
@@ -457,13 +463,13 @@ ScUsage ScCache::maintain(bool starting, bool all, uint64_t cap) {
     live.insert(stemsHash(copy.path));
   }
   std::vector<sys::Entry> sets;
-  if (realFolder(stems_) && sys::list(stems_, sets)) {
+  if (realFolder(oldStems_) && sys::list(oldStems_, sets)) {  // the other one holds the stems of every track
     for (const auto& entry : sets) {
       if (!entry.dir) continue;
       const bool temporary = entry.name.starts_with("tmp-");
       if (temporary && !starting) continue;
       const auto hash = temporary ? entry.name.substr(4) : entry.name;
-      if (hash.size() == 12 && hexName(hash) && !live.contains(hash)) dropSet(stems_, entry.name);
+      if (hash.size() == 12 && hexName(hash) && !live.contains(hash)) dropSet(oldStems_, entry.name);
     }
   }
   return result;

@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "sys/tasks.h"
+#include "sys/trace.h"
 
 namespace omapp {
 
@@ -75,6 +76,7 @@ void EngineClient::stop() {
 }
 
 void EngineClient::append(const Cmd& c, uint32_t id) {
+  trace(Trace::Deck, [&] { return c.text_ + '}'; });
   batch_ += batch_.empty() ? '[' : ',';
   batch_ += c.text_;
   batch_ += ",\"seq\":" + std::to_string(++seq_);
@@ -159,6 +161,7 @@ void EngineClient::poll(const Event& onEvent) {
     events.swap(events_);
   }
   for (const std::string& text : events) {
+    trace(Trace::Engine, [&] { return text; });
     Json v;
     std::string err;
     if (!om::json::parse(text, v, &err)) continue;

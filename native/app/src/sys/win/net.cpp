@@ -517,6 +517,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<HttpServer::Impl> {
   }
 
   void run() {
+    std::string broken;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
       finish("WSASTARTUP");
       return;
@@ -549,7 +550,9 @@ struct HttpServer::Impl : std::enable_shared_from_this<HttpServer::Impl> {
       const int changed = WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), 200);
       if (stopping) break;
       if (changed == SOCKET_ERROR) {
-        if (WSAGetLastError() == WSAEINTR) continue;
+        const int code = WSAGetLastError();
+        if (code == WSAEINTR) continue;
+        broken = "WSAPoll " + std::to_string(code);
         break;
       }
       size_t index = 0;
@@ -595,6 +598,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<HttpServer::Impl> {
     }
     running.store(false);
     WSACleanup();
+    if (!broken.empty() && !stopping) finish(broken);  // the panel says it, instead of a console that no longer answers
   }
 
   WSADATA wsaData{};

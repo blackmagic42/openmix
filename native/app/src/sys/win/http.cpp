@@ -1,6 +1,8 @@
 #include "sys/http.h"
 
 #include "sys/sys.h"
+#include "sys/tasks.h"
+#include "sys/trace.h"
 #include "sys/win/win.h"
 
 #include <winhttp.h>
@@ -243,7 +245,7 @@ std::string urlEncode(std::string_view text) {
 }
 
 // ---- fetch -----------------------------------------------------------------
-WebAnswer fetch(const WebRequest& request) {
+static WebAnswer fetchNow(const WebRequest& request) {
   WebAnswer answer;
   answer.url = request.url;
   const auto fail = [&answer](std::string reason) {
@@ -364,6 +366,18 @@ WebAnswer fetch(const WebRequest& request) {
     if (toFile && !partial.finish(request.file)) return fail("disk");
     return answer;
   }
+}
+
+WebAnswer fetch(const WebRequest& request) {
+  if (!traced(Trace::Cloud)) return fetchNow(request);
+  const double from = unixTime();
+  WebAnswer answer = fetchNow(request);
+  // The host only: the rest of an address may be a key.
+  Address address;
+  const std::string host = parseAddress(request.url, address) ? win::utf8(address.host) : "?";
+  const std::string size = request.file.empty() ? std::to_string(answer.body.size()) + " bytes" : "to a file";
+  traceLine(Trace::Cloud, format("%s %s -> %d %s, %s, %.0f ms", request.method.c_str(), host.c_str(), answer.status, answer.error.c_str(), size.c_str(), (unixTime() - from) * 1000));
+  return answer;
 }
 
 }  // namespace omapp::sys

@@ -81,6 +81,8 @@ class IVstHost : public IInsert {
   virtual bool start(double sampleRate, int maxBlockFrames, std::string* err) = 0;
   virtual void stop() = 0;
   virtual bool running() const noexcept = 0;
+  // Any thread: true = the engine is closing, a wait for a plugin gives up soon.
+  virtual void cancelWaits(bool) noexcept {}
   virtual void reconfigure(double sampleRate, int maxBlockFrames) = 0;
   virtual void setOwnerWindow(uintptr_t hwnd) = 0;
   // States are base64 text (the vsthost blob format, as the Web engine saved them).

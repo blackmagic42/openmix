@@ -2,6 +2,9 @@
 // in the recycle bin inside it; a track that comes from elsewhere is moved into
 // it, never copied. The playlists, the history and the decks follow the files.
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <memory>
 #include <utility>
 
 #include "cloud/downloads.h"
@@ -75,6 +78,19 @@ void moveFolder(const std::string& from, const std::string& to, Result& r) {
   }
 }
 
+// Byte for byte: a name and a size are not enough to throw a track away.
+bool sameContent(const std::string& a, const std::string& b) {
+  const auto open = [](const std::string& path) { return std::unique_ptr<std::FILE, int (*)(std::FILE*)>(sys::openFile(path), std::fclose); };
+  const auto x = open(a), y = open(b);
+  if (!x || !y) return false;
+  std::vector<char> p(size_t{1} << 18), q(p.size());
+  for (;;) {
+    const size_t n = std::fread(p.data(), 1, p.size(), x.get());
+    if (std::fread(q.data(), 1, q.size(), y.get()) != n || std::memcmp(p.data(), q.data(), n) != 0) return false;
+    if (n < p.size()) return !std::ferror(x.get()) && !std::ferror(y.get());
+  }
+}
+
 void moveTrack(const TrackPtr& t, const std::string& dir, Result& r) {
   sys::Entry file, there;
   if (!isAudio(t->path)) {
@@ -90,7 +106,7 @@ void moveTrack(const TrackPtr& t, const std::string& dir, Result& r) {
     return;
   }
   std::string to = sys::join(dir, sys::fileName(t->path));
-  if (sys::info(to, there) && !there.dir && there.size == file.size) {
+  if (sys::info(to, there) && !there.dir && there.size == file.size && sameContent(t->path, to)) {
     // The same file is already there: this one is one too many.
     if (sys::recycle(t->path)) r.files.emplace_back(t, trackOf(there));
     else r.error = "app_file_busy";

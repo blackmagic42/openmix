@@ -69,6 +69,7 @@ struct DeckView {
   std::string comingFile;  // and for `coming`
   std::string comingCopy;  // `coming`, in the cache of SoundCloud
   uint32_t request = 0;   // of the last load
+  double askedAt = 0;     // when its file was asked for
   uint32_t scRequest = 0;  // of SoundCloud: `coming` is being fetched
   std::function<void(bool ok)> restored;  // the session waits for `coming`
   std::vector<TrackPtr> queue;
@@ -102,6 +103,7 @@ struct AppOptions {
   std::string electronCache;  // of the Electron version, taken over at the first start
   std::string libraryFolder;  // shown at the start instead of the last one
   om::EngineOptions engine;
+  uint32_t traces = 0;        // sys/trace.h; 0 = what the settings say
   bool openDevice = true;
 };
 
@@ -349,6 +351,8 @@ class App {
   void zoomWaves(double factor);
   Palette palette = Palette::Rgb;
   bool scratchSound = true, keepBar = true, snapRelease = true, largeWaves = false, libraryHidden = false;
+  bool diagnostic = false;  // detailed traces (settings)
+  void setDiagnostic(bool on);
   void setPalette(const std::string& name);
   struct Drag {                 // a hand on a waveform
     int deck = -1;
@@ -372,6 +376,7 @@ class App {
   void layout(Rect r);
   void engineEvent(const std::string& name, const Json& e);
   void deviceEvent(const Json& e);
+  void watchHealth();
   void cardsChanged();
   void recordingEvent(const Json& e);
   void keepRecording(const std::string& path);
@@ -401,6 +406,12 @@ class App {
   Message message_;
   double now_ = 0;
   bool started_ = false;
+  struct Health {
+    double nextSummary = 0, nextWarning = 0, nextTrace = 0;
+    uint64_t xruns = 0;
+    uint32_t stalls = 0, lost = 0;
+    float load = 0;  // most since the last summary
+  } health_;
   std::unordered_map<std::string, bool> used_;    // played or loaded since the start
   std::unordered_map<std::string, int> covers_;   // 1 = asked, 2 = none, 3 = made
   int coversAsked_ = 0;

@@ -15,6 +15,7 @@
 #include "phone/remote.h"
 #include "sys/sys.h"
 #include "sys/tasks.h"
+#include "sys/trace.h"
 #include "ui/theme.h"
 #include "view/app.h"
 
@@ -519,9 +520,11 @@ struct Phone::Impl : std::enable_shared_from_this<Phone::Impl> {
   void route(const sys::HttpRequest& request, sys::HttpReply reply) {
     if (!phoneHostOk(request.header("host"), request.loopback, machine) ||
         !phoneOriginOk(request.header("host"), request.header("origin"), request.hasHeader("origin"))) {
+      trace(Trace::Phone, [&] { return request.method + " " + request.path + " refused: it comes from another site"; });
       reply(deny(403));
       return;
     }
+    trace(Trace::Phone, [&] { return request.method + " " + request.path + (request.loopback ? " (this PC)" : ""); });
     if (request.method == "POST" && request.path == "/cmd") {
       Json body;
       std::string error;
@@ -631,6 +634,7 @@ void Phone::start(int port, bool loopbackOnly) {
       self->actualPort = static_cast<int>(port);
       self->failed = !error.empty();
       self->problem = error;
+      logLine(error.empty() ? "[phone] listening on port " + std::to_string(port) : "[phone] not listening: " + error);
     });
   }, [](std::string_view method, std::string_view target) -> size_t {
     if (method == "POST") {
