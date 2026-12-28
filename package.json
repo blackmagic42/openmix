@@ -2,7 +2,7 @@
   "name": "turbo-mix",
   "productName": "OpenMix",
   "version": "0.2.0",
-  "description": "OpenMix — logiciel DJ libre : 4 decks, platines MIDI (DDJ), manettes PS/Xbox, console téléphone",
+  "description": "OpenMix — logiciel DJ gratuit : 4 decks, platines MIDI (DDJ), manettes PS/Xbox, console téléphone",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -19,7 +19,7 @@
     "test:engine": "node tools/build-engine.js --tests"
   },
   "author": "David (blackmagic42)",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "devDependencies": {
     "cmake-js": "^8.0.0",
     "electron": "^43.1.0",

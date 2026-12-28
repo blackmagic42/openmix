@@ -5,7 +5,7 @@
 _Last updated: 19 October 2026._
 
 > This notice explains what OpenMix does with data. It is written by the
-> developer of a free, open-source hobby project to be as accurate as
+> developer of a free hobby project to be as accurate as
 > possible, but it is **not legal advice**.
 
 ## In short

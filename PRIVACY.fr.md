@@ -5,7 +5,7 @@
 _Dernière mise à jour : 19 octobre 2026._
 
 > Ce texte explique ce qu'OpenMix fait des données. Il est écrit par le
-> développeur d'un projet libre et gratuit, fait sur son temps libre, pour
+> développeur d'un projet gratuit, fait sur son temps libre, pour
 > être aussi exact que possible, mais ce **n'est pas un conseil juridique**.
 
 ## En bref

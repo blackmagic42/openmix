@@ -6,12 +6,12 @@
 
 🇬🇧 English version: [README.md](README.md)
 
-**Le logiciel DJ libre et gratuit — 4 decks, contrôleurs Pioneer DJ DDJ et
+**Le logiciel DJ gratuit, au code visible — 4 decks, contrôleurs Pioneer DJ DDJ et
 tout matériel DJ USB-MIDI, manettes de jeu, téléphones.**
 
 ![OpenMix — 4 decks, vagues 3 bandes, mixer 4 voies, bibliothèque](docs/screenshot-main.png)
 
-OpenMix est un logiciel DJ complet, libre et gratuit : détection de BPM et
+OpenMix est un logiciel DJ complet et gratuit : détection de BPM et
 grilles de temps précises, mix à 4 platines, **jusqu'à 4 joueurs qui mixent
 ensemble à la manette**, une console tactile sur téléphone et un système de
 demandes du public. Il tourne sur ton PC : pas de compte OpenMix, pas
@@ -537,9 +537,19 @@ OpenMix s'appuie sur le travail des autres — merci à :
 
 ## Licence
 
-MIT — libre d'utilisation, de modification et de partage (voir
-[LICENSE](LICENSE)). Les composants tiers gardent leurs propres licences :
-voir [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). La licence MIT ne
+[PolyForm Strict 1.0.0, avec une permission en plus](LICENSE). En résumé
+(c'est le fichier LICENSE qui fait foi) :
+
+- utilisation gratuite pour tout usage non commercial, et le code est visible ;
+- un DJ peut jouer avec dans une soirée payée et garder ce qu'il gagne ;
+- interdit de vendre OpenMix ou de gagner de l'argent avec le logiciel ;
+- interdit d'en faire des variantes, d'en tirer un autre logiciel ou de le
+  redistribuer : partage plutôt le lien de cette page.
+
+Le code est donc visible, mais ce n'est pas de l'« open source » au sens
+habituel. Les versions jusqu'à la 0.3.0 ont été publiées sous licence MIT et y
+restent. Les composants tiers gardent leurs propres licences :
+voir [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). La licence ne
 donne aucun droit sur les marques citées ci-dessous ni sur leurs logos (y
 compris le logo VST Compatible de Steinberg).
 **OpenMix : libérer le mix.**

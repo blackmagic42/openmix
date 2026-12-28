@@ -29,13 +29,14 @@ Until releases are signed:
 - turn on immutable releases in the repository settings, so a published
   release can't be swapped.
 
-## Option 1 — free: SignPath Foundation
+## Option 1 — free: SignPath Foundation (closed: needs an open-source licence)
 
 [SignPath Foundation](https://signpath.org) provides free code signing
 certificates to open-source projects; the signing itself runs on SignPath.io.
 Read the current terms on signpath.org before applying. In short:
 
-- the project has an OSI-approved licence (MIT: yes) and no proprietary code;
+- the project has an OSI-approved licence and no proprietary code: **no longer
+  the case** since OpenMix left the MIT licence, so this option is closed;
 - releases are built by a public CI system (for example GitHub Actions) from
   the public repository, so SignPath can verify where each file comes from:
   no more installers built on a personal PC;
@@ -84,8 +85,9 @@ starts, is worth naming in the policy too (PRIVACY.md describes it).
 
 ## Option 2 — paid, individual: Certum Open Source Code Signing
 
-Certum sells low-cost code signing certificates to individual open-source
-developers, with the key in the cloud (SimplySign) or on a smart card.
+OpenMix is no longer open source: ask Certum first whether it still qualifies,
+or take their standard certificate. This one is a low-cost code signing
+certificate for individual open-source developers, with the key in the cloud (SimplySign) or on a smart card.
 
 - The certificate carries your legal name: Windows shows something like
   "Open Source Developer, _your full name_" as the publisher, in every signed
@@ -108,7 +110,7 @@ Still to do in package.json — these fix the file properties of the exe and
 the installer:
 
 ```json
-"description": "Free and open-source DJ software",
+"description": "Free DJ software",
 "author": { "name": "blackmagic42 (OpenMix)" },
 ```
 

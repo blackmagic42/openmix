@@ -4,7 +4,7 @@ _Last updated: 26 December 2026. Native version (0.3 and later)._
 _Version française : PRIVACY.fr._
 
 This notice explains what OpenMix does with data. It is written by the developer
-of a free, open-source hobby project to be as accurate as possible, but it is not
+of a free hobby project to be as accurate as possible, but it is not
 legal advice.
 
 ## In short
@@ -50,8 +50,12 @@ to open it.
 - **Sign-in pages** (`web-soundcloud`, `web-youtube`): the working files of the
   browser built into Windows (WebView2). The session itself is private: it stays
   in memory and goes away with the window.
-- **Log** (`openmix.log`): technical messages, names of devices and of tracks that
-  could not be opened. No token, no cookie, no password. 4 MB at most.
+- **Log** (`openmix.log`): technical messages, names of devices and of the
+  tracks you load. No token, no cookie, no password. 4 MB at most.
+- **Detailed diagnostics** (`openmix-trace.log`), only if you turn them on in the
+  settings: every command, MIDI message, name and place of the tracks you load,
+  and the names of the sites contacted. No token, no cookie, no password. It stays
+  on this PC. 16 MB at most.
 - **Crash reports** (`crash-….dmp`), the last five: a piece of OpenMix's memory at
   the time of the crash, which may contain file names. OpenMix sends them to
   nobody. Windows may make a report of its own, depending on your Windows

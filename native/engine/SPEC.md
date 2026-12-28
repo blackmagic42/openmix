@@ -106,7 +106,7 @@ These come from the architecture study (`final.json`) and are not negotiable.
    engine host dies, hangs or its audio stalls, the renderer has main kill it
    and falls back to the Web engine, telling the user. Recording: master to
    WAV 24-bit from a writer thread; a recording is never deleted by the app.
-8. **Licence: everything stays MIT.** No JUCE, no Rubber Band, no Mixxx/GPL
+8. **Licence: only permissive third-party code (MIT, BSD...).** No JUCE, no Rubber Band, no Mixxx/GPL
    code, **no download at all** (very slow connection): only the Windows SDK,
    the Steinberg VST3 SDK already in `native/vst3sdk` (MIT since 3.8),
    node-addon-api and cmake-js from `node_modules`, and the Electron already

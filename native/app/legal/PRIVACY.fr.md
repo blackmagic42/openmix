@@ -4,7 +4,7 @@ _Dernière mise à jour : 26 décembre 2026. Version native (0.3 et suivantes)._
 _English version: PRIVACY.en._
 
 Ce texte explique ce qu'OpenMix fait des données. Il est écrit par le
-développeur d'un projet libre et gratuit, fait sur son temps libre, pour être
+développeur d'un projet gratuit, fait sur son temps libre, pour être
 aussi exact que possible, mais ce n'est pas un conseil juridique.
 
 ## En bref
@@ -54,9 +54,12 @@ l'Explorateur de fichiers pour l'ouvrir.
 - **Pages de connexion** (`web-soundcloud`, `web-youtube`) : les fichiers de
   travail du navigateur intégré de Windows (WebView2). La session elle-même est
   privée : elle reste en mémoire et disparaît avec la fenêtre.
-- **Journal** (`openmix.log`) : messages techniques, noms d'appareils et de
-  morceaux qui n'ont pas pu s'ouvrir. Ni jeton, ni cookie, ni mot de passe.
-  4 Mo au plus.
+- **Journal** (`openmix.log`) : messages techniques, noms d'appareils et des
+  morceaux que tu charges. Ni jeton, ni cookie, ni mot de passe. 4 Mo au plus.
+- **Diagnostic détaillé** (`openmix-trace.log`), seulement si tu l'actives dans
+  les réglages : chaque commande, message MIDI, nom et emplacement des morceaux
+  chargés, et nom des sites contactés. Ni jeton, ni cookie, ni mot de passe. Il
+  reste sur ce PC. 16 Mo au plus.
 - **Rapports de plantage** (`crash-….dmp`), les cinq derniers : un morceau de la
   mémoire d'OpenMix au moment du plantage, qui peut contenir des noms de
   fichiers. OpenMix ne les envoie à personne. Windows peut faire son propre
